@@ -315,13 +315,26 @@ def test_partial_jira_reentry_history_fails_closed(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "reply", ["missing", "threaded", "threaded-int", "flat", "legacy", "incomplete"]
+    "reply",
+    [
+        "missing",
+        "threaded",
+        "threaded-int",
+        "flat",
+        "legacy",
+        "incomplete",
+        "append-stale",
+        "append-fresh",
+        "append-missed",
+        "append-fallback",
+    ],
 )
 def test_blocked_reentry_uses_fresh_human_comments(
     monkeypatch: pytest.MonkeyPatch, reply: str
 ) -> None:
     blocker_id = None if reply == "legacy" else "20"
     author = {"accountType": "atlassian"}
+    reused_comment = reply.startswith("append-")
 
     async def read(self: JiraDeliveryTrigger, *arguments: str, site: str) -> bytes:
         assert site == "test.atlassian.net"
@@ -358,13 +371,45 @@ def test_blocked_reentry_uses_fresh_human_comments(
                     },
                 ]
                 if blocker_id is not None:
-                    rows.append(
-                        {"id": blocker_id, "created": "2026-11-27T05:58:00Z", "author": author}
-                    )
+                    blocker: dict[str, object] = {
+                        "id": blocker_id,
+                        "created": "2026-11-27T05:58:00Z",
+                        "author": author,
+                    }
+                    if reply in {"append-stale", "append-fresh"}:
+                        blocker["updated"] = "2026-11-27T06:07:00Z"
+                    rows.append(blocker)
                 return json.dumps(
                     {"data": rows, "pageInfo": {"hasNextPage": True, "nextCursor": "next"}}
                 ).encode()
             assert arguments[-2:] == ("--after", "next")
+            if reused_comment:
+                rows = [
+                    {
+                        "id": "23",
+                        "created": "2026-11-27T05:59:00Z",
+                        "author": author,
+                        "parentId": blocker_id,
+                    },
+                    {
+                        "id": "24",
+                        "created": "2026-11-27T06:05:00Z",
+                        "author": author,
+                        "parentId": blocker_id,
+                    },
+                ]
+                if reply in {"append-fresh", "append-fallback"}:
+                    rows.append(
+                        {
+                            "id": "25",
+                            "created": "2026-11-27T06:08:00Z"
+                            if reply == "append-fresh"
+                            else "2026-11-27T06:10:00Z",
+                            "author": author,
+                            "parentId": blocker_id,
+                        }
+                    )
+                return json.dumps({"data": rows, "pageInfo": {"hasNextPage": False}}).encode()
             parent_id = {"threaded": blocker_id, "threaded-int": 20}.get(reply)
             data = (
                 [
@@ -387,17 +432,18 @@ def test_blocked_reentry_uses_fresh_human_comments(
         "test.atlassian.net",
         "project = TEST AND status = 10036",
         "TEST-1",
-        finished_at=datetime(2026, 11, 27, 6, tzinfo=UTC),
+        finished_at=datetime(2026, 11, 27, 6, 9 if reused_comment else 0, tzinfo=UTC),
         require_blocker_reply=True,
         blocker_comment_id=blocker_id,
+        attempt_started_at=datetime(2026, 11, 27, 6, 4, tzinfo=UTC) if reused_comment else None,
     )
     if reply == "incomplete":
         with pytest.raises(PreflightError, match="not resumed"):
             asyncio.run(result)
     else:
         candidate = asyncio.run(result)
-        if reply == "missing":
+        if reply in {"missing", "append-stale", "append-missed"}:
             assert candidate is None
         else:
             assert candidate is not None
-            assert candidate.blocker_reply_ids == ("23",)
+            assert candidate.blocker_reply_ids == (("25",) if reused_comment else ("23",))

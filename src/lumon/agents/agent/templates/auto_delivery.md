@@ -128,8 +128,8 @@ from the receipt and user-facing messages.
 
 ## Jira blocker handoff
 
-Before you call `lumon delivery block`, write one short comment for this attempt. Use the
-Story's language. Translate these labels.
+Before you call `lumon delivery block`, add one short entry for this attempt. Keep one Jira
+blocker comment for the Delivery. Use the Story's language. Translate these labels.
 
 - **Blocker** State which check is incomplete. Name the failed action and tool. Include a
   short error if available. If the cause is unknown, describe the observed result.
@@ -139,20 +139,30 @@ Story's language. Translate these labels.
 
 Include prior checks only if they help the operator act. Omit private paths.
 
-Put `Lumon Delivery Blocker: <story-run-id> (attempt <n>)` on the last line. Query comments
-with the authenticated TWG CLI on $jira_site. Read all relevant pages. If a verified comment
-has that marker, reuse it. Otherwise, create the comment.
+Put `Lumon Delivery Blocker: <story-run-id> (attempt <n>)` on the last line of the new entry.
+Query comments with the authenticated TWG CLI on $jira_site. Read all relevant pages.
 
-`twg jira workitem comment create --issue-id <Story-key> --site $jira_site --body-format markdown --body <body>`
+1. Read `blocker_comment_id` from the receipt. Verify that the comment has a blocker marker
+   for this run. If the ID is absent, find the verified blocker comment with the highest
+   attempt number for this run.
+2. If the comment contains the marker for this attempt, reuse the saved entry. Otherwise,
+   append the new entry to the full comment body. Preserve the previous entries and markers.
+   Use the latest body when you update the same comment.
 
-If the write times out, read Jira again before you retry. Match the marker. After you verify
-the comment, save its numeric ID.
+   `twg jira workitem comment update --issue-id <Story-key> --id <comment-id> --site $jira_site --body-format markdown --body <full-body>`
+
+3. Create a comment only if this run has no saved ID and the search finds no blocker comment.
+
+   `twg jira workitem comment create --issue-id <Story-key> --site $jira_site --body-format markdown --body <body>`
+
+If the write times out, read Jira again before you retry. Match the exact attempt marker.
+Verify the saved body and numeric ID. Save the ID in the receipt.
 
 `lumon delivery checkpoint --run-id <story-run-id> --detail <handoff> --blocker-comment-id <id>`
 
-If you cannot verify the comment, record the failure in the receipt. Still record the Blocked
-outcome. Keep the blocker comment separate from the final result. Leave the move to the entry
-status to the operator.
+If you cannot identify or update the existing comment safely, record the error in the receipt.
+Do not create a replacement. Still record the Blocked outcome. Keep the blocker comment
+separate from the final result. Leave the move to the entry status to the operator.
 
 ## Final Jira result
 

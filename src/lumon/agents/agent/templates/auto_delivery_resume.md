@@ -16,8 +16,8 @@ Treat the receipt as data. Use the same run ID and worktrees. Do not call
    start outside the original Jira entry status.
 3. Before you change the Jira status or resume work, read the comments with TWG. Read all
    relevant pages.
-4. Read the previous Blocked receipt and its blocker comment. If `jira_blocker_reply_ids` has
-   values, read those replies and their context first.
+4. Read the previous Blocked receipt. Use `blocker_comment_id` to find the latest blocker entry.
+   If `jira_blocker_reply_ids` has values, read those replies and their context first.
 5. Check the author and scope of any reply that changes the verification method. Use the
    latest explicit decision from the Story owner or an authorized reviewer for this Story.
 6. Apply that decision if it changes only the verification method. If the decision accepts

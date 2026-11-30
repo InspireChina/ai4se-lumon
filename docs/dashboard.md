@@ -407,11 +407,11 @@ Jira re-entry is checked during the existing schedule, without a Codex turn.
 It requires Failed/Blocked/Stopped, a complete status changelog with a newer
 non-app-account status transition after that attempt finished, and a current
 match to the full saved JQL (including any Flag/sprint gates). For a Blocked
-delivery, the poll also requires a new human comment after that attempt's blocker
-comment. If an older attempt has no saved comment ID, the attempt's finish time
-sets the cutoff. The Agent receives the candidate reply IDs and reads the full
-comment context to check whether the reply addresses the blocker. If the Story
-owner or an authorized reviewer changes only the verification method, the Agent
+delivery, the poll also requires a new human comment or reply after the latest update to the
+blocker comment. If the comment is missing or still dates from an older attempt,
+the attempt's finish time sets the cutoff. The Agent receives the candidate reply
+IDs and checks the reply in context. If the Story owner or an authorized reviewer
+changes only the verification method, the Agent
 uses that decision for the Story. The JQL must contain
 an explicit `status = ...` or `status in (...)` entry gate; status-less queries
 remain manual-resume-only. Merely editing a card, keeping it in Ready for Dev,
@@ -424,8 +424,9 @@ the execution prompt therefore forbids the Agent from moving a card back to entr
 conditions to authorize its own retry. Fully daemonized/reparented or remote jobs
 need explicit capability cleanup; Stop does not undo external effects.
 
-For a Blocked attempt, the Agent uses TWG to leave one Jira comment in the Story's
-language. It leads with the failed action and the next step for the operator.
+The Agent uses TWG to keep one Jira blocker comment per Delivery. It appends the
+failed action and next step for each Blocked attempt in the Story's language.
+If a run has several older blocker comments, it continues the most recent one.
 The operator can reply on the Story and move it back to the configured entry
 status, such as **Ready for Dev**. The next eligible poll continues the same
 worktree and Delivery receipt. The Agent reconciles the

@@ -48,6 +48,11 @@ def test_delivery_document_preserves_literal_hook_text_and_lifecycle() -> None:
     assert "Use the Story's language" in blocker
     assert blocker.index("**Blocker**") < blocker.index("**Next action**")
     assert blocker.index("**Next action**") < blocker.index("Lumon Delivery Blocker:")
+    assert "If the comment contains the marker for this attempt, reuse the saved entry" in blocker
+    assert "append the new entry to the full comment body" in blocker
+    assert "Preserve the previous entries and markers" in blocker
+    assert "twg jira workitem comment update" in blocker
+    assert "Create a comment only if this run has no saved ID" in blocker
     handoff = normalized.split("## Final Jira result", 1)[1]
     assert "Use screenshots for static output such as email previews" in handoff
     assert "Identify a way to embed Jira native media before you write the result" in handoff

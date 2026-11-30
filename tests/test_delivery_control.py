@@ -126,7 +126,7 @@ def test_resume_preserves_attempt_checkpoint_and_rejects_stale_actions(
     assert resumed.attempt == 2 and resumed.run_id == run.run_id
     assert resumed.jira_reentry_id == "337133"
     assert resumed.checkpoint == run.checkpoint and resumed.result_comment_id == "50509"
-    assert resumed.blocker_comment_id is None
+    assert resumed.blocker_comment_id == "50601"
     assert resumed.started_at == run.started_at and resumed.attempt_started_at == poll.started_at
     newer = replace(run, run_id="newer", started_at=run.started_at + timedelta(seconds=1))
     service.run_store.save(workspace, newer)
@@ -135,6 +135,8 @@ def test_resume_preserves_attempt_checkpoint_and_rejects_stale_actions(
     archive = service.run_store.path_for(workspace, run.run_id) / "attempt-1.json"
     assert json.loads(archive.read_text())["state"] == "blocked"
     assert json.loads(archive.read_text())["blocker_comment_id"] == "50601"
+    with pytest.raises(PreflightError, match="Reuse the existing blocker comment"):
+        save_checkpoint(service.run_store, workspace, run.run_id, blocker_comment_id="50602")
     with pytest.raises(PreflightError, match="attempt changed"):
         request_stop(service.run_store, workspace, workspace_id, run.run_id, attempt=1)
     with pytest.raises(PreflightError, match="different archived"):
@@ -456,9 +458,11 @@ def test_poll_does_not_resume_without_post_terminal_jira_reentry(
         consumed_event_id: str | None = None,
         require_blocker_reply: bool = False,
         blocker_comment_id: str | None = None,
+        attempt_started_at: datetime | None = None,
     ) -> None:
         assert key == run.story_key and finished_at == run.finished_at
         assert require_blocker_reply and blocker_comment_id is None
+        assert attempt_started_at == run.started_at
         return None
 
     monkeypatch.setattr(JiraDeliveryTrigger, "find_candidate", no_candidate)
@@ -567,8 +571,10 @@ def test_jira_reentry_resumes_once_and_completed_receipt_stays_excluded(
         consumed_event_id: str | None = None,
         require_blocker_reply: bool = False,
         blocker_comment_id: str | None = None,
+        attempt_started_at: datetime | None = None,
     ) -> JiraDeliveryCandidate:
         assert require_blocker_reply and blocker_comment_id == "50601"
+        assert attempt_started_at == run.started_at
         matches.append(key)
         return JiraDeliveryCandidate(
             key, "Updated requirement", f"https://{jira_site}/browse/{key}", "70001", ("50602",)
@@ -585,6 +591,7 @@ def test_jira_reentry_resumes_once_and_completed_receipt_stays_excluded(
         ) -> AgentResult:
             current = service.run_store.load(root, run.run_id)
             assert current.attempt == 2 and "Explicit continuation" in prompt
+            assert '"blocker_comment_id": "50601"' in prompt
             assert '"jira_blocker_reply_ids": ["50602"]' in prompt
             instructions = " ".join(prompt.split())
             assert "latest explicit decision from the Story owner or an authorized reviewer" in (

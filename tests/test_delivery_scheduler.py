@@ -47,6 +47,7 @@ def _candidate(monkeypatch: pytest.MonkeyPatch) -> None:
         consumed_event_id: str | None = None,
         require_blocker_reply: bool = False,
         blocker_comment_id: str | None = None,
+        attempt_started_at: datetime | None = None,
     ) -> None:
         return None
 

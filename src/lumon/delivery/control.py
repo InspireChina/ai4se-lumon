@@ -75,7 +75,6 @@ def prepare_resume(
         else run.verification_summary,
         worktree_snapshot=snapshot,
         jira_reentry_id=reentry_id or run.jira_reentry_id,
-        blocker_comment_id=None,
     )
     store.save(workspace, resumed)
     store.restore_history(workspace, run_id)
@@ -106,7 +105,7 @@ def save_checkpoint(
             "Reuse the existing Delivery result comment instead of replacing its ID."
         )
     if blocker_comment_id and run.blocker_comment_id not in {None, blocker_comment_id}:
-        raise PreflightError("Reuse the existing blocker comment for this Delivery attempt.")
+        raise PreflightError("Reuse the existing blocker comment for this Delivery.")
     updated = replace(
         run,
         checkpoint=detail[:4000] if detail is not None else run.checkpoint,

@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
 from lumon.errors import PreflightError
 from lumon.tools.twg_jira import read_twg_jira
@@ -90,7 +90,8 @@ class _HistoryResponse(BaseModel):
 
 class _Comment(BaseModel):
     id: str = Field(pattern=r"^[0-9]+$")
-    created: datetime
+    created: AwareDatetime
+    updated: AwareDatetime | None = None
     author: _Author | None = None
     parent_id: str | None = Field(default=None, alias="parentId", coerce_numbers_to_str=True)
 
@@ -203,6 +204,7 @@ class JiraDeliveryTrigger:
         consumed_event_id: str | None = None,
         require_blocker_reply: bool = False,
         blocker_comment_id: str | None = None,
+        attempt_started_at: datetime | None = None,
     ) -> JiraDeliveryCandidate | None:
         """Require a complete, newer status transition AND a current match to all entry gates."""
 
@@ -249,7 +251,7 @@ class JiraDeliveryTrigger:
                 replies: tuple[str, ...] = ()
                 if require_blocker_reply:
                     replies = await self._blocker_replies(
-                        site, key, blocker_comment_id, finished_at
+                        site, key, blocker_comment_id, finished_at, attempt_started_at
                     )
                     if not replies:
                         return None
@@ -288,17 +290,26 @@ class JiraDeliveryTrigger:
         raise ValueError("Jira status history exceeds the detection limit.")
 
     async def _blocker_replies(
-        self, site: str, key: str, blocker_comment_id: str | None, finished_at: datetime
+        self,
+        site: str,
+        key: str,
+        blocker_comment_id: str | None,
+        finished_at: datetime,
+        attempt_started_at: datetime | None,
     ) -> tuple[str, ...]:
         comments = await self._comments(site, key)
-        since = next(
-            (comment.created for comment in comments if comment.id == blocker_comment_id),
-            finished_at,
-        )
+        blocker = next((comment for comment in comments if comment.id == blocker_comment_id), None)
+        since = finished_at
+        if blocker is not None:
+            posted_at = blocker.updated or blocker.created
+            # An unchanged comment from an older attempt cannot make its replies fresh again.
+            if attempt_started_at is None or posted_at >= attempt_started_at:
+                since = posted_at
         return tuple(
             comment.id
             for comment in sorted(comments, key=lambda item: item.created)
-            if comment.created > since
+            if comment.id != blocker_comment_id
+            and comment.created > since
             and comment.author is not None
             and comment.author.accountType == "atlassian"
             and comment.parent_id in {None, blocker_comment_id}
@@ -314,8 +325,6 @@ class JiraDeliveryTrigger:
                     "comment", "query", "--issue-id", key, "--first", "100", *arguments, site=site
                 )
             )
-            if any(comment.created.utcoffset() is None for comment in page.data):
-                raise ValueError("Jira comment timestamp has no timezone.")
             comments.extend(page.data)
             if not page.pageInfo.hasNextPage:
                 return comments

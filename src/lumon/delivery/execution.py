@@ -434,6 +434,7 @@ async def _select_delivery(
                 consumed_event_id=previous.jira_reentry_id,
                 require_blocker_reply=previous.state == DeliveryState.BLOCKED,
                 blocker_comment_id=previous.blocker_comment_id,
+                attempt_started_at=previous.attempt_started_at or previous.started_at,
             )
             if candidate is not None:
                 if service.settings_store.load(workspace_id).auto_delivery != settings:
@@ -483,6 +484,7 @@ def _resume_prompt(run: DeliveryRun | None, blocker_reply_ids: tuple[str, ...]) 
                 "checkpoint": run.checkpoint,
                 "current_worktrees": run.worktree_snapshot,
                 "result_comment_id": run.result_comment_id,
+                "blocker_comment_id": run.blocker_comment_id,
                 "jira_blocker_reply_ids": blocker_reply_ids,
                 "previous_attempt_receipt": (
                     f"lumon/runs/{run.run_id}/attempt-{run.attempt - 1}.json"
