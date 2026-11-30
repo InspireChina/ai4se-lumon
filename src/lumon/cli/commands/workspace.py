@@ -84,7 +84,11 @@ def prepare_repository(
     typer.echo(f"Remote {prepared.branch}: {prepared.remote_revision}")
     if prepared.history_covered is False:
         typer.echo(f"Git history is incomplete for the requested window: {prepared.history_issue}.")
-    if prepared.reused:
+    if prepared.fast_forwarded:
+        typer.echo("Existing Delivery worktree fast-forwarded to the fetched revision.")
+    elif prepared.fast_forward_attempted:
+        typer.echo("Delivery worktree could not fast-forward; existing files were preserved.")
+    elif prepared.reused:
         typer.echo(
             f"Existing worktree preserved (dirty={prepared.dirty}, "
             f"contains_remote={prepared.contains_remote})."

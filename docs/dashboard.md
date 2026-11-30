@@ -461,14 +461,16 @@ direct mode, without changing registered checkouts or unrelated edits.
 For each relevant Repository, the Agent prepares the configured remote branch with
 `lumon workspace prepare-repository <name> --task <Story-key> --mode delivery --json`.
 The result records the fetched commit and worktree, using the saved target/base
-override when set or the Repository branch otherwise. Existing task worktrees are
-never reset; if they do not contain the fetched commit, the Agent must resolve the
-divergence safely or block. This is an Agent instruction, not a sandbox that prevents
-an Agent from invoking other Git commands.
+override when set or the Repository branch otherwise. When an existing Delivery
+worktree is clean and can fast-forward, preparation moves it to the fetched commit.
+The result reports whether the fast-forward was attempted and completed. If local
+changes or divergent commits need reconciliation, the Agent handles them in the
+task worktree and repeats affected checks. Existing files and commits are preserved.
 Published modes require validation, scoped commits, remote read-back and, for PR
-mode, a verified PR link. Direct mode never force pushes. A moved or rejected target
-blocks delivery. Auto Delivery verifies the configured push or PR and leaves automatic
-deployments to repository automation. Auto-merges, releases and manually triggered
+mode, a verified PR link. Direct mode never force pushes. If the target moves, the
+Agent fetches and integrates it before retrying the normal push. Auto Delivery
+verifies the configured push or PR and leaves automatic deployments to repository
+automation. Auto-merges, releases and manually triggered
 deployment jobs are outside the publishing mode. Missing tools or credentials fail/block
 instead of triggering automatic credential repair.
 
@@ -595,7 +597,8 @@ task needs with `lumon workspace prepare-repository <name> --task <task-key>
 branch without updating the canonical checkout and returns a pinned revision and
 worktree path. Fetch failure never falls back to a stale checkout. Reusing an
 existing worktree preserves its files and reports whether it contains the latest
-fetched revision. The commit is current at fetch time; a remote can move again
+fetched revision. A clean Delivery worktree can fast-forward as described above.
+The commit is current at fetch time; a remote can move again
 while the task is running. Existing local-change inspection remains available
 when explicitly requested. Normal chat and steering do not fetch all Repositories.
 For history questions, `--history-days <N>` prepares the requested window and

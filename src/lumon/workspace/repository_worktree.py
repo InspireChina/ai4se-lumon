@@ -49,6 +49,8 @@ class PreparedWorktree:
     history_covered: bool | None = None
     history_issue: HistoryIssue | None = None
     isolated_history: bool = False
+    fast_forward_attempted: bool = False
+    fast_forwarded: bool = False
 
     def to_dict(self) -> dict[str, object]:
         """Return a JSON-safe preparation receipt without remote URLs."""
@@ -66,7 +68,8 @@ def prepare_worktree(
 ) -> PreparedWorktree:
     """Fetch one registered branch and create or safely reuse its task worktree.
 
-    The canonical checkout and any existing task worktree are never reset or pulled.
+    Preserve the canonical checkout and any task work in an existing worktree.
+    A clean Delivery worktree can fast-forward to the fetched revision.
     """
 
     root = WorkspaceLayout.from_root(workspace).root
@@ -304,6 +307,45 @@ def _prepare_locked(
             ).returncode
             == 0
         )
+        fast_forward_attempted = False
+        fast_forwarded = False
+        if mode == "delivery" and reused and not dirty and not contains_remote:
+            can_fast_forward = (
+                _git(
+                    destination, "merge-base", "--is-ancestor", current, revision, allowed=(0, 1)
+                ).returncode
+                == 0
+            )
+            if can_fast_forward:
+                fast_forward_attempted = True
+                merge = _git(
+                    destination,
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "submodule.recurse=false",
+                    "merge",
+                    "--ff-only",
+                    "--no-autostash",
+                    "--no-overwrite-ignore",
+                    revision,
+                    allowed=(0, 1, 128),
+                )
+                current = _git(destination, "rev-parse", "--verify", "HEAD").stdout.strip()
+                fast_forwarded = merge.returncode == 0 and current == revision
+                status = _git(destination, "status", "--porcelain=v1", "--untracked-files=normal")
+                dirty = bool(status.stdout)
+                contains_remote = (
+                    _git(
+                        destination,
+                        "merge-base",
+                        "--is-ancestor",
+                        revision,
+                        current,
+                        allowed=(0, 1),
+                    ).returncode
+                    == 0
+                )
         return PreparedWorktree(
             repository=repository.name,
             branch=repository.branch,
@@ -314,6 +356,8 @@ def _prepare_locked(
             reused=reused,
             dirty=dirty,
             contains_remote=contains_remote,
+            fast_forward_attempted=fast_forward_attempted,
+            fast_forwarded=fast_forwarded,
             shallow=shallow,
             history_covered=history_covered,
             history_issue=history_issue,

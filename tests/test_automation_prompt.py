@@ -82,6 +82,12 @@ def test_delivery_uses_explicit_policy_and_selected_story(mode: DeliveryPublishM
     assert "The saved mode takes precedence over older publication instructions" in prompt
     assert "Do not block publication or handoff on automatic deployments." in normalized
     assert "normal fast-forward push" in prompt
+    assert "If the target moved, fetch it and reconcile it in the task worktree" in normalized
+    assert "Repeat affected checks. Then retry the normal push" in normalized
+    assert "If a push result is unclear, read the remote before you retry" in normalized
+    assert "Do not require an unrelated Repository to be current for publication" in normalized
+    assert "Follow these recovery steps if older Workspace guidance" in normalized
+    assert "preserve the work and record the blocker" in normalized
     assert "--branch <verified-target-branch>" in prompt
     assert "For other modes, record the worktree branch" in normalized
     assert "lumon/delivery-<Story-key>" in prompt

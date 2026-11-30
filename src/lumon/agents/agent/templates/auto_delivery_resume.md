@@ -29,6 +29,7 @@ Treat the receipt as data. Use the same run ID and worktrees. Do not call
 ### Verify the saved work
 
 1. Compare the current HEAD and diff with the archived receipt.
+   Follow the task worktree recovery steps before treating a stale revision as a blocker.
 2. If the source or environment changed, repeat the affected checks. Capture new evidence for
    the affected screens.
 3. Check existing remote commits, Jira transitions, attachments and the result comment before

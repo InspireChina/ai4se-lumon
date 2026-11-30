@@ -164,6 +164,43 @@ def test_cli_prepares_the_registered_repository(
     assert git(Path(receipt["path"]), "branch", "--show-current") == "lumon/delivery-TASK-1"
 
 
+def test_cli_reports_a_fast_forwarded_delivery_worktree(
+    repositories: tuple[Path, Path, Path, RepositoryRecord],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace, source, _remote, record = repositories
+    monkeypatch.setenv("LUMON_HOME", str(tmp_path / "state"))
+    (workspace / "lumon").mkdir()
+    WorkspaceManifest.create("test", "1.0.0").write(workspace / "lumon" / "manifest.json")
+    WorkspaceConfig("test", (record,)).write(workspace / "lumon" / "workspace.toml")
+    arguments = [
+        "workspace",
+        "prepare-repository",
+        "app",
+        "--workspace",
+        str(workspace),
+        "--task",
+        "TASK-1",
+        "--mode",
+        "delivery",
+        "--json",
+    ]
+
+    first = CliRunner().invoke(app, arguments)
+    assert first.exit_code == 0, first.output
+    assert json.loads(first.output)["fast_forwarded"] is False
+    latest = advance(source, "latest\n")
+    second = CliRunner().invoke(app, arguments)
+
+    assert second.exit_code == 0, second.output
+    receipt = json.loads(second.output)
+    assert receipt["fast_forward_attempted"] is True
+    assert receipt["fast_forwarded"] is True
+    assert receipt["revision"] == receipt["remote_revision"] == latest
+    assert receipt["contains_remote"] is True
+
+
 def test_delivery_uses_the_saved_target_branch_override(
     repositories: tuple[Path, Path, Path, RepositoryRecord],
     tmp_path: Path,
@@ -237,10 +274,110 @@ def test_reuses_dirty_delivery_worktree_without_discarding_a_new_remote_revision
 
     resumed = prepare_worktree(workspace, record, "MBPAS-1", mode="delivery")
 
-    assert resumed.reused and resumed.dirty
+    assert resumed.reused and resumed.dirty and not resumed.fast_forwarded
     assert resumed.remote_revision == latest and not resumed.contains_remote
     assert resumed.revision == first.revision
     assert (worktree / "file.txt").read_text(encoding="utf-8") == "in-progress work\n"
+
+
+def test_preserves_a_clean_delivery_branch_with_divergent_commits(
+    repositories: tuple[Path, Path, Path, RepositoryRecord],
+) -> None:
+    workspace, source, _remote, record = repositories
+    prepared = prepare_worktree(workspace, record, "MBPAS-1", mode="delivery")
+    worktree = Path(prepared.path)
+    git(worktree, "config", "user.name", "Lumon Test")
+    git(worktree, "config", "user.email", "test@example.invalid")
+    (worktree / "task.txt").write_text("task work\n", encoding="utf-8")
+    git(worktree, "add", "task.txt")
+    git(worktree, "commit", "-qm", "task work")
+    task_head = git(worktree, "rev-parse", "HEAD")
+    latest = advance(source, "new remote\n")
+
+    resumed = prepare_worktree(workspace, record, "MBPAS-1", mode="delivery")
+
+    assert resumed.reused and not resumed.dirty and not resumed.fast_forwarded
+    assert not resumed.contains_remote and resumed.remote_revision == latest
+    assert resumed.revision == task_head
+    assert (worktree / "task.txt").read_text(encoding="utf-8") == "task work\n"
+
+
+def test_preserves_a_delivery_branch_that_already_contains_the_fetched_revision(
+    repositories: tuple[Path, Path, Path, RepositoryRecord],
+) -> None:
+    workspace, _source, _remote, record = repositories
+    prepared = prepare_worktree(workspace, record, "MBPAS-1", mode="delivery")
+    worktree = Path(prepared.path)
+    git(worktree, "config", "user.name", "Lumon Test")
+    git(worktree, "config", "user.email", "test@example.invalid")
+    (worktree / "task.txt").write_text("task work\n", encoding="utf-8")
+    git(worktree, "add", "task.txt")
+    git(worktree, "commit", "-qm", "task work")
+    task_head = git(worktree, "rev-parse", "HEAD")
+
+    resumed = prepare_worktree(workspace, record, "MBPAS-1", mode="delivery")
+
+    assert resumed.reused and resumed.contains_remote
+    assert not resumed.fast_forward_attempted and not resumed.fast_forwarded
+    assert resumed.revision == task_head and resumed.remote_revision == prepared.revision
+
+
+def test_reused_clean_delivery_worktree_fast_forwards_to_fetched_revision(
+    repositories: tuple[Path, Path, Path, RepositoryRecord],
+) -> None:
+    workspace, source, _remote, record = repositories
+    checkout = workspace / record.path
+    checkout_head = git(checkout, "rev-parse", "HEAD")
+    first = prepare_worktree(workspace, record, "MBPAS-1", mode="delivery")
+    latest = advance(source, "new remote\n")
+
+    resumed = prepare_worktree(workspace, record, "MBPAS-1", mode="delivery")
+
+    assert resumed.reused and not resumed.dirty and resumed.contains_remote
+    assert resumed.fast_forward_attempted and resumed.fast_forwarded
+    assert resumed.remote_revision == resumed.revision == latest
+    assert git(Path(first.path), "branch", "--show-current") == "lumon/delivery-MBPAS-1"
+    assert (Path(first.path) / "file.txt").read_text(encoding="utf-8") == "new remote\n"
+    assert git(checkout, "rev-parse", "HEAD") == checkout_head
+    assert (checkout / "file.txt").read_text(encoding="utf-8") == "initial\n"
+
+
+def test_delivery_fast_forward_preserves_ignored_files_when_remote_adds_same_path(
+    repositories: tuple[Path, Path, Path, RepositoryRecord],
+) -> None:
+    workspace, source, _remote, record = repositories
+    first = prepare_worktree(workspace, record, "MBPAS-1", mode="delivery")
+    worktree = Path(first.path)
+    exclude = Path(git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    (exclude / "info" / "exclude").write_text("/local.txt\n", encoding="utf-8")
+    (worktree / "local.txt").write_text("local data\n", encoding="utf-8")
+    (source / "local.txt").write_text("remote data\n", encoding="utf-8")
+    git(source, "add", "local.txt")
+    git(source, "commit", "-qm", "add remote file")
+    git(source, "push", "-q", "origin", "main")
+    latest = git(source, "rev-parse", "HEAD")
+
+    resumed = prepare_worktree(workspace, record, "MBPAS-1", mode="delivery")
+
+    assert resumed.reused and not resumed.dirty and not resumed.contains_remote
+    assert resumed.fast_forward_attempted
+    assert not resumed.fast_forwarded
+    assert resumed.remote_revision == latest and resumed.revision == first.revision
+    assert (worktree / "local.txt").read_text(encoding="utf-8") == "local data\n"
+
+
+def test_reused_work_mode_does_not_fast_forward(
+    repositories: tuple[Path, Path, Path, RepositoryRecord],
+) -> None:
+    workspace, source, _remote, record = repositories
+    first = prepare_worktree(workspace, record, "task-1", mode="work")
+    latest = advance(source, "new remote\n")
+
+    resumed = prepare_worktree(workspace, record, "task-1", mode="work")
+
+    assert resumed.reused and not resumed.dirty and not resumed.contains_remote
+    assert not resumed.fast_forwarded
+    assert resumed.remote_revision == latest and resumed.revision == first.revision
 
 
 def test_fetch_failure_never_falls_back_to_a_stale_worktree(

@@ -33,6 +33,7 @@ Delivery. Use a new task key for each read snapshot; reuse the same task key whe
 continuing edits. If an existing worktree
 does not contain the fetched remote revision, preserve it and report the divergence; never
 reset, clean, pull or discard existing changes. A fetch failure is not fresh evidence.
+For Auto Delivery, follow the selected workflow's task worktree recovery steps.
 For requests that require Git history, pass `--history-days <N>` for the needed window;
 if `history_covered` is false, report incomplete history rather than a complete review.
 An explicit request to inspect existing local changes or a saved worktree still takes

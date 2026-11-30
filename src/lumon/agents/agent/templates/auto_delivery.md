@@ -36,20 +36,43 @@ Target/base branch: $target_branch
 
 1. Use only Repositories registered for Auto Delivery. If the Story needs a different
    Repository, record the blocker.
-2. Before you read or change code, prepare each required Repository.
+2. Identify the Repositories needed for this Story. Do not require an unrelated Repository
+   to be current for publication. Before you read or change code, prepare each required
+   Repository.
 
    `lumon workspace prepare-repository <name> --workspace . --task <Story-key> --mode delivery --json`
 
 3. Use the returned worktree on `lumon/delivery-<Story-key>`. Save the fetched revision in the
    checkpoint.
 4. Use the saved branch override if set. Otherwise use the Repository's registered branch.
-5. If the returned target differs, record the blocker. If the fetch fails or the worktree
-   lacks the fetched revision, preserve the worktree and record the blocker.
+5. If the returned target differs from the saved policy, record the blocker.
 6. Read the Repository guidance. Preserve its registered checkout and unrelated edits. Do not
    reset the worktree.
 
 Use the Workspace capabilities and flows for this Story. Apply the publish rules in this
 prompt.
+
+### Recover the task worktree
+
+Follow these recovery steps if older Workspace guidance says to stop on a stale worktree.
+When preparation reuses a clean Delivery worktree, Lumon fast-forwards it when possible.
+Check `fast_forward_attempted`, `fast_forwarded`, `dirty`, `contains_remote` and the recorded
+revisions in the result.
+If the fetch fails, diagnose the error and try an available authorized route. Do not use a
+stale revision as current.
+
+If `contains_remote` is false, inspect the task worktree and the fetched revision. Preserve
+its tracked, untracked and ignored files. If the automatic fast-forward failed, diagnose and
+address the cause before you retry. If the branch can fast-forward, use
+`git -c core.hooksPath=/dev/null -c submodule.recurse=false merge --ff-only --no-autostash --no-overwrite-ignore <remote-revision>`
+in that worktree.
+If task changes or commits require reconciliation, integrate the fetched revision in the task
+worktree. Resolve conflicts when the intended result is clear. Preserve already published
+branch history. If the result is uncertain, preserve the work and record the blocker.
+
+After any source update, check the diff and compare it with the saved checkpoint. Repeat the
+affected tests and capture new visual evidence for affected screens. Save the new revision
+and check results in the checkpoint.
 
 ## Verify the change
 
@@ -81,7 +104,8 @@ mode. Use the matching Workspace capability.
    action, expected result and observed result.
 6. Save redacted screenshots in the run artifacts. Add a short recording when it helps verify
    an interaction.
-7. If a required visual check cannot run, record the failed action and block the Story.
+7. If a visual tool fails, diagnose the cause and try another available, authorized tool.
+   Complete independent checks while you investigate. Record any remaining verification gap.
 
 Use separate device and browser profiles, ports and project caches. Reuse compatible tools.
 Keep shared SDKs and resources from other tasks intact. Install prerequisites only within the
@@ -106,7 +130,14 @@ create a release, force push or merge a PR.
 | `local` | Keep the changes in the worktree. Do not commit, push or open a PR. |
 | `branch` | Commit the changes. Push only the isolated feature branch. Do not open a PR. |
 | `pr` | Commit the changes. Push the isolated feature branch. Create or reuse a PR against the configured base. Verify its source, base and URL. |
-| `direct` | Commit the changes. Read the target branch again. Use a normal fast-forward push of the worktree HEAD to that branch. If the target moved or rejected the push, block the Story. Do not open a PR. |
+| `direct` | Commit the changes. Read the target branch again. Use a normal fast-forward push of the worktree HEAD to that branch. Do not open a PR. |
+
+If the target moved, fetch it and reconcile it in the task worktree. Repeat affected checks.
+Then retry the normal push. If a push result is unclear, read the remote before you retry.
+If a tool fails, diagnose the cause and use an available authorized route. Continue other
+independent work. Block only when a required result still needs human input or access, or a
+conflict cannot be resolved safely. If an external dependency prevents a required result,
+exhaust available recovery options first. Record the exact remaining blocker.
 
 After a push, read the remote commit. Record the verified branch and commit. Include the
 verified PR URL only in `pr` mode. If a tool, authentication or publication check fails,
