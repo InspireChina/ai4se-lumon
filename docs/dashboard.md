@@ -410,7 +410,9 @@ match to the full saved JQL (including any Flag/sprint gates). For a Blocked
 delivery, the poll also requires a new human comment after that attempt's blocker
 comment. If an older attempt has no saved comment ID, the attempt's finish time
 sets the cutoff. The Agent receives the candidate reply IDs and reads the full
-comment context to check whether the reply addresses the blocker. The JQL must contain
+comment context to check whether the reply addresses the blocker. If the Story
+owner or an authorized reviewer changes only the verification method, the Agent
+uses that decision for the Story. The JQL must contain
 an explicit `status = ...` or `status in (...)` entry gate; status-less queries
 remain manual-resume-only. Merely editing a card, keeping it in Ready for Dev,
 or reusing an old transition does not resume it. Completed deliveries are never
