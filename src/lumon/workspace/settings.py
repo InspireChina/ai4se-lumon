@@ -17,7 +17,11 @@ from uuid import UUID
 import tomli_w
 from pydantic import ValidationError
 
-from lumon.auto_test.config import JIRA_PROJECT_KEY_PATTERN, AutoTestSettings
+from lumon.auto_test.config import (
+    JIRA_PROJECT_KEY_PATTERN,
+    AutoTestPlatformSettings,
+    AutoTestSettings,
+)
 from lumon.errors import InvalidInputError, PreflightError
 from lumon.tools.feishu_webhook import validate_webhook_url
 from lumon.workspace.registry import UserStateLayout
@@ -134,6 +138,35 @@ class WorkspaceSettingsStore:
 
         return self.layout.profile(workspace_id)
 
+    def _test_platforms_path(self, workspace_id: UUID) -> Path:
+        return self.path_for(workspace_id).with_name("auto-test-platforms.json")
+
+    def load_test_platforms(self, workspace_id: UUID) -> AutoTestPlatformSettings:
+        """Read platform definitions independently of the runner settings."""
+
+        path = self._test_platforms_path(workspace_id)
+        try:
+            return AutoTestPlatformSettings.model_validate_json(path.read_bytes())
+        except FileNotFoundError:
+            return AutoTestPlatformSettings()
+        except (OSError, ValidationError) as exc:
+            raise PreflightError(f"Unable to read Auto Test platforms: {path}") from exc
+
+    def save_test_platforms(self, workspace_id: UUID, settings: AutoTestPlatformSettings) -> None:
+        """Save platform definitions without changing the runner's profile."""
+
+        path = self._test_platforms_path(workspace_id)
+        try:
+            if settings.platforms is None:
+                path.unlink(missing_ok=True)
+                return
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        except OSError as exc:
+            raise PreflightError(f"Unable to save Auto Test platforms: {path}") from exc
+        for directory in (self.layout.root, self.layout.profiles, path.parent):
+            _secure_directory(directory)
+        _atomic_write(path, settings.model_dump_json().encode(), mode=0o600)
+
     def load(self, workspace_id: UUID) -> WorkspaceSettings:
         """Load a profile, returning safe defaults when it has not been created."""
 
@@ -189,6 +222,7 @@ class WorkspaceSettingsStore:
         try:
             path.unlink(missing_ok=True)
             path.with_name("skills.json").unlink(missing_ok=True)
+            self._test_platforms_path(workspace_id).unlink(missing_ok=True)
             if path.parent.is_dir() and not any(path.parent.iterdir()):
                 path.parent.rmdir()
             if self.layout.profiles.is_dir() and not any(self.layout.profiles.iterdir()):

@@ -2,7 +2,32 @@ export type WorkspaceHealth = "ready" | "missing" | "invalid";
 
 export type View = "overview" | "settings" | "repositories" | "agent" | "auto-delivery" | "auto-scan" | "auto-test" | "flows" | "capabilities" | "skills";
 
+export interface TestLoginProfile {
+  name: string;
+  username_variable: string;
+  password_variable: string;
+}
+
+export interface TestPlatformEnvironment {
+  name: string;
+  kind: "development" | "test" | "staging" | "uat";
+  description: string;
+  startup_command: string;
+  accounts: TestLoginProfile[];
+  selected_account: string;
+}
+
+export interface TestPlatformProfile {
+  name: string;
+  platform: "web" | "ios";
+  repository: string;
+  environments: TestPlatformEnvironment[];
+}
+
 export interface AutoTestSettings {
+  platforms?: TestPlatformProfile[] | null;
+  registered_repositories?: string[];
+  platforms_version?: string;
   enabled: boolean;
   schedule_expression: string;
   jira_site: string;

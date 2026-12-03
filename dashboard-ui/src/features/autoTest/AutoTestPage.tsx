@@ -36,7 +36,7 @@ const messages = {
     issue: "Jira 卡片", status: "狀態", results: "結果", started: "開始時間",
     stop: "停止", stopping: "正在停止", retry: "重測", publish: "重試 Jira 發佈",
     files: "測試證據", noRuns: "目前沒有測試記錄", next: "執行測試後，結果會顯示在這裡。",
-    configure: "請在「設定 → Jira」填寫站點和專案鍵，再到 Auto Test 設定中填寫觸發條件。", waiting: "正在查詢 Jira…",
+    configure: "請在「設定 → Jira」填寫站點和專案代碼，再到「自動測試」填寫觸發條件", waiting: "正在查詢 Jira…",
     loading: "正在載入測試…", workbook: "Excel 用例", recording: "錄屏",
     screenshot: "截圖", download: "下載", previewLoading: "正在載入預覽…",
     previewFailed: "無法載入預覽。請下載檔案後查看。",
@@ -51,7 +51,7 @@ const messages = {
     issue: "Jira 卡片", status: "状态", results: "结果", started: "开始时间",
     stop: "停止", stopping: "正在停止", retry: "重测", publish: "重试 Jira 发布",
     files: "测试证据", noRuns: "暂无测试记录", next: "执行测试后，结果会显示在这里。",
-    configure: "请在「配置 → Jira」填写站点和项目键，再到 Auto Test 配置中填写触发条件。", waiting: "正在查询 Jira…",
+    configure: "请在「配置 → Jira」填写站点和项目键，再到「自动测试」填写触发条件", waiting: "正在查询 Jira…",
     loading: "正在加载测试…", workbook: "Excel 用例", recording: "录屏",
     screenshot: "截图", download: "下载", previewLoading: "正在加载预览…",
     previewFailed: "无法加载预览。请下载文件后查看。",
@@ -169,7 +169,7 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
   return (
     <div className="page-stack auto-test">
       <div className="page-heading auto-test-heading">
-        <h1>Auto Test</h1>
+        <h1>{t("app.autoTest")}</h1>
         <div className="auto-test-toolbar">
           <button className="button button-secondary" type="button" onClick={onSettings}>
             <Settings size={15} aria-hidden="true" />{copy.settings}

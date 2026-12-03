@@ -85,7 +85,10 @@ export const dashboardApi = {
     return request(`/api/workspaces/${workspaceId}/auto-test/settings`, { cache: "no-store" });
   },
   saveAutoTestSettings(workspaceId: string, settings: Partial<AutoTestSettings>): Promise<AutoTestSettings> {
-    return request(`/api/workspaces/${workspaceId}/auto-test/settings`, { method: "PUT", body: JSON.stringify(settings) });
+    const { platforms_version: version, ...patch } = settings;
+    return request(`/api/workspaces/${workspaceId}/auto-test/settings`, {
+      method: "PUT", headers: version ? { "If-Match": `"${version}"` } : {}, body: JSON.stringify(patch),
+    });
   },
   autoTestHistory(workspaceId: string): Promise<AutoTestHistory> {
     return request(`/api/workspaces/${workspaceId}/auto-test/runs`, { cache: "no-store" });

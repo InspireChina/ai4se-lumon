@@ -1196,3 +1196,48 @@ def test_dashboard_settings_are_workspace_scoped_and_poll_is_off(
     assert client.get(f"/api/workspaces/{uuid4()}/auto-test/settings").status_code == 404
     assert client.get(prefix + "/runs").json() == {"runs": [], "poll": None, "starting": False}
     assert asyncio.run(auto_test.AutoTestService(registry).poll(workspace_id)).status == "disabled"
+
+
+def test_platform_profiles_round_trip_and_stale_edits(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    service = DashboardService(registry=registry, state_root=registry.layout.root)
+    client = TestClient(create_app(service))
+    runner_profile = service.settings_store.raw_snapshot(workspace_id)
+    path = f"/api/workspaces/{workspace_id}/auto-test/settings"
+    first = client.get(path).json()
+    assert first["registered_repositories"] == ["app"]
+    environments = [
+        {"name": "DEV", "kind": "development", "startup_command": "yarn start"},
+        {"name": "SIT", "kind": "test", "description": "Integration"},
+    ]
+    platforms = [
+        {"name": "Portal", "platform": "web", "repository": "app", "environments": environments},
+        {"name": "Mobile", "platform": "ios", "repository": "app", "environments": environments},
+    ]
+    headers = {"If-Match": f'"{first["platforms_version"]}"'}
+    saved = client.put(path, json={"platforms": platforms}, headers=headers)
+    assert saved.status_code == 200
+    assert service.settings_store.raw_snapshot(workspace_id) == runner_profile
+    assert client.get(path).json()["platforms"] == saved.json()["platforms"]
+    assert client.put(path, json={"platforms": []}, headers=headers).is_error
+    assert client.put(path, json={"platforms": [platforms[0], platforms[0]]}).status_code == 422
+    assert client.put(
+        path, json={"platforms": [{**platforms[0], "repository": "missing"}]}
+    ).is_error
+    before_schedule = client.put(path, json={"trigger_jql": "project = DEMO"}).json()
+    assert before_schedule["platforms"] == saved.json()["platforms"]
+
+    def fail_schedule(*_args: object) -> None:
+        raise PreflightError("Scheduler unavailable.")
+
+    monkeypatch.setattr("lumon.dashboard.auto_test_routes.AutoTestScheduler.apply", fail_schedule)
+    failed = client.put(
+        path,
+        json={"schedule_expression": "*/10 * * * *", "platforms": []},
+        headers={"If-Match": f'"{before_schedule["platforms_version"]}"'},
+    )
+    assert failed.is_error
+    assert client.get(path).json() == before_schedule

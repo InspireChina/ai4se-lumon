@@ -2,7 +2,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
 import { I18nProvider } from "../shared/i18n";
-import type { AgentSettings, AutoTestRun, AutoTestSettings, FlowDocument, WorkspaceListItem, WorkspaceSettings } from "../shared/types";
+import type { AgentSettings, AutoTestRun, AutoTestSettings, FlowDocument, TestPlatformProfile, WorkspaceListItem, WorkspaceSettings } from "../shared/types";
 import { ApiError, dashboardApi } from "./api";
 import { App } from "./App";
 
@@ -162,7 +162,13 @@ it("merges history into Agent, moves global configuration to Settings and protec
 it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independently and keeps history pages execution-only in %s", async (locale) => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   localStorage.setItem("lumon.locale", locale);
-  window.history.replaceState(null, "", "?workspace=workspace-one&view=settings");
+  window.history.replaceState(null, "", "?workspace=workspace-one&view=settings#auto-test-platforms");
+  const testLabels = {
+    en: { title: "Auto Test", add: "Add platform", save: "Save platform settings", scheduleHint: "Every 5 minutes" },
+    "zh-CN": { title: "自动测试", add: "添加平台", save: "保存平台配置", scheduleHint: "每 5 分钟" },
+    "zh-TW": { title: "自動測試", add: "新增平台", save: "儲存平台設定", scheduleHint: "每 5 分鐘" },
+  }[locale];
+  const autoTestNavigation = `.side-nav button[aria-label="${testLabels.title}"]`;
   let persisted: WorkspaceSettings = {
     ...structuredClone(settings),
     jira: { site: "example.atlassian.net", project: "TEST", configured: false },
@@ -175,7 +181,13 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
   vi.spyOn(dashboardApi, "getCodexCliStatus").mockResolvedValue({ status: "up_to_date", binary_path: "/test/codex", installed_version: "0.160.0", latest_version: "0.160.0" });
   vi.spyOn(dashboardApi, "getDeliveryHistory").mockResolvedValue({ runs: [], polls: [] });
   vi.spyOn(dashboardApi, "listScans").mockResolvedValue([]);
-  let savedTestSettings = testSettings;
+  const adminPortal: TestPlatformProfile = {
+    name: "Admin Portal", platform: "web", repository: "admin",
+    environments: [{ name: "DEV", kind: "development", description: "", startup_command: "yarn start", accounts: [], selected_account: "" }],
+  };
+  let savedTestSettings: AutoTestSettings = {
+    ...testSettings, platforms: [adminPortal], platforms_version: "saved-platforms",
+  };
   vi.spyOn(dashboardApi, "autoTestSettings").mockImplementation(async () => savedTestSettings);
   const saveTest = vi.spyOn(dashboardApi, "saveAutoTestSettings").mockImplementation(async (_id, update) => {
     savedTestSettings = { ...savedTestSettings, ...update };
@@ -209,6 +221,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
   });
   const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
   const container = document.createElement("div");
+  document.body.append(container);
   const root = createRoot(container);
   const field = (selector: string) => container.querySelector<HTMLInputElement | HTMLTextAreaElement>(selector)!;
   async function edit(selector: string, text: string): Promise<void> {
@@ -229,6 +242,16 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
   }
   try {
     await act(async () => root.render(<I18nProvider><App /></I18nProvider>));
+    expect(window.location.hash).toBe("#auto-test-settings");
+    const testPanel = container.querySelector("#auto-test-settings")!;
+    expect(Array.from(testPanel.querySelectorAll("h2"), (heading) => heading.textContent)).toEqual([testLabels.title]);
+    expect(testPanel.querySelector(".at-platform-actions button")?.textContent).toBe(testLabels.add);
+    expect(testPanel.querySelector(".at-card h4")?.textContent).toBe("Admin Portal");
+    expect(testPanel.querySelector("#auto-test-schedule-hint")?.textContent).toBe(testLabels.scheduleHint);
+    const platformGroup = testPanel.querySelector(".auto-test-settings-content .at-platforms")!;
+    const scheduleSave = testPanel.querySelector<HTMLButtonElement>(".settings-actions button")!;
+    expect(platformGroup.previousElementSibling).toBe(testPanel.querySelector("#auto-test-schedule-form"));
+    expect(platformGroup.compareDocumentPosition(scheduleSave) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     await edit("#auto-delivery-hooks", "Check approved Stories.\n\nVerify before delivery.");
     await edit("#auto-scan-hooks", "Create verified Bugs.\n\nReuse duplicates.");
     await edit("#auto-scan-lookback", "21");
@@ -259,7 +282,8 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     await click('.side-nav button[aria-label="Auto Scan"]');
     expect(container.querySelector(".settings-panel")).toBeNull();
     expect(container.querySelector(".scan-history-panel")).not.toBeNull();
-    await click('.side-nav button[aria-label="Auto Test"]');
+    await click(autoTestNavigation);
+    expect(container.querySelector(".auto-test h1")?.textContent).toBe(testLabels.title);
     expect(container.querySelector("#auto-test-settings")).toBeNull();
     expect(container.querySelector(".auto-test-history tbody")?.children).toHaveLength(2);
     expect(container.querySelector("#auto-test-run-title")).toBeNull();
@@ -273,6 +297,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     await click(".auto-test-back");
     await click(".auto-test-toolbar .button-secondary");
     expect(window.location.search).toContain("view=settings");
+    expect(window.location.hash).toBe("#auto-test-settings");
     const jira = ".jira-settings-panel";
     expect(container.querySelector(`${jira} h2`)?.textContent).toBe("Jira");
     expect(container.querySelectorAll(`${jira} input`)).toHaveLength(2);
@@ -303,8 +328,11 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     await edit("#jira-project", "QA");
     await edit("#auto-delivery-jql", 'status = "Ready for Dev"');
     await edit("#auto-delivery-hooks", "Verify release evidence.");
+    const launchField = "#auto-test-settings .at-card input";
+    await edit(launchField, "yarn start:dev");
+    expect(container.querySelector<HTMLButtonElement>('#auto-test-settings button[type="submit"]')?.disabled).toBe(true);
     await edit("#auto-test-jql", 'status = "Ready for Test"');
-    await click('.side-nav button[aria-label="Auto Test"]');
+    await click(autoTestNavigation);
     expect(confirm).toHaveBeenCalledTimes(3);
 
     await click(`${jira} button[type="button"]`);
@@ -320,19 +348,28 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     expect(field("#auto-delivery-jql").value).toBe('status = "Ready for Dev"');
     expect(field("#auto-test-jql").value).toBe('status = "Ready for Test"');
     expect(saveTest).not.toHaveBeenCalled();
-    await submit("#auto-test-settings form");
+    await click("#auto-test-settings .settings-actions button");
     expect(saveTest).toHaveBeenLastCalledWith("workspace-one", {
       enabled: false, schedule_expression: testSettings.schedule_expression,
       trigger_jql: 'status = "Ready for Test"',
     });
     expect(savedTestSettings.jira_project).toBe("QA");
+    expect(field(launchField).value).toBe("yarn start:dev");
+    const platformSave = Array.from(container.querySelectorAll<HTMLButtonElement>(".at-platform-actions button"))
+      .find(button => button.textContent === testLabels.save)!;
+    await act(async () => platformSave.click());
+    expect(saveTest).toHaveBeenLastCalledWith("workspace-one", {
+      platforms: [{ ...adminPortal, environments: [{ ...adminPortal.environments[0], startup_command: "yarn start:dev" }] }],
+      platforms_version: "saved-platforms",
+    });
     await click(".auto-delivery-settings-panel .settings-actions button");
     expect(persisted.auto_delivery.trigger_jql).toBe('status = "Ready for Dev"');
     expect(persisted.auto_delivery.jira_site).toBe("qa.atlassian.net");
-    await click('.side-nav button[aria-label="Auto Test"]');
+    await click(autoTestNavigation);
     expect(container.querySelector("#auto-test-settings")).toBeNull();
   } finally {
     await act(async () => root.unmount());
+    container.remove();
   }
 });
 

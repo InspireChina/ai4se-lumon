@@ -1,27 +1,26 @@
 import { FlaskConical, LoaderCircle, Save } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useI18n } from "../../shared/i18n";
+import { describeSchedule } from "../../shared/schedule";
 import type { AutoTestSettings } from "../../shared/types";
-
-const scheduleLabels = {
-  en: "Schedule (cron)",
-  "zh-TW": "排程（cron）",
-  "zh-CN": "计划（cron）",
-};
+import { AutoTestPlatforms } from "./AutoTestPlatforms";
 
 type TestControls = Pick<AutoTestSettings, "enabled" | "schedule_expression" | "trigger_jql">;
 
 export function AutoTestSettingsPanel({ settings, onDirtyChange, onSave }: {
   settings?: AutoTestSettings;
   onDirtyChange: (dirty: boolean) => void;
-  onSave: (settings: TestControls) => Promise<boolean>;
+  onSave: (update: Partial<AutoTestSettings>) => Promise<boolean>;
 }): React.JSX.Element {
-  const { locale, t } = useI18n();
+  const { t } = useI18n();
   const { enabled = false, schedule_expression = "", trigger_jql = "" } = settings ?? {};
   const [draft, setDraft] = useState<TestControls>({ enabled, schedule_expression, trigger_jql });
   const [saving, setSaving] = useState(false);
-  const dirty = draft.enabled !== enabled || draft.schedule_expression !== schedule_expression
+  const [platformDirty, setPlatformDirty] = useState(false);
+  const scheduleDirty = draft.enabled !== enabled || draft.schedule_expression !== schedule_expression
     || draft.trigger_jql !== trigger_jql;
+  const dirty = scheduleDirty || platformDirty;
+  const scheduleHint = describeSchedule(draft.schedule_expression, t);
 
   useEffect(() => {
     setDraft({ enabled, schedule_expression, trigger_jql });
@@ -34,7 +33,7 @@ export function AutoTestSettingsPanel({ settings, onDirtyChange, onSave }: {
   }
 
   async function save(): Promise<void> {
-    if (!settings || saving || !dirty) return;
+    if (!settings || saving || !scheduleDirty) return;
     setSaving(true);
     try {
       await onSave(draft);
@@ -48,15 +47,15 @@ export function AutoTestSettingsPanel({ settings, onDirtyChange, onSave }: {
       aria-labelledby="auto-test-settings-title" tabIndex={-1}>
       <div className="panel-heading">
         <div className="settings-title">
-          <span className="workspace-glyph glyph-violet"><FlaskConical size={18} aria-hidden="true" /></span>
-          <h2 id="auto-test-settings-title">Auto Test</h2>
+          <span className="workspace-glyph at-glyph-accent"><FlaskConical size={21} aria-hidden="true" /></span>
+          <h2 id="auto-test-settings-title">{t("app.autoTest")}</h2>
         </div>
         {settings && (
           <div className="settings-heading-actions">
-            {dirty && <span className="unsaved-label">{t("settings.unsaved")}</span>}
             <label className={`settings-toggle ${draft.enabled ? "is-enabled" : ""}`}>
               <span>{draft.enabled ? t("settings.enabled") : t("settings.disabled")}</span>
               <input type="checkbox" role="switch" checked={draft.enabled} disabled={saving}
+                aria-label={t("settings.autoTestToggleAria")}
                 onChange={(event) => edit("enabled", event.target.checked)} />
               <span className="settings-switch" aria-hidden="true"><span className="settings-switch-thumb" /></span>
             </label>
@@ -64,27 +63,38 @@ export function AutoTestSettingsPanel({ settings, onDirtyChange, onSave }: {
         )}
       </div>
       {settings ? (
-        <form onSubmit={(event) => { event.preventDefault(); void save(); }}>
-          <fieldset className="auto-test-settings-fields form-grid" disabled={saving}>
-            <label>
-              <span className="field-label">{scheduleLabels[locale]}</span>
-              <input name="schedule_expression" className="text-input mono" value={draft.schedule_expression}
-                onChange={(event) => edit("schedule_expression", event.target.value)} />
-            </label>
-            <label className="field-full">
-              <span className="field-label">{t("settings.jiraQuery")}</span>
-              <textarea id="auto-test-jql" className="text-input text-area mono" rows={5} maxLength={8000}
-                spellCheck={false} value={draft.trigger_jql} onChange={(event) => edit("trigger_jql", event.target.value)} />
-            </label>
-          </fieldset>
+        <>
+          <div className="auto-test-settings-content">
+            <form id="auto-test-schedule-form" onSubmit={(event) => { event.preventDefault(); void save(); }}>
+              <fieldset className="auto-test-settings-fields" disabled={saving}>
+                <label>
+                  <span className="field-label" id="auto-test-schedule-label">{t("settings.autoTestSchedule")}</span>
+                  <input name="schedule_expression" className="text-input mono" value={draft.schedule_expression}
+                    aria-labelledby="auto-test-schedule-label" aria-describedby={scheduleHint ? "auto-test-schedule-hint" : undefined}
+                    onChange={(event) => edit("schedule_expression", event.target.value)} />
+                  {scheduleHint && <span id="auto-test-schedule-hint" className="at-schedule-hint">{scheduleHint}</span>}
+                </label>
+                <label>
+                  <span className="field-label">{t("settings.jiraQuery")}</span>
+                  <textarea id="auto-test-jql" className="text-input text-area mono" rows={2} maxLength={8000}
+                    placeholder={t("settings.autoTestJqlPlaceholder")} spellCheck={false} value={draft.trigger_jql}
+                    onChange={(event) => edit("trigger_jql", event.target.value)} />
+                </label>
+              </fieldset>
+            </form>
+            <AutoTestPlatforms profiles={settings.platforms ?? []} version={settings.platforms_version}
+              repositories={settings.registered_repositories ?? []} onDirtyChange={setPlatformDirty}
+              onSave={(platforms, platforms_version) => onSave({ platforms, platforms_version })} />
+          </div>
           <div className="settings-actions">
-            <button type="submit" className="button button-primary" disabled={saving || !dirty}
-              aria-label={`${t("settings.webhookSave")} Auto Test`}>
+            {scheduleDirty && <span className="unsaved-label">{t("settings.unsaved")}</span>}
+            <button type="submit" form="auto-test-schedule-form" className="button button-primary"
+              disabled={saving || !scheduleDirty} aria-label={t("settings.autoTestSaveAria")}>
               {saving ? <LoaderCircle size={16} className="spin" aria-hidden="true" /> : <Save size={16} aria-hidden="true" />}
               {t("settings.webhookSave")}
             </button>
           </div>
-        </form>
+        </>
       ) : (
         <div className="loading-inline"><LoaderCircle className="spin" size={17} aria-hidden="true" />
           {t("app.readingWorkspace")}

@@ -45,6 +45,8 @@ import type {
   WorkspaceSettings,
 } from "../shared/types";
 
+const autoTestSettingsHash = "#auto-test-settings";
+
 export function App(): React.JSX.Element {
   const { t } = useI18n();
   const initialNavigation = readNavigation(window.location.search);
@@ -71,6 +73,8 @@ export function App(): React.JSX.Element {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [addingWorkspace, setAddingWorkspace] = useState(false);
   const focusAutoTestSettings = useRef(false);
+  const workspaceSettingsVisible = view === "settings" && !loading && !addingWorkspace
+    && workspaces.length > 0 && selectedId !== null && settings?.workspace_id === selectedId;
   const hasUnsavedWorkspaceChanges = settingsDirty || agentSettingsDirty || flowsDirty || capabilitiesDirty || repositoriesDirty;
   const viewLabels: Record<View, string> = {
     overview: t("app.overview"),
@@ -79,7 +83,7 @@ export function App(): React.JSX.Element {
     agent: t("app.agentSettings"),
     "auto-delivery": t("app.autoDelivery"),
     "auto-scan": t("app.autoScan"),
-    "auto-test": "Auto Test",
+    "auto-test": t("app.autoTest"),
     flows: t("app.flows"),
     capabilities: t("app.capabilities"),
     skills: t("app.skills"),
@@ -131,14 +135,19 @@ export function App(): React.JSX.Element {
   }, [selectedId, view, t]);
 
   useEffect(() => {
-    window.history.replaceState(null, "", writeNavigation({ workspaceId: selectedId, view }));
+    const hash = window.location.hash;
+    const autoTestLink = hash === autoTestSettingsHash || hash === "#auto-test-platforms";
+    const section = view === "settings" && (autoTestLink || focusAutoTestSettings.current) ? autoTestSettingsHash : "";
+    window.history.replaceState(null, "", writeNavigation({ workspaceId: selectedId, view }) + section);
   }, [selectedId, view]);
 
   useEffect(() => {
-    if (view !== "settings" || !settings || !focusAutoTestSettings.current) return;
+    if (!workspaceSettingsVisible || window.location.hash !== autoTestSettingsHash) return;
+    const section = document.getElementById("auto-test-settings");
+    if (focusAutoTestSettings.current) section?.focus({ preventScroll: true });
     focusAutoTestSettings.current = false;
-    document.getElementById("auto-test-settings")?.focus();
-  }, [settings, view]);
+    section?.scrollIntoView?.({ block: "start" });
+  }, [selectedId, workspaceSettingsVisible]);
 
   useEffect(() => {
     if (!notice) return;
@@ -318,7 +327,7 @@ export function App(): React.JSX.Element {
           <p className="nav-group-label">{t("app.automationGroup")}</p>
           <button className={view === "auto-delivery" ? "active" : ""} title={viewLabels["auto-delivery"]} aria-label={viewLabels["auto-delivery"]} aria-current={view === "auto-delivery" ? "page" : undefined} type="button" onClick={() => changeView("auto-delivery")}><Rocket size={17} /><span>{viewLabels["auto-delivery"]}</span></button>
           <button className={view === "auto-scan" ? "active" : ""} title={viewLabels["auto-scan"]} aria-label={viewLabels["auto-scan"]} aria-current={view === "auto-scan" ? "page" : undefined} type="button" onClick={() => changeView("auto-scan")}><ScanSearch size={17} /><span>{viewLabels["auto-scan"]}</span></button>
-          <button className={view === "auto-test" ? "active" : ""} title="Auto Test" aria-label="Auto Test" aria-current={view === "auto-test" ? "page" : undefined} type="button" onClick={() => changeView("auto-test")}><FlaskConical size={17} /><span>Auto Test</span></button>
+          <button className={view === "auto-test" ? "active" : ""} title={viewLabels["auto-test"]} aria-label={viewLabels["auto-test"]} aria-current={view === "auto-test" ? "page" : undefined} type="button" onClick={() => changeView("auto-test")}><FlaskConical size={17} /><span>{viewLabels["auto-test"]}</span></button>
           <p className="nav-group-label">{t("app.libraryGroup")}</p>
           <button className={view === "flows" ? "active" : ""} title={viewLabels.flows} aria-label={viewLabels.flows} aria-current={view === "flows" ? "page" : undefined} type="button" onClick={() => changeView("flows")}><GitBranch size={17} /><span>{viewLabels.flows}</span></button>
           <button className={view === "capabilities" ? "active" : ""} title={viewLabels.capabilities} aria-label={viewLabels.capabilities} aria-current={view === "capabilities" ? "page" : undefined} type="button" onClick={() => changeView("capabilities")}><Puzzle size={17} /><span>{viewLabels.capabilities}</span></button>

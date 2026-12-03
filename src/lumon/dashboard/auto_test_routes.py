@@ -4,17 +4,19 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import sys
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime
+from pathlib import Path
 from uuid import UUID
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import FileResponse
 
-from lumon.auto_test.config import AutoTestControls, AutoTestSettings
+from lumon.auto_test.config import AutoTestControls, AutoTestPlatformSettings, AutoTestSettings
 from lumon.auto_test.model import (
     Artifact,
     CaseStatus,
@@ -24,11 +26,18 @@ from lumon.auto_test.model import (
     RunStatus,
     TestRun,
 )
+from lumon.auto_test.platforms import platform_profiles
 from lumon.auto_test.scheduler import AutoTestScheduler
 from lumon.auto_test.service import AutoTestService
+from lumon.auto_test.sources import Sources
 from lumon.auto_test.workbook import WorkbookSheet, read_workbook_preview
 from lumon.errors import InvalidInputError, LumonError, PreflightError, WorkspaceNotFoundError
-from lumon.workspace.settings import validate_auto_test_settings
+from lumon.workspace.settings import WorkspaceSettings, validate_auto_test_settings
+
+
+class PlatformControls(AutoTestControls):
+    registered_repositories: tuple[str, ...]
+    platforms_version: str
 
 
 class AutoTestLaunch(Record):
@@ -67,21 +76,84 @@ def add_auto_test_routes(
     children: set[UUID] = set()
     waits: set[asyncio.Task[int]] = set()
 
-    @router.get(path + "/settings", response_model=AutoTestControls)
-    def settings(workspace_id: UUID) -> AutoTestControls:
-        service.store(workspace_id)
-        return service.settings_store.load(workspace_id).auto_test
+    def controls(
+        settings: AutoTestSettings, workspace_id: UUID, workspace: Path
+    ) -> PlatformControls:
+        stored = service.settings_store.load_test_platforms(workspace_id)
+        profiles = stored.platforms if stored.platforms is not None else platform_profiles(settings)
+        fingerprint = hashlib.sha256()
+        for profile in profiles:
+            fingerprint.update(profile.model_dump_json().encode())
+        return PlatformControls(
+            registered_repositories=tuple(
+                repo.name for repo in Sources(workspace, "settings").registered()
+            ),
+            platforms_version=fingerprint.hexdigest(),
+            enabled=settings.enabled,
+            schedule_expression=settings.schedule_expression,
+            jira_site=settings.jira_site,
+            jira_project=settings.jira_project,
+            trigger_jql=settings.trigger_jql,
+            platforms=profiles,
+        )
 
-    @router.put(path + "/settings", response_model=AutoTestControls)
+    def save_controls(
+        workspace: Path,
+        current: WorkspaceSettings,
+        effective: AutoTestSettings,
+        platform_update: AutoTestPlatformSettings | None,
+    ) -> None:
+        store = service.settings_store
+        workspace_id = current.workspace_id
+        profile_changed = effective != current.auto_test
+        snapshot = store.raw_snapshot(workspace_id) if profile_changed else None
+        previous_platforms = (
+            store.load_test_platforms(workspace_id) if platform_update is not None else None
+        )
+        platforms_saved = False
+        try:
+            if profile_changed:
+                store.save(replace(current, auto_test=effective))
+            if platform_update is not None:
+                store.save_test_platforms(workspace_id, platform_update)
+                platforms_saved = True
+            if (
+                current.auto_test.enabled != effective.enabled
+                or current.auto_test.schedule_expression != effective.schedule_expression
+            ):
+                scheduler.apply(workspace_id, workspace, effective)
+        except LumonError:
+            try:
+                if profile_changed:
+                    store.restore_raw(workspace_id, snapshot)
+            finally:
+                if platforms_saved and previous_platforms is not None:
+                    store.save_test_platforms(workspace_id, previous_platforms)
+            raise
+
+    @router.get(path + "/settings", response_model=PlatformControls)
+    def settings(workspace_id: UUID) -> PlatformControls:
+        registration = service.registry.find(workspace_id)
+        if registration is None:
+            raise WorkspaceNotFoundError("The Auto Test Workspace is not registered.")
+        return controls(
+            service.settings_store.load(workspace_id).auto_test, workspace_id, registration.path
+        )
+
+    @router.put(path + "/settings", response_model=PlatformControls)
     async def update_settings(
         request: Request, workspace_id: UUID, payload: AutoTestSettings
-    ) -> AutoTestControls:
+    ) -> PlatformControls:
         check_origin(request)
         registration = service.registry.find(workspace_id)
         if registration is None:
             raise WorkspaceNotFoundError("The Auto Test Workspace is not registered.")
         current = service.settings_store.load(workspace_id)
-        changes = {field: getattr(payload, field) for field in payload.model_fields_set}
+        changes = {
+            field: getattr(payload, field)
+            for field in payload.model_fields_set
+            if field != "platforms"
+        }
         effective = current.auto_test.model_copy(update=changes)
         if current.jira is not None and (
             effective.jira_site != current.jira.site
@@ -98,18 +170,20 @@ def add_auto_test_routes(
             if latest.auto_test != current.auto_test:
                 raise PreflightError("Auto Test settings changed. Reload before saving again.")
             current = latest
-        snapshot = service.settings_store.raw_snapshot(workspace_id)
-        try:
-            service.settings_store.save(replace(current, auto_test=effective))
-            if (
-                current.auto_test.enabled != effective.enabled
-                or current.auto_test.schedule_expression != effective.schedule_expression
+        platform_update = None
+        before = controls(current.auto_test, workspace_id, registration.path)
+        if "platforms" in payload.model_fields_set:
+            expected = request.headers.get("If-Match")
+            if expected and expected != f'"{before.platforms_version}"':
+                raise PreflightError("Platform settings changed. Reload before saving.")
+            if any(
+                profile.repository not in before.registered_repositories
+                for profile in (payload.platforms or ())
             ):
-                scheduler.apply(workspace_id, registration.path, effective)
-        except LumonError:
-            service.settings_store.restore_raw(workspace_id, snapshot)
-            raise
-        return effective
+                raise InvalidInputError("Select a registered Workspace repository.")
+            platform_update = AutoTestPlatformSettings(platforms=payload.platforms)
+        save_controls(registration.path, current, effective, platform_update)
+        return controls(effective, workspace_id, registration.path)
 
     @router.get(path + "/runs")
     def history(workspace_id: UUID) -> AutoTestHistory:

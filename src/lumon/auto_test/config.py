@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from pathlib import PurePosixPath
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
 Platform = Literal["web", "ios"]
 TestEnvironment = Literal["test", "staging", "development", "uat"]
@@ -115,7 +116,77 @@ class QABackend(SettingsModel):
 JIRA_PROJECT_KEY_PATTERN = r"[A-Z][A-Z0-9_]{1,63}"
 
 
-class AutoTestControls(SettingsModel):
+ProfileName = Annotated[str, Field(min_length=1, max_length=80)]
+CredentialReference = Annotated[str, Field(pattern=r"^LUMON_QA_[A-Z0-9_]{1,70}$")]
+
+
+def _unique_names(names: Iterable[str]) -> None:
+    seen: set[str] = set()
+    for name in names:
+        if name.casefold() in seen:
+            raise ValueError("Names must be unique within their group.")
+        seen.add(name.casefold())
+
+
+class LoginProfile(SettingsModel):
+    name: ProfileName
+    username_variable: CredentialReference
+    password_variable: CredentialReference
+
+    @model_validator(mode="after")
+    def distinct_variables(self) -> Self:
+        if self.username_variable == self.password_variable:
+            raise ValueError("Use different variables for the username and password.")
+        return self
+
+
+class PlatformEnvironment(SettingsModel):
+    name: ProfileName
+    kind: TestEnvironment
+    description: str = Field(default="", max_length=240)
+    startup_command: str = Field(default="", max_length=1024)
+    accounts: tuple[LoginProfile, ...] = Field(default=(), max_length=32)
+    selected_account: str = ""
+
+    @model_validator(mode="after")
+    def validate_accounts(self) -> Self:
+        names = [account.name for account in self.accounts]
+        _unique_names(names)
+        if self.selected_account and self.selected_account not in names:
+            raise ValueError("Select a login profile registered for this environment.")
+        return self
+
+
+class PlatformProfile(SettingsModel):
+    name: ProfileName
+    platform: Platform
+    repository: Identifier
+    # The first environment is the platform default.
+    environments: tuple[PlatformEnvironment, ...] = Field(min_length=1, max_length=32)
+
+    @field_validator("environments")
+    @classmethod
+    def distinct_environments(
+        cls, environments: tuple[PlatformEnvironment, ...]
+    ) -> tuple[PlatformEnvironment, ...]:
+        _unique_names(env.name for env in environments)
+        return environments
+
+
+class AutoTestPlatformSettings(SettingsModel):
+    platforms: tuple[PlatformProfile, ...] | None = Field(default=None, max_length=64)
+
+    @field_validator("platforms")
+    @classmethod
+    def distinct_platforms(
+        cls, platforms: tuple[PlatformProfile, ...] | None
+    ) -> tuple[PlatformProfile, ...] | None:
+        if platforms is not None:
+            _unique_names(profile.name for profile in platforms)
+        return platforms
+
+
+class AutoTestControls(AutoTestPlatformSettings):
     enabled: StrictBool = False
     schedule_expression: str = "*/5 * * * *"
     jira_site: str = Field(default="", pattern=r"^([a-z0-9][a-z0-9-]*\.atlassian\.net)?$")

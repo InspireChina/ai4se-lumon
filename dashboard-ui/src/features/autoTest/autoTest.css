@@ -315,14 +315,6 @@
 .auto-test-empty h2 { margin: 0; font-size: 17px; }
 .auto-test-empty p { margin: 8px 0 0; font-size: 13px; color: var(--muted); }
 
-.auto-test-settings-panel { scroll-margin-block-start: 100px; }
-.auto-test-settings-fields {
-  min-width: 0;
-  border: 0;
-  margin: 0;
-  padding: 22px 24px;
-}
-
 @media (max-width: 760px) {
   .auto-test-history .auto-test-table-date { display: none; }
   .auto-test-history thead th:first-child { width: 50%; }
