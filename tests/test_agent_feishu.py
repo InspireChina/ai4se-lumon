@@ -620,6 +620,62 @@ def test_channel_enriches_a_reply_with_quoted_text_and_images(
     ]
 
 
+def test_channel_keeps_a_question_batched_with_its_email_card(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        feishu_module,
+        "_sdk_module",
+        SimpleNamespace(
+            FeishuChannel=_FakeSdkChannel,
+            PolicyConfig=_FakePolicy,
+            InboundConfig=_FakeInbound,
+        ),
+    )
+    card = {
+        **_raw("p2p", "Release approval preview"),
+        "id": "om-card",
+        "raw_content_type": "interactive",
+        "create_time": 1000,
+        "content": SimpleNamespace(card={"title": "Release approval", "elements": []}),
+    }
+    question = {
+        **_raw("p2p", "Does this affect us?"),
+        "id": "om-question",
+        "raw_content_type": "text",
+        "create_time": 1280,
+        "reply": {"message_id": "om-card"},
+    }
+    # Fetching the card payload can finish after normalizing the reply.
+    batch = {
+        **card,
+        "body_text": "Does this affect us?\n\n[interactive]",
+        "batched_sources": [question, card],
+    }
+    received: list[InboundMessage] = []
+    channel = AgentFeishuChannel(AgentConfig())
+
+    async def run() -> None:
+        async def handler(message: InboundMessage) -> None:
+            received.append(message)
+
+        await channel.connect(handler)
+        sdk = _FakeSdkChannel.instance
+        assert sdk is not None
+        sdk.quoted_messages["om-card"] = card
+        await sdk.handlers["message"](batch)
+        await channel.disconnect()
+
+    asyncio.run(run())
+
+    assert [message.message_id for message in received] == ["om-card", "om-question"]
+    assert received[0].should_defer
+    assert received[1].text == (
+        "<feishu-quoted-message>\nRelease approval\n</feishu-quoted-message>\n\n"
+        "Does this affect us?"
+    )
+
+
 def test_channel_enriches_first_group_thread_reply_from_raw_parent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

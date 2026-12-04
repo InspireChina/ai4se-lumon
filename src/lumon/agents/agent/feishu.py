@@ -276,10 +276,11 @@ class AgentFeishuChannel:
         handler, loop = self._handler, self._loop
         if handler is None or loop is None:
             return
-        message = normalize_message(raw_message)
-        if message is not None:
-            message = await self._attach_quoted_message(message, raw_message)
-            await _dispatch_to_agent(loop, handler(message))
+        for source in _inbound_sources(raw_message):
+            message = normalize_message(source)
+            if message is not None:
+                message = await self._attach_quoted_message(message, source)
+                await _dispatch_to_agent(loop, handler(message))
 
     async def _attach_quoted_message(
         self,
@@ -361,6 +362,25 @@ async def _dispatch_to_agent(
         await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(callback, loop))
 
 
+def _inbound_sources(raw: object) -> tuple[object, ...]:
+    batch = _value(raw, "batched_sources", None)
+    if isinstance(batch, list):
+        sources = cast(list[object], batch)
+        if any(_is_sdk_card(source) for source in sources):
+            # Fetching a card can finish after a later reply has been normalized.
+            return tuple(sorted(sources, key=_card_batch_order))
+    return (raw,)
+
+
+def _card_batch_order(raw: object) -> tuple[int, bool]:
+    timestamp = _value(raw, "create_time", 0)
+    return (timestamp if isinstance(timestamp, int) else 0, not _is_sdk_card(raw))
+
+
+def _is_sdk_card(raw: object) -> bool:
+    return _value(raw, "raw_content_type", None) == "interactive"
+
+
 def normalize_message(raw: object) -> InboundMessage | None:
     """Convert an SDK message into the small message contract Agent consumes."""
 
@@ -419,8 +439,11 @@ def normalize_message(raw: object) -> InboundMessage | None:
         thread_id=thread_id,
         root_id=root_id,
         images=images,
-        card_only=_has_interactive_card(_value(raw, "content", None))
-        and (not plain_text or plain_text.casefold() in {"[interactive]", "[card]"}),
+        card_only=_is_sdk_card(raw)
+        or (
+            _has_interactive_card(_value(raw, "content", None))
+            and (not plain_text or plain_text.casefold() in {"[interactive]", "[card]"})
+        ),
         sender_union_id=_optional_text(_value(sender, "union_id", None)),
     )
 
