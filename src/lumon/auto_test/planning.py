@@ -9,7 +9,7 @@ from pathlib import Path
 from pydantic import Field, ValidationError
 
 from lumon.auto_test.codex_runner import AutoTestTool, CodexTestRunner
-from lumon.auto_test.config import AutoTestSettings
+from lumon.auto_test.config import AUTO_TEST_TIMEOUT_SECONDS, AutoTestSettings
 from lumon.auto_test.jira import JiraIssue
 from lumon.auto_test.model import Case, CasePlan, Record
 from lumon.auto_test.platforms import planner_platform_context
@@ -110,10 +110,10 @@ class CasePlanner:
             ),
             input_schema=SourceRequest.model_json_schema(),
             handle=read_source,
-            max_calls=32,
+            max_calls=None,
         )
         prompt = f"Jira and repository evidence (JSON)\n{evidence}"
-        async with asyncio.timeout(1200):
+        async with asyncio.timeout(AUTO_TEST_TIMEOUT_SECONDS):
             planned = await self._draft(prompt, tool, instructions)
             try:
                 plan = validate_plan(planned.plan, issue)
@@ -128,7 +128,11 @@ class CasePlanner:
 
     async def _draft(self, prompt: str, tool: AutoTestTool, instructions: str) -> PlannedTest:
         reply = await self.codex.turn(
-            prompt, tool, PlannedTest.model_json_schema(), instructions=instructions, timeout=1200
+            prompt,
+            tool,
+            PlannedTest.model_json_schema(),
+            instructions=instructions,
+            timeout=AUTO_TEST_TIMEOUT_SECONDS,
         )
         try:
             return PlannedTest.model_validate_json(reply)

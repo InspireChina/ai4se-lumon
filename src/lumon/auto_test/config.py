@@ -20,6 +20,7 @@ JiraStatusName = Annotated[
 ]
 DEFAULT_QA_STATUS = "IN QA"
 DEFAULT_BLOCKED_STATUS = "Block"
+AUTO_TEST_TIMEOUT_SECONDS = 120 * 60
 _PRODUCTION_MARKER = re.compile(r"(?:^|[.:_-])(?:prod|production)(?:$|[.:_-])", re.I)
 
 

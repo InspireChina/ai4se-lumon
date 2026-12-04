@@ -469,9 +469,12 @@ def test_agent_discovers_web_build_from_pinned_source_without_a_profile(
                 evidence = turn["params"]["input"][0]["text"]
                 assert '"registered_test_environments": ["uat"]' in evidence
                 assert "uat.example.test" not in evidence
-                context = call("source", {"repository": "app", "action": "read",
-                                          "query": "package.json"})
-                assert "fixture-build" in context["text"]
+                for index in range(33):
+                    context = call(
+                        f"source-{index}",
+                        {"repository": "app", "action": "read", "query": "package.json"},
+                    )
+                    assert "fixture-build" in context["text"]
                 lock = call("lock", {"repository": "app", "action": "read", "query": "yarn.lock"})
                 assert "Lockfile present: yarn.lock" in lock["text"]
                 assert "# yarn lockfile" not in lock["text"]
@@ -2197,6 +2200,7 @@ def test_planner_corrects_unanchored_checks(
     )
     assert planned.plan == good.plan
     assert "positive anchor" in runner.turn.await_args_list[1].args[0]
+    assert [call.kwargs["timeout"] for call in runner.turn.await_args_list] == [7200, 7200]
 
 
 def test_planner_platform_context_omits_credentials_and_commands() -> None:

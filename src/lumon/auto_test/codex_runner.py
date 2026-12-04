@@ -39,7 +39,7 @@ class AutoTestTool:
     description: str
     input_schema: dict[str, object]
     handle: Callable[[object], Awaitable[dict[str, str]]]
-    max_calls: int
+    max_calls: int | None
 
 
 class CodexTestRunner:
@@ -200,7 +200,7 @@ async def _handle_call(
         or params.get("namespace") is not None
     ):
         raise PreflightError("Codex sent an unexpected Auto Test tool request.")
-    if len(calls) >= tool.max_calls:
+    if tool.max_calls is not None and len(calls) >= tool.max_calls:
         raise PreflightError("Codex exceeded the Auto Test tool call limit.")
     calls.add(call_id)
     reply = await tool.handle(params.get("arguments"))

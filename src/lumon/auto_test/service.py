@@ -20,7 +20,12 @@ from pydantic import ValidationError
 
 from lumon.agents.agent.config import AgentConfigStore
 from lumon.auto_test.codex_runner import AutoTestTool, CodexTestRunner, agent_test_runner
-from lumon.auto_test.config import AutoTestSettings, Platform, jira_status_matches
+from lumon.auto_test.config import (
+    AUTO_TEST_TIMEOUT_SECONDS,
+    AutoTestSettings,
+    Platform,
+    jira_status_matches,
+)
 from lumon.auto_test.drivers import ScreenRequest
 from lumon.auto_test.jira import (
     JiraError,
@@ -644,7 +649,7 @@ async def _until_stopped(
 ) -> None:
     task = asyncio.create_task(operation)
     try:
-        async with asyncio.timeout(90 * 60):
+        async with asyncio.timeout(AUTO_TEST_TIMEOUT_SECONDS):
             while not task.done():
                 if store.stopping(run_id):
                     raise _Stopped()
