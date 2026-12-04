@@ -7,20 +7,26 @@ import os
 import re
 import tempfile
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import tomli_w
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
 from lumon.auto_test.config import (
     JIRA_PROJECT_KEY_PATTERN,
+    PLATFORM_CREDENTIALS_STORAGE,
     AutoTestPlatformSettings,
     AutoTestSettings,
+    LoginProfile,
+    PlatformEnvironment,
+    PlatformProfile,
+    SavedLoginProfile,
     jira_status_matches,
 )
 from lumon.errors import InvalidInputError, PreflightError
@@ -153,6 +159,33 @@ class WorkspaceSettingsStore:
         except (OSError, ValidationError) as exc:
             raise PreflightError(f"Unable to read Auto Test platforms: {path}") from exc
 
+    def prepare_test_platforms_update(
+        self, workspace_id: UUID, platforms: tuple[PlatformProfile, ...] | None
+    ) -> AutoTestPlatformSettings:
+        if platforms is None:
+            return AutoTestPlatformSettings()
+        saved: dict[UUID, SecretStr] = {}
+        for profile in self.load_test_platforms(workspace_id).platforms or ():
+            for environment in profile.environments:
+                for account in environment.accounts:
+                    if (
+                        isinstance(account, SavedLoginProfile)
+                        and account.credential_id
+                        and account.password
+                    ):
+                        saved[account.credential_id] = account.password
+
+        updated: list[PlatformProfile] = []
+        for profile in platforms:
+            environments: list[PlatformEnvironment] = []
+            for environment in profile.environments:
+                accounts = tuple(
+                    _with_saved_password(account, saved) for account in environment.accounts
+                )
+                environments.append(environment.model_copy(update={"accounts": accounts}))
+            updated.append(profile.model_copy(update={"environments": tuple(environments)}))
+        return AutoTestPlatformSettings(platforms=tuple(updated))
+
     def save_test_platforms(self, workspace_id: UUID, settings: AutoTestPlatformSettings) -> None:
         """Save platform definitions without changing the runner's profile."""
 
@@ -166,7 +199,8 @@ class WorkspaceSettingsStore:
             raise PreflightError(f"Unable to save Auto Test platforms: {path}") from exc
         for directory in (self.layout.root, self.layout.profiles, path.parent):
             _secure_directory(directory)
-        _atomic_write(path, settings.model_dump_json().encode(), mode=0o600)
+        content = settings.model_dump_json(context=PLATFORM_CREDENTIALS_STORAGE)
+        _atomic_write(path, content.encode(), mode=0o600)
 
     def load(self, workspace_id: UUID) -> WorkspaceSettings:
         """Load a profile, returning safe defaults when it has not been created."""
@@ -253,6 +287,17 @@ class WorkspaceSettingsStore:
                 raise PreflightError(f"Unable to roll back Workspace settings: {path}") from exc
             return
         _atomic_write(path, snapshot, mode=0o600)
+
+
+def _with_saved_password(account: LoginProfile, saved: Mapping[UUID, SecretStr]) -> LoginProfile:
+    if not isinstance(account, SavedLoginProfile):
+        return account
+    if account.password is not None:
+        return account.model_copy(update={"credential_id": uuid4()})
+    password = saved.get(account.credential_id) if account.credential_id is not None else None
+    if password is None:
+        raise InvalidInputError("Enter a password for the login profile.")
+    return account.model_copy(update={"password": password})
 
 
 def masked_webhook_url(url: str | None) -> str | None:

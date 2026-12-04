@@ -10,6 +10,8 @@ export function newEnvironment(name: string, kind: Environment["kind"]): Environ
 
 export type PlatformEditorMode = "add" | "edit" | "accounts";
 
+const defaultVariables = { username_variable: "LUMON_QA_USERNAME", password_variable: "LUMON_QA_PASSWORD" };
+
 function replaceAt<T>(items: T[], index: number, updated: T): T[] {
   return items.map((item, i) => i === index ? updated : item);
 }
@@ -44,17 +46,17 @@ function LoginProfileFields({ environment, labels: l, compact = false, onChange 
     pendingFocus.current = null;
   }, [accounts.length]);
 
-  function editAccount(index: number, patch: Partial<TestLoginProfile>): void {
-    const account = accounts[index];
+  function editAccount(index: number, account: TestLoginProfile): void {
+    const previous = accounts[index];
     onChange({
-      accounts: replaceAt(accounts, index, { ...account, ...patch }),
-      selected_account: account.name && selected_account === account.name ? patch.name ?? account.name : selected_account,
+      accounts: replaceAt(accounts, index, account),
+      selected_account: previous.name && selected_account === previous.name ? account.name : selected_account,
     });
   }
 
   function addAccount(): void {
     if (compact) pendingFocus.current = "name";
-    onChange({ accounts: [...accounts, { name: "", username_variable: "", password_variable: "" }] });
+    onChange({ accounts: [...accounts, { name: "", ...defaultVariables, username: "" }] });
   }
 
   function removeAccount(index: number): void {
@@ -81,16 +83,20 @@ function LoginProfileFields({ environment, labels: l, compact = false, onChange 
       <label className="at-profile-name"><span>{l.profileName}</span>
         <input ref={index === accounts.length - 1 ? lastName : undefined}
           className="text-input" required maxLength={80} value={account.name}
-          onChange={e => editAccount(index, { name: e.target.value })} />
+          onChange={e => editAccount(index, { ...account, name: e.target.value })} />
       </label>
       <div className="at-pair">
-        <label><span>{l.user}</span>
-          <input className="text-input mono" required pattern="LUMON_QA_[A-Z0-9_]{1,70}" spellCheck={false}
-            value={account.username_variable} onChange={e => editAccount(index, { username_variable: e.target.value })} />
+        <label><span>{l.username}</span>
+          <input className="text-input" required={account.username !== undefined} maxLength={512}
+            autoComplete="off" spellCheck={false} value={account.username ?? ""}
+            onChange={e => editAccount(index, { ...account, username: e.target.value })} />
         </label>
-        <label><span>{l.password}</span>
-          <input className="text-input mono" required pattern="LUMON_QA_[A-Z0-9_]{1,70}" spellCheck={false}
-            value={account.password_variable} onChange={e => editAccount(index, { password_variable: e.target.value })} />
+        <label><span>{l.loginPassword}</span>
+          <input className="text-input" type="password" required={account.username !== undefined && !account.credential_id} maxLength={4096}
+            autoComplete="new-password" placeholder={account.credential_id ? l.savedPassword : undefined}
+            value={account.password ?? ""} onChange={e => editAccount(index, {
+              ...account, username: account.username ?? "", password: e.target.value || null,
+            })} />
         </label>
       </div>
       <button type="button" className="button at-icon-button at-remove" aria-label={l.remove} title={l.remove}
@@ -152,17 +158,15 @@ export function PlatformEditor({ initial, mode, labels: l, names, repositories, 
 
   function save(): void {
     const environments = profile.environments;
-    if (!profile.name.trim() || environments.some(env => !env.name.trim() || env.accounts.some(account => !account.name.trim()))) {
+    const incompleteAccount = (account: TestLoginProfile) => !account.name.trim()
+      || (account.username !== undefined && (!account.username.trim() || (!account.password && !account.credential_id)));
+    if (!profile.name.trim() || environments.some(env => !env.name.trim() || env.accounts.some(incompleteAccount))) {
       setError(l.required);
       return;
     }
     if (duplicates([...names.map(name => ({ name })), profile]) || duplicates(environments)
       || environments.some(env => duplicates(env.accounts))) {
       setError(l.duplicate);
-      return;
-    }
-    if (environments.some(env => env.accounts.some(account => account.username_variable === account.password_variable))) {
-      setError(l.different);
       return;
     }
     onSave(profile);

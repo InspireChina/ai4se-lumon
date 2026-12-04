@@ -1,5 +1,5 @@
 import {
-  ArrowLeft, ArrowUpRight, ChevronRight, Download, FileSpreadsheet, FlaskConical, Image, LoaderCircle,
+  ArrowLeft, ArrowUpRight, Check, ChevronRight, Download, FileSpreadsheet, FlaskConical, Image, LoaderCircle,
   Play, RotateCw, Settings, Square, Video, Workflow,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -33,6 +33,8 @@ const messages = {
     preflight: "Preflight", claiming: "Claiming Jira card", gaps: "Coverage gaps", cases: "Test cases", provenance: "Provenance",
     preconditions: "Preconditions", testData: "Test data", expected: "Expected", observed: "Observed",
     idle: "No eligible Jira issues.", publication: "Jira publication",
+    progress: "Run progress", noActive: "No test running", attempts: "Run history", runCount: "{count} runs",
+    latest: "Latest run", elapsed: "Elapsed", finished: "Finished", duration: "Duration", criteria: "Acceptance criteria",
   },
   "zh-TW": {
     run: "立即執行", runs: "測試記錄", settings: "設定", workflow: "流程",
@@ -50,6 +52,8 @@ const messages = {
     preflight: "環境預檢", claiming: "認領 Jira 卡片", gaps: "覆蓋缺口", cases: "測試用例", provenance: "來源",
     preconditions: "前置條件", testData: "測試資料", expected: "預期結果", observed: "實際結果",
     idle: "沒有符合條件的 Jira 卡片。", publication: "Jira 發佈",
+    progress: "執行進度", noActive: "目前沒有執行中的測試", attempts: "執行記錄", runCount: "{count} 次執行",
+    latest: "最近執行", elapsed: "已用時間", finished: "結束時間", duration: "執行時間", criteria: "驗收標準",
   },
   "zh-CN": {
     run: "立即执行", runs: "测试记录", settings: "配置", workflow: "流程",
@@ -67,11 +71,24 @@ const messages = {
     preflight: "环境预检", claiming: "认领 Jira 卡片", gaps: "覆盖缺口", cases: "测试用例", provenance: "来源",
     preconditions: "前置条件", testData: "测试数据", expected: "预期结果", observed: "实际结果",
     idle: "没有符合条件的 Jira 卡片。", publication: "Jira 发布",
+    progress: "执行进度", noActive: "当前没有执行中的测试", attempts: "执行记录", runCount: "{count} 次执行",
+    latest: "最近执行", elapsed: "已用时间", finished: "结束时间", duration: "执行时间", criteria: "验收标准",
   },
 };
 type Copy = (typeof messages)[keyof typeof messages];
 
 const outcomes = ["passed", "failed", "review", "blocked", "not_run"] as const;
+const stages = ["preflight", "claiming", "planning", "building", "testing"] as const;
+
+function issueRowId(run: AutoTestRun): string {
+  return `auto-test-open-${run.jira_site.toLowerCase()}-${run.issue_key}`;
+}
+
+function runDuration(run: AutoTestRun, now: number): string {
+  const end = run.status === "running" ? now : Date.parse(run.finished_at ?? "");
+  const seconds = Math.max(0, Math.floor((end - Date.parse(run.started_at)) / 1000));
+  return Number.isFinite(seconds) ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : "—";
+}
 
 function RunStatus({ run, copy }: { run: AutoTestRun; copy: Copy }): React.JSX.Element {
   const style = run.status === "completed" ? "ready"
@@ -84,19 +101,21 @@ function RunStatus({ run, copy }: { run: AutoTestRun; copy: Copy }): React.JSX.E
 
 function phaseLabel(run: AutoTestRun, copy: Copy): string {
   if (run.status !== "running") return "";
-  const phase = run.phase;
-  return phase === "planning" || phase === "building" || phase === "testing" || phase === "preflight" || phase === "claiming" ? copy[phase] : "";
+  const phase = stages.find((stage) => stage === run.phase);
+  return phase ? copy[phase] : "";
 }
 
 export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React.JSX.Element {
   const { locale, t } = useI18n();
   const copy = messages[locale];
   const [history, setHistory] = useState<AutoTestHistory>();
-  const [currentId, setCurrentId] = useState<string>();
+  const [selection, setSelection] = useState<{ issue: AutoTestRun; run: AutoTestRun }>();
   const [workflowOpen, setWorkflowOpen] = useState(false);
-  const returnTo = useRef<string | undefined>(undefined);
+  const returnTo = useRef<{ origin: string; row: string } | undefined>(undefined);
   const [configured, setConfigured] = useState<boolean>();
   const [pending, setPending] = useState(false);
+  const [now, setNow] = useState(Date.now);
+  const issueRunId = selection?.issue.run_id;
   const reportError = useCallback((error: unknown) => {
     onError(error instanceof ApiError ? error.message : t("app.dashboardRequestFailed"));
   }, [onError, t]);
@@ -116,7 +135,7 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
       if (refreshing) return;
       refreshing = true;
       try {
-        const next = await dashboardApi.autoTestHistory(workspaceId);
+        const next = await dashboardApi.autoTestHistory(workspaceId, issueRunId);
         if (current) setHistory(next);
       } catch (error: unknown) {
         if (current) reportError(error);
@@ -127,14 +146,14 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
     void refresh();
     const timer = window.setInterval(() => void refresh(), 2500);
     return () => { current = false; window.clearInterval(timer); };
-  }, [workspaceId, reportError]);
+  }, [workspaceId, issueRunId, reportError]);
 
   async function perform(request: () => Promise<unknown>): Promise<boolean> {
     setPending(true);
     onError(null);
     try {
       await request();
-      setHistory(await dashboardApi.autoTestHistory(workspaceId));
+      setHistory(await dashboardApi.autoTestHistory(workspaceId, issueRunId));
       return true;
     } catch (error: unknown) {
       reportError(error);
@@ -145,30 +164,54 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
   }
 
   const runs = history?.runs ?? [];
-  const active = runs.find((run) => run.status === "running");
-  const selected = runs.find((run) => run.run_id === currentId);
-  const selectedId = selected?.run_id;
-  const busy = Boolean(history?.starting || active);
+  const active = history?.active_run ?? undefined;
+  const hasRunning = Boolean(active);
+  const attempts = selection ? (history?.attempts ?? []).filter((run) => issueRowId(run) === issueRowId(selection.issue)) : [];
+  const selected = selection && (
+    (active?.run_id === selection.run.run_id ? active : undefined)
+    ?? runs.find((run) => run.run_id === selection.run.run_id)
+    ?? attempts.find((run) => run.run_id === selection.run.run_id)
+    ?? selection.run
+  );
+  const busy = Boolean(history?.starting || hasRunning);
   const status = history?.poll;
-  const checking = Boolean(history?.starting && !active);
-  const pollMessage = checking ? copy.waiting : status?.detail || (status?.status === "idle" ? copy.idle : "");
+  const checking = Boolean(history?.starting && !hasRunning);
+  const pollMessage = busy ? "" : status?.detail || (status?.status === "idle" ? copy.idle : "");
   const date = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" });
 
   useEffect(() => {
-    if (selectedId) {
+    if (issueRunId) {
       document.getElementById("auto-test-run-title")?.focus();
     } else if (returnTo.current) {
-      document.getElementById(`auto-test-open-${returnTo.current}`)?.focus();
+      const { origin, row } = returnTo.current;
+      (document.getElementById(origin) ?? document.getElementById(row))?.focus();
     }
-  }, [selectedId]); // Polling updates a run in place without moving focus.
+  }, [issueRunId]);
+
+  useEffect(() => {
+    if (!hasRunning) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [hasRunning]);
+
+  function openIssue(run: AutoTestRun, origin = issueRowId(run)): void {
+    returnTo.current = { origin, row: issueRowId(run) };
+    setSelection({ issue: run, run });
+  }
+
+  function stop(run: AutoTestRun): void {
+    void perform(() => dashboardApi.stopAutoTest(workspaceId, run.run_id));
+  }
 
   if (selected) {
     return <div className="auto-test">
-      <RunDetail run={selected} workspaceId={workspaceId} copy={copy} started={date.format(new Date(selected.started_at))}
-        pending={pending} busy={busy} perform={perform} onBack={() => setCurrentId(undefined)}
+      <IssueDetail run={selected} attempts={attempts} workspaceId={workspaceId} copy={copy} date={date} now={now}
+        pending={pending} busy={busy} perform={perform} onBack={() => setSelection(undefined)} onStop={() => stop(selected)}
+        onSelect={(run) => setSelection((current) => current && { ...current, run })}
         onRetest={async () => {
           if (await perform(() => dashboardApi.startAutoTest(workspaceId, selected.run_id))) {
-            setCurrentId((current) => current === selected.run_id ? undefined : current);
+            setSelection((current) => current?.run.run_id === selected.run_id ? undefined : current);
           }
         }} />
     </div>;
@@ -192,12 +235,11 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
           </button>
         </div>
       </div>
+      {history && <RunningProgress run={active} checking={checking} pending={pending} copy={copy} date={date} now={now}
+        onOpen={(run) => openIssue(run, "auto-test-running-open")} onStop={stop} />}
       {pollMessage && <p className="auto-test-poll" role="status">{pollMessage}</p>}
       {runs.length ? (
-        <RunTable runs={runs} copy={copy} date={date} onOpen={(runId) => {
-          returnTo.current = runId;
-          setCurrentId(runId);
-        }} />
+        <RunTable runs={runs} copy={copy} date={date} onOpen={openIssue} />
       ) : (
         <section className="auto-test-empty" aria-live="polite">
           <span className="auto-test-empty-icon"><FlaskConical size={22} aria-hidden="true" /></span>
@@ -210,8 +252,58 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
   );
 }
 
+function RunningProgress({ run, checking, pending, copy, date, now, onOpen, onStop }: {
+  run?: AutoTestRun; checking: boolean; pending: boolean; copy: Copy;
+  date: Intl.DateTimeFormat; now: number; onOpen: (run: AutoTestRun) => void; onStop: (run: AutoTestRun) => void;
+}): React.JSX.Element {
+  const stageIndex = stages.findIndex((stage) => stage === run?.phase);
+  return <section className="panel delivery-progress-panel auto-test-running" aria-labelledby="auto-test-running-title">
+    <div className="panel-heading">
+      <h2 id="auto-test-running-title">{copy.running}</h2>
+      {run && <button className="button button-secondary" type="button" disabled={pending || run.stopping} onClick={() => onStop(run)}>
+        {run.stopping ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Square size={14} aria-hidden="true" />}
+        {run.stopping ? copy.stopping : copy.stop}
+      </button>}
+    </div>
+    {run ? <div className="delivery-progress-body">
+      <div className="delivery-facts auto-test-running-facts">
+        <div><span>{copy.issue}</span>
+          <button id="auto-test-running-open" className="auto-test-running-open" type="button" onClick={() => onOpen(run)}>
+            <span className="auto-test-issue-key">{run.issue_key}</span> <strong>{run.issue_title}</strong>
+          </button>
+        </div>
+        <div><span>{copy.started}</span><time dateTime={run.started_at}>{date.format(new Date(run.started_at))}</time></div>
+        <div><span>{copy.elapsed}</span><strong>{runDuration(run, now)}</strong></div>
+      </div>
+      <ol className="delivery-stages auto-test-stages" aria-label={copy.progress}>
+        {stages.map((stage, index) => {
+          const current = index === stageIndex;
+          const complete = index < stageIndex;
+          return <li key={stage} className={complete ? "is-complete" : current ? `is-active${run.stopping ? "" : " is-running"}` : undefined}
+            aria-current={current ? "step" : undefined}>
+            <span className="delivery-stage-marker" aria-hidden="true">
+              {complete ? <Check size={13} /> : current && !run.stopping ? <LoaderCircle size={13} className="spin" /> : <span className="auto-test-stage-dot" />}
+            </span>
+            <span>{copy[stage]}</span>
+          </li>;
+        })}
+      </ol>
+    </div> : <p className="auto-test-running-empty" role="status">
+      {checking && <LoaderCircle size={15} className="spin" aria-hidden="true" />}
+      {checking ? copy.waiting : copy.noActive}
+    </p>}
+  </section>;
+}
+
+function RunResults({ run, copy }: { run: AutoTestRun; copy: Copy }): React.JSX.Element {
+  const results = outcomes.filter((name) => run.counts[name]);
+  return results.length ? <ul className="auto-test-result-summary">
+    {results.map((name) => <li key={name} className={`is-${name}`}><strong>{run.counts[name]}</strong> {copy[name]}</li>)}
+  </ul> : <span>—</span>;
+}
+
 function RunTable({ runs, copy, date, onOpen }: {
-  runs: AutoTestRun[]; copy: Copy; date: Intl.DateTimeFormat; onOpen: (runId: string) => void;
+  runs: AutoTestRun[]; copy: Copy; date: Intl.DateTimeFormat; onOpen: (run: AutoTestRun) => void;
 }): React.JSX.Element {
   return (
     <table className="auto-test-history" aria-label={copy.runs}>
@@ -220,19 +312,22 @@ function RunTable({ runs, copy, date, onOpen }: {
           <th scope="col">{copy.issue}</th>
           <th scope="col">{copy.status}</th>
           <th scope="col" className="auto-test-table-results">{copy.results}</th>
-          <th scope="col" className="auto-test-table-date">{copy.started}</th>
+          <th scope="col" className="auto-test-table-date">{copy.latest}</th>
         </tr>
       </thead>
       <tbody>
         {runs.map((run) => {
-          const hasResults = outcomes.some((name) => run.counts[name]);
           const phase = phaseLabel(run, copy);
-          return <tr key={run.run_id}>
+          const showSite = runs.some((other) => other !== run && other.issue_key === run.issue_key);
+          return <tr key={issueRowId(run)}>
             <th scope="row">
-              <button id={`auto-test-open-${run.run_id}`} type="button" className="auto-test-open"
-                onClick={() => onOpen(run.run_id)}>
+              <button id={issueRowId(run)} type="button" className="auto-test-open" onClick={() => onOpen(run)}>
                 <span className="auto-test-open-name">
-                  <span className="auto-test-issue-key">{run.issue_key}</span>
+                  <span className="auto-test-issue-meta">
+                    <span className="auto-test-issue-key">{run.issue_key}</span>
+                    {showSite && <span>{run.jira_site}</span>}
+                    {run.attempt_count > 1 && <span>{copy.runCount.replace("{count}", String(run.attempt_count))}</span>}
+                  </span>
                   <strong>{run.issue_title}</strong>
                 </span>
                 <ChevronRight size={15} aria-hidden="true" />
@@ -242,15 +337,7 @@ function RunTable({ runs, copy, date, onOpen }: {
               <RunStatus run={run} copy={copy} />
               {phase && <span className="auto-test-table-phase">{phase}</span>}
             </td>
-            <td className="auto-test-table-results">
-              {hasResults ? <ul className="auto-test-result-summary">
-                {outcomes.filter((name) => run.counts[name]).map((name) => (
-                  <li key={name} className={`is-${name}`}>
-                    <strong>{run.counts[name]}</strong> {copy[name]}
-                  </li>
-                ))}
-              </ul> : "—"}
-            </td>
+            <td className="auto-test-table-results"><RunResults run={run} copy={copy} /></td>
             <td className="auto-test-table-date">
               <time dateTime={run.started_at}>{date.format(new Date(run.started_at))}</time>
             </td>
@@ -261,26 +348,12 @@ function RunTable({ runs, copy, date, onOpen }: {
   );
 }
 
-function RunDetail({ run, workspaceId, copy, started, pending, busy, perform, onBack, onRetest }: {
-  run: AutoTestRun; workspaceId: string; copy: Copy; pending: boolean; busy: boolean;
-  started: string; perform: (request: () => Promise<unknown>) => Promise<boolean>;
-  onBack: () => void; onRetest: () => Promise<void>;
+function IssueDetail({ run, attempts, workspaceId, copy, date, now, pending, busy, perform, onBack, onSelect, onStop, onRetest }: {
+  run: AutoTestRun; attempts: AutoTestRun[]; workspaceId: string; copy: Copy; pending: boolean; busy: boolean;
+  date: Intl.DateTimeFormat; now: number; perform: (request: () => Promise<unknown>) => Promise<boolean>;
+  onBack: () => void; onSelect: (run: AutoTestRun) => void; onStop: () => void; onRetest: () => Promise<void>;
 }): React.JSX.Element {
-  const [preview, setPreview] = useState<EvidenceFile>();
-  const [detail, setDetail] = useState<AutoTestRunDetail>();
-  const [detailError, setDetailError] = useState<string>();
-  const counts = JSON.stringify(run.counts);
-  useEffect(() => {
-    const controller = new AbortController();
-    void dashboardApi.autoTestRun(workspaceId, run.run_id, controller.signal).then((value) => {
-      if (!controller.signal.aborted) { setDetail(value); setDetailError(undefined); }
-    }).catch((error: unknown) => {
-      if (!controller.signal.aborted) setDetailError(error instanceof Error ? error.message : copy.previewFailed);
-    });
-    return () => controller.abort();
-  }, [workspaceId, run.run_id, run.status, run.phase, run.detail, run.jira.status, run.artifacts.length, counts, copy.previewFailed]);
   const issue = `https://${run.jira_site}/browse/${run.issue_key}`;
-  const fileBase = `/api/workspaces/${workspaceId}/auto-test/runs/${run.run_id}/artifacts/`;
   const phase = phaseLabel(run, copy);
 
   return (
@@ -296,13 +369,12 @@ function RunDetail({ run, workspaceId, copy, started, pending, busy, perform, on
           <h1 id="auto-test-run-title" tabIndex={-1}>{run.issue_title}</h1>
           <div className="auto-test-detail-meta">
             <RunStatus run={run} copy={copy} />
-            <time dateTime={run.started_at}>{started}</time>
             {phase && <span role="status">{phase}</span>}
           </div>
         </div>
         {run.status === "running" ? (
           <button className="button button-secondary" type="button" disabled={pending || run.stopping}
-            onClick={() => void perform(() => dashboardApi.stopAutoTest(workspaceId, run.run_id))}>
+            onClick={onStop}>
             <Square size={14} aria-hidden="true" />{run.stopping ? copy.stopping : copy.stop}
           </button>
         ) : (
@@ -312,13 +384,66 @@ function RunDetail({ run, workspaceId, copy, started, pending, busy, perform, on
         )}
       </header>
 
-      <dl className="auto-test-outcomes">
+      {(attempts.length > 1 || run.attempt_count > 1) && (
+        <section className="panel auto-test-attempts" aria-labelledby="auto-test-attempts-title">
+          <div className="panel-heading"><h2 id="auto-test-attempts-title">{copy.attempts}</h2></div>
+          {attempts.length > 0 ? (
+            <div className="auto-test-attempt-scroll">
+              <table className="auto-test-history auto-test-attempt-table" aria-labelledby="auto-test-attempts-title">
+                <thead><tr><th scope="col">{copy.started}</th><th scope="col">{copy.status}</th>
+                  <th scope="col" className="auto-test-table-results">{copy.results}</th><th scope="col">{copy.duration}</th></tr></thead>
+                <tbody>{attempts.map((attempt) => <tr key={attempt.run_id} className={attempt.run_id === run.run_id ? "is-selected" : undefined}>
+                  <th scope="row"><button className="auto-test-attempt-open" type="button"
+                    aria-current={attempt.run_id === run.run_id ? "true" : undefined} onClick={() => onSelect(attempt)}>
+                    <time dateTime={attempt.started_at}>{date.format(new Date(attempt.started_at))}</time>
+                  </button></th>
+                  <td><RunStatus run={attempt} copy={copy} /></td>
+                  <td className="auto-test-table-results"><RunResults run={attempt} copy={copy} /></td>
+                  <td className="auto-test-attempt-duration">{runDuration(attempt, now)}</td>
+                </tr>)}</tbody>
+              </table>
+            </div>
+          ) : <p className="auto-test-running-empty" role="status">{copy.loading}</p>}
+        </section>
+      )}
+
+      <dl className="auto-test-run-timing">
+        <div><dt>{copy.started}</dt><dd><time dateTime={run.started_at}>{date.format(new Date(run.started_at))}</time></dd></div>
+        {run.finished_at && <div><dt>{copy.finished}</dt><dd><time dateTime={run.finished_at}>{date.format(new Date(run.finished_at))}</time></dd></div>}
+        {(run.finished_at || run.status === "running") && <div><dt>{copy.duration}</dt><dd>{runDuration(run, now)}</dd></div>}
+      </dl>
+      <RunDetail key={run.run_id} run={run} workspaceId={workspaceId} copy={copy} pending={pending} busy={busy} perform={perform} />
+    </article>
+  );
+}
+
+function RunDetail({ run, workspaceId, copy, pending, busy, perform }: {
+  run: AutoTestRun; workspaceId: string; copy: Copy; pending: boolean; busy: boolean;
+  perform: (request: () => Promise<unknown>) => Promise<boolean>;
+}): React.JSX.Element {
+  const [preview, setPreview] = useState<EvidenceFile>();
+  const [detail, setDetail] = useState<AutoTestRunDetail>();
+  const [detailError, setDetailError] = useState<string>();
+  const counts = JSON.stringify(run.counts);
+  useEffect(() => {
+    const controller = new AbortController();
+    void dashboardApi.autoTestRun(workspaceId, run.run_id, controller.signal).then((value) => {
+      if (!controller.signal.aborted) { setDetail(value); setDetailError(undefined); }
+    }).catch((error: unknown) => {
+      if (!controller.signal.aborted) setDetailError(error instanceof Error ? error.message : copy.previewFailed);
+    });
+    return () => controller.abort();
+  }, [workspaceId, run.run_id, run.status, run.phase, run.detail, run.jira.status, run.artifacts.length, counts, copy.previewFailed]);
+  const fileBase = `/api/workspaces/${workspaceId}/auto-test/runs/${run.run_id}/artifacts/`;
+
+  return <>
+      {outcomes.some((name) => run.counts[name]) && <dl className="auto-test-outcomes">
         {outcomes.filter((name) => name !== "not_run" || run.counts.not_run).map((name) => (
           <div key={name} className={run.counts[name] ? `has-count is-${name}` : undefined}>
             <dt>{copy[name]}</dt><dd>{run.counts[name] ?? 0}</dd>
           </div>
         ))}
-      </dl>
+      </dl>}
       {run.detail && <p className="auto-test-notes">{run.detail}</p>}
 
       {detailError && <p role="alert">{detailError}</p>}
@@ -330,6 +455,11 @@ function RunDetail({ run, workspaceId, copy, started, pending, busy, perform, on
         </section>}
       {detail && detail.gaps.length > 0 && <section className="auto-test-case-list"><h2>{copy.gaps}</h2>
         <ul>{detail.gaps.map((gap, index) => <li key={index}>{gap}</li>)}</ul></section>}
+      {detail && detail.criteria.length > 0 && <section className="auto-test-case-list"><h2>{copy.criteria}</h2>
+        <dl className="auto-test-criteria">{detail.criteria.map((criterion) => <div key={criterion.id}>
+          <dt>{criterion.id}</dt><dd>{criterion.quote}</dd>
+        </div>)}</dl>
+      </section>}
       {detail && detail.cases.length > 0 && <section className="auto-test-case-list"><h2>{copy.cases}</h2>
         {detail.cases.map((item) => <article key={item.case_id} className="auto-test-case">
           <h3>{item.case_id} · {item.title} <span className={`status-pill status-${item.status === "passed" ? "ready" : item.status === "failed" || item.status === "blocked" ? "warning" : "neutral"}`}>{copy[item.status]}</span></h3>
@@ -387,6 +517,5 @@ function RunDetail({ run, workspaceId, copy, started, pending, busy, perform, on
           )}
         </section>
       )}
-    </article>
-  );
+  </>;
 }

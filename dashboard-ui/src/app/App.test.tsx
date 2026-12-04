@@ -197,13 +197,14 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
   const testJira = vi.spyOn(dashboardApi, "testJira").mockResolvedValue({ success: true, detail: "Connected to Jira project QA." });
   const latestRun: AutoTestRun = {
     run_id: "current", issue_key: "TEST-2", issue_title: "Checkout draft", jira_site: "example.atlassian.net",
-    started_at: "2026-11-20T04:00:00Z", status: "completed", phase: "finished", detail: "",
+    started_at: "2026-11-20T04:00:00Z", finished_at: "2026-11-20T04:01:00Z", status: "completed", phase: "finished", detail: "",
+    attempt_count: 1,
     stopping: false, publishable: true, counts: { passed: 1 },
     artifacts: [{ filename: "draft.xlsx", kind: "workbook", case_id: null, platform: null, attempt: null }],
     jira: { status: "published", detail: "", comment_id: "100" },
   };
   vi.spyOn(dashboardApi, "autoTestHistory").mockResolvedValue({
-    starting: false, poll: null,
+    starting: false, poll: null, active_run: null, attempts: [],
     runs: [latestRun, { ...latestRun, run_id: "older", issue_key: "TEST-1", issue_title: "Edit profile", artifacts: [] }],
   });
   const save = vi.spyOn(dashboardApi, "updateSettings").mockImplementation(async (_id, update) => {
@@ -288,12 +289,12 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     expect(container.querySelector("#auto-test-settings")).toBeNull();
     expect(container.querySelector(".auto-test-history tbody")?.children).toHaveLength(2);
     expect(container.querySelector("#auto-test-run-title")).toBeNull();
-    await click("#auto-test-open-current");
+    await click('.auto-test-history button[id$="-TEST-2"]');
     expect(container.querySelector("#auto-test-run-title")?.textContent).toBe("Checkout draft");
     expect(container.querySelector('.auto-test-evidence a[href$="/draft.xlsx"]')).not.toBeNull();
     expect(container.querySelector(".auto-test-history")).toBeNull();
     await click(".auto-test-back");
-    await click("#auto-test-open-older");
+    await click('.auto-test-history button[id$="-TEST-1"]');
     expect(container.querySelector("#auto-test-run-title")?.textContent).toBe("Edit profile");
     await click(".auto-test-back");
     await click(".auto-test-toolbar .button-secondary");

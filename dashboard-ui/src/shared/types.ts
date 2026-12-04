@@ -2,11 +2,15 @@ export type WorkspaceHealth = "ready" | "missing" | "invalid";
 
 export type View = "overview" | "settings" | "repositories" | "agent" | "auto-delivery" | "auto-scan" | "auto-test" | "flows" | "capabilities" | "skills";
 
-export interface TestLoginProfile {
+export type TestLoginProfile = {
   name: string;
   username_variable: string;
   password_variable: string;
-}
+} & ({ username?: undefined; password?: undefined; credential_id?: undefined } | {
+  username: string;
+  password?: string | null;
+  credential_id?: string | null;
+});
 
 export interface TestPlatformEnvironment {
   name: string;
@@ -49,11 +53,13 @@ export interface AutoTestRun {
   issue_title: string;
   jira_site: string;
   started_at: string;
+  finished_at: string | null;
   status: "running" | "completed" | "blocked" | "stopped" | "interrupted";
   phase: string;
   detail: string;
   stopping: boolean;
   publishable: boolean;
+  attempt_count: number;
   counts: Partial<Record<"passed" | "failed" | "review" | "blocked" | "not_run", number>>;
   artifacts: {
     filename: string;
@@ -75,8 +81,9 @@ export interface AutoTestCaseDetail {
 }
 
 export interface AutoTestRunDetail extends AutoTestRun {
-  finished_at: string | null; model_name: string; pilot: boolean;
+  model_name: string; pilot: boolean;
   revisions: { repository: string; branch: string; sha: string }[];
+  criteria: { id: string; quote: string; gap: string | null }[];
   builds: Record<string, string>; gaps: string[]; cases: AutoTestCaseDetail[];
 }
 
@@ -87,6 +94,8 @@ export interface AutoTestWorkbookSheet {
 
 export interface AutoTestHistory {
   runs: AutoTestRun[];
+  attempts: AutoTestRun[];
+  active_run: AutoTestRun | null;
   poll: { status: string; detail: string; checked_at: string } | null;
   starting: boolean;
 }

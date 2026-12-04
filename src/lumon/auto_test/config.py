@@ -7,8 +7,19 @@ from collections.abc import Iterable
 from pathlib import PurePosixPath
 from typing import Annotated, Literal, Self
 from urllib.parse import urlsplit
+from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    FieldSerializationInfo,
+    SecretStr,
+    StrictBool,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 Platform = Literal["web", "ios"]
 TestEnvironment = Literal["test", "staging", "development", "uat"]
@@ -21,11 +32,14 @@ JiraStatusName = Annotated[
 DEFAULT_QA_STATUS = "IN QA"
 DEFAULT_BLOCKED_STATUS = "Block"
 AUTO_TEST_TIMEOUT_SECONDS = 120 * 60
+PLATFORM_CREDENTIALS_STORAGE = object()
 _PRODUCTION_MARKER = re.compile(r"(?:^|[.:_-])(?:prod|production)(?:$|[.:_-])", re.I)
 
 
 class SettingsModel(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(
+        frozen=True, extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True
+    )
 
 
 class TargetSetup(SettingsModel):
@@ -146,12 +160,42 @@ class LoginProfile(SettingsModel):
         return self
 
 
+class SavedLoginProfile(LoginProfile):
+    model_config = ConfigDict(str_strip_whitespace=False)
+
+    username: str = Field(min_length=1, max_length=512)
+    username_variable: CredentialReference = "LUMON_QA_USERNAME"
+    password_variable: CredentialReference = "LUMON_QA_PASSWORD"
+    credential_id: UUID | None = None
+    password: SecretStr | None = Field(default=None, repr=False, min_length=1, max_length=4096)
+
+    @field_validator("username")
+    @classmethod
+    def require_username(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Enter a username.")
+        return value
+
+    @field_validator("name", "username_variable", "password_variable", mode="before")
+    @classmethod
+    def strip_profile_metadata(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+    @field_serializer("password")
+    def serialize_password(
+        self, value: SecretStr | None, info: FieldSerializationInfo
+    ) -> str | None:
+        if value is not None and info.context is PLATFORM_CREDENTIALS_STORAGE:
+            return value.get_secret_value()
+        return None
+
+
 class PlatformEnvironment(SettingsModel):
     name: ProfileName
     kind: TestEnvironment
     description: str = Field(default="", max_length=240)
     startup_command: str = Field(default="", max_length=1024)
-    accounts: tuple[LoginProfile, ...] = Field(default=(), max_length=32)
+    accounts: tuple[SavedLoginProfile | LoginProfile, ...] = Field(default=(), max_length=32)
     selected_account: str = ""
 
     @model_validator(mode="after")

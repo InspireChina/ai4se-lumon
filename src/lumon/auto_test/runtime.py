@@ -8,9 +8,9 @@ import shutil
 import signal
 import socket
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -33,6 +33,7 @@ from lumon.auto_test.config import (
 )
 from lumon.auto_test.drivers import IosScreen, Screen, WebScreen, origin
 from lumon.auto_test.isolation import isolated_chromium, offline_build
+from lumon.auto_test.platforms import saved_web_login_values
 from lumon.auto_test.process import build_environment, command, owned_process
 from lumon.auto_test.sources import Sources
 from lumon.auto_test.targets import IosChoice, WebChoice, ios_target, web_environment, web_target
@@ -52,6 +53,7 @@ class WebBuild:
     browser: Browser
     origin: str
     approved_origins: tuple[str, ...]
+    credentials: Mapping[str, str] = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,7 +134,12 @@ class TestRuntime:
             isolated_chromium(playwright.chromium, self.directory)
         )
         approved = self.settings.qa_environments.get(environment, ())
-        self.web = WebBuild(target, browser, address, approved)
+        credentials = (
+            saved_web_login_values(self.settings, target.repository, environment)
+            if target.setup
+            else {}
+        )
+        self.web = WebBuild(target, browser, address, approved, credentials=credentials)
         return f"{target.repository}@{sha} · {environment} · Chromium {browser.version}"
 
     async def _build_ios(self, target: IosTarget, checkout: Path, sha: str) -> str:
@@ -283,7 +290,7 @@ async def _web_recording(build: WebBuild, path: Path) -> AsyncGenerator[Recordin
                 raise PreflightError(screen.network_error) from exc
             raise
         await screen.require_target()
-        await screen.setup(build.profile.setup)
+        await screen.setup(build.profile.setup, credentials=build.credentials)
         await screen.require_target()
         await page.screencast.start(path=path, size={"width": 1280, "height": 800})
         try:

@@ -56,6 +56,8 @@ it("opens task-specific dialogs and preserves existing environments when saving 
     await act(async () => button(cards[1], "Manage profiles · App").click());
     expect(dialog().textContent).toContain("No login profiles");
     await act(async () => button(dialog(), "Add profile").click());
+    expect(dialog().querySelectorAll("select")).toHaveLength(1);
+    expect(dialog().querySelector<HTMLInputElement>('input[type="password"]')?.required).toBe(true);
     const newProfileName = dialog().querySelector<HTMLInputElement>("input[maxlength='80']");
     expect(newProfileName).toBe(document.activeElement);
     await act(async () => button(dialog(), "Cancel").click());
@@ -73,6 +75,28 @@ it("opens task-specific dialogs and preserves existing environments when saving 
     await act(async () => dialog().querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
     expect(onSave).toHaveBeenCalledWith([
       { name: "Portal", platform: "web", repository: "admin", environments: [{ ...dev, selected_account: "QA" }, environments[1]] },
+      { name: "App", platform: "ios", repository: "mobile", environments: mobileEnvironments },
+    ], undefined);
+
+    await act(async () => button(cards[0], "Manage profiles · Portal").click());
+    const edit = (input: HTMLInputElement, value: string) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    expect(dialog().querySelectorAll("select")).toHaveLength(1);
+    const username = dialog().querySelector<HTMLInputElement>('input[autocomplete="off"]')!;
+    await act(async () => edit(username, "qa.tester"));
+    expect(username.checkValidity()).toBe(true);
+    expect(dialog().querySelector("form")?.checkValidity()).toBe(false);
+    await act(async () => edit(dialog().querySelector<HTMLInputElement>('input[type="password"]')!, "example-password"));
+    expect(dialog().querySelector("form")?.checkValidity()).toBe(true);
+    await act(async () => dialog().querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    expect(onSave).toHaveBeenLastCalledWith([
+      { name: "Portal", platform: "web", repository: "admin", environments: [
+        { ...dev, accounts: [{ name: "QA", username: "qa.tester", password: "example-password",
+          username_variable: "LUMON_QA_DEV_USER", password_variable: "LUMON_QA_DEV_PASSWORD" }] },
+        environments[1],
+      ] },
       { name: "App", platform: "ios", repository: "mobile", environments: mobileEnvironments },
     ], undefined);
   } finally {

@@ -92,8 +92,10 @@ export const dashboardApi = {
       method: "PUT", headers: version ? { "If-Match": `"${version}"` } : {}, body: JSON.stringify(patch),
     });
   },
-  autoTestHistory(workspaceId: string): Promise<AutoTestHistory> {
-    return request(`/api/workspaces/${workspaceId}/auto-test/runs`, { cache: "no-store" });
+  autoTestHistory(workspaceId: string, issueRunId?: string): Promise<AutoTestHistory> {
+    const query = new URLSearchParams({ group_by_issue: "true" });
+    if (issueRunId) query.set("issue_run_id", issueRunId);
+    return request(`/api/workspaces/${workspaceId}/auto-test/runs?${query}`, { cache: "no-store" });
   },
   autoTestRun(workspaceId: string, runId: string, signal: AbortSignal): Promise<AutoTestRunDetail> {
     return request(`/api/workspaces/${workspaceId}/auto-test/runs/${runId}`, { cache: "no-store", signal });

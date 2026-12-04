@@ -7,6 +7,7 @@ import base64
 import os
 import struct
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from typing import Literal, cast
 from urllib.parse import urlsplit
 
@@ -116,10 +117,15 @@ class Screen(ABC):
             raise PreflightError("Auto Test UI coordinates are outside the recorded screen.")
         return x * viewport[0] // width, y * viewport[1] // height
 
-    async def setup(self, steps: tuple[TargetSetup, ...]) -> None:
+    async def setup(
+        self, steps: tuple[TargetSetup, ...], *, credentials: Mapping[str, str] | None = None
+    ) -> None:
+        values = credentials or {}
         for step in steps:
             await self.require_target()
-            value = os.environ.get(step.environment_variable) if step.environment_variable else None
+            value = values.get(step.environment_variable)
+            if value is None and step.environment_variable:
+                value = os.environ.get(step.environment_variable)
             if step.action == "fill" and not value:
                 raise PreflightError("A configured QA account value is unavailable.")
             await self.setup_step(step, value or "")

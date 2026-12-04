@@ -14,9 +14,9 @@ from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Query, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from lumon.auto_test.config import (
     AutoTestControls,
@@ -25,6 +25,7 @@ from lumon.auto_test.config import (
     Platform,
 )
 from lumon.auto_test.model import (
+    AcceptanceCriterion,
     Artifact,
     CaseResult,
     CaseStatus,
@@ -85,6 +86,7 @@ class RunSummary(Record):
     issue_title: str
     jira_site: str
     started_at: datetime
+    finished_at: datetime | None
     status: RunStatus
     phase: str
     detail: str
@@ -93,6 +95,7 @@ class RunSummary(Record):
     jira: JiraReceipt
     stopping: bool
     publishable: bool
+    attempt_count: int = 1
 
 
 class RunCaseDetail(Record):
@@ -113,12 +116,12 @@ class RunCaseDetail(Record):
 
 
 class RunDetailResponse(RunSummary):
-    finished_at: datetime | None
     model_name: str
     pilot: bool
     revisions: tuple[Revision, ...]
     builds: dict[str, str]
     gaps: tuple[str, ...]
+    criteria: tuple[AcceptanceCriterion, ...]
     cases: tuple[RunCaseDetail, ...]
 
 
@@ -126,6 +129,11 @@ class AutoTestHistory(Record):
     runs: tuple[RunSummary, ...]
     poll: PollResult | None
     starting: bool
+
+
+class AutoTestIssueHistory(AutoTestHistory):
+    attempts: tuple[RunSummary, ...]
+    active_run: RunSummary | None
 
 
 def add_auto_test_routes(
@@ -239,10 +247,12 @@ def add_auto_test_routes(
         )
 
     @router.put(path + "/settings", response_model=PlatformControls)
-    async def update_settings(
-        request: Request, workspace_id: UUID, payload: AutoTestSettings
-    ) -> PlatformControls:
+    async def update_settings(request: Request, workspace_id: UUID) -> PlatformControls:
         check_origin(request)
+        try:
+            payload = AutoTestSettings.model_validate_json(await request.body())
+        except ValidationError as exc:
+            raise HTTPException(422, "Invalid Auto Test settings.") from exc
         registration = service.registry.find(workspace_id)
         if registration is None:
             raise WorkspaceNotFoundError("The Auto Test Workspace is not registered.")
@@ -279,20 +289,39 @@ def add_auto_test_routes(
                 for profile in (payload.platforms or ())
             ):
                 raise InvalidInputError("Select a registered Workspace repository.")
-            platform_update = AutoTestPlatformSettings(platforms=payload.platforms)
+            platform_update = service.settings_store.prepare_test_platforms_update(
+                workspace_id, payload.platforms
+            )
         save_controls(registration.path, current, effective, platform_update)
         return controls(effective, workspace_id, registration.path)
 
     @router.get(path + "/runs")
-    def history(workspace_id: UUID) -> AutoTestHistory:
+    def history(
+        workspace_id: UUID, group_by_issue: bool = False, issue_run_id: UUID | None = None
+    ) -> AutoTestIssueHistory | AutoTestHistory:
         store = service.store(workspace_id)
-        return AutoTestHistory(
+        runs = service.history(workspace_id)
+        poll = store.latest_poll()
+        starting = workspace_id in children
+        if not group_by_issue:
+            return AutoTestHistory(
+                runs=tuple(_summary(run, store.stopping(run.run_id)) for run in runs[:30]),
+                poll=poll,
+                starting=starting,
+            )
+        recent, attempts = _issue_history(runs, issue_run_id)
+        active = next((run for run in runs if run.status == "running"), None)
+        return AutoTestIssueHistory(
             runs=tuple(
-                _summary(run, store.stopping(run.run_id))
-                for run in service.history(workspace_id)[:30]
+                _summary(run, store.stopping(run.run_id), attempt_count=count)
+                for run, count in recent[:30]
             ),
-            poll=store.latest_poll(),
-            starting=workspace_id in children,
+            attempts=tuple(_summary(run, store.stopping(run.run_id)) for run in attempts),
+            active_run=(
+                _summary(active, store.stopping(active.run_id)) if active is not None else None
+            ),
+            poll=poll,
+            starting=starting,
         )
 
     @router.get(path + "/runs/{run_id}", response_model=RunDetailResponse)
@@ -327,12 +356,12 @@ def add_auto_test_routes(
                 )
         return RunDetailResponse(
             **_summary(run, store.stopping(run_id)).model_dump(),
-            finished_at=run.finished_at,
             model_name=run.model_name,
             pilot=run.pilot,
             revisions=run.revisions,
             builds=run.builds,
             gaps=run.plan.gaps if run.plan else (),
+            criteria=run.plan.criteria if run.plan else (),
             cases=tuple(cases),
         )
 
@@ -431,7 +460,20 @@ def add_auto_test_routes(
         return read_workbook_preview(location)
 
 
-def _summary(run: TestRun, stopping: bool) -> RunSummary:
+def _issue_history(
+    runs: tuple[TestRun, ...], selected_run_id: UUID | None
+) -> tuple[list[tuple[TestRun, int]], list[TestRun]]:
+    groups: dict[tuple[str, str], list[TestRun]] = {}
+    selected: list[TestRun] = []
+    for run in runs:
+        attempts = groups.setdefault((run.jira_site.casefold(), run.issue_key), [])
+        attempts.append(run)
+        if run.run_id == selected_run_id:
+            selected = attempts
+    return [(attempts[0], len(attempts)) for attempts in groups.values()], selected
+
+
+def _summary(run: TestRun, stopping: bool, *, attempt_count: int = 1) -> RunSummary:
     counts: dict[CaseStatus, int] = {}
     for result in run.results:
         counts[result.status] = counts.get(result.status, 0) + 1
@@ -441,6 +483,7 @@ def _summary(run: TestRun, stopping: bool) -> RunSummary:
         issue_title=run.issue_title,
         jira_site=run.jira_site,
         started_at=run.started_at,
+        finished_at=run.finished_at,
         status=run.status,
         phase=run.phase,
         detail=run.detail,
@@ -450,4 +493,5 @@ def _summary(run: TestRun, stopping: bool) -> RunSummary:
         stopping=stopping,
         publishable=run.status in {"completed", "blocked"}
         and not run.awaiting_legacy_clarification,
+        attempt_count=attempt_count,
     )

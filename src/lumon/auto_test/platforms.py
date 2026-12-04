@@ -6,9 +6,11 @@ from pathlib import PurePath
 from lumon.auto_test.config import (
     AutoTestSettings,
     IosTarget,
+    LoginProfile,
     Platform,
     PlatformEnvironment,
     PlatformProfile,
+    SavedLoginProfile,
     TestEnvironment,
 )
 from lumon.auto_test.targets import web_environment
@@ -85,3 +87,35 @@ def planner_platform_context(settings: AutoTestSettings) -> list[dict[str, objec
             }
         )
     return contexts
+
+
+def saved_web_login_values(
+    settings: AutoTestSettings, repository: str, environment: TestEnvironment
+) -> dict[str, str]:
+    selected: list[LoginProfile] = []
+    for profile in platform_profiles(settings):
+        if profile.platform != "web" or profile.repository != repository:
+            continue
+        default = profile.environments[0]
+        matching = (
+            (default,)
+            if default.kind == environment
+            else tuple(item for item in profile.environments if item.kind == environment)
+        )
+        selected.extend(
+            account
+            for item in matching
+            for account in item.accounts
+            if account.name == item.selected_account
+        )
+    saved = next((account for account in selected if isinstance(account, SavedLoginProfile)), None)
+    if saved is None:
+        return {}
+    if len(selected) > 1:
+        raise PreflightError("More than one login profile is selected for this Web environment.")
+    if saved.password is None:
+        raise PreflightError("The selected login profile requires a saved password.")
+    return {
+        saved.username_variable: saved.username,
+        saved.password_variable: saved.password.get_secret_value(),
+    }

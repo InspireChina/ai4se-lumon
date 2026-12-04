@@ -13,6 +13,7 @@ import time
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
@@ -31,7 +32,14 @@ from pydantic import ValidationError
 from lumon.agents.agent.config import AgentConfig, AgentConfigStore
 from lumon.auto_test import service as auto_test
 from lumon.auto_test.codex_runner import AutoTestTool, CodexTestRunner
-from lumon.auto_test.config import AutoTestSettings, IosTarget, Platform, QABackend, WebTarget
+from lumon.auto_test.config import (
+    AutoTestSettings,
+    IosTarget,
+    Platform,
+    QABackend,
+    TargetSetup,
+    WebTarget,
+)
 from lumon.auto_test.drivers import IosScreen, PointerAction, Screen, UiAction
 from lumon.auto_test.jira import JiraError, JiraIssue, allow_status_retest
 from lumon.auto_test.jira import TestJira as Jira
@@ -46,6 +54,7 @@ from lumon.auto_test.model import (
 )
 from lumon.auto_test.model import TestRun as RunReceipt
 from lumon.auto_test.planning import CasePlanner, PlannedTest, validate_plan
+from lumon.auto_test.platforms import planner_platform_context, saved_web_login_values
 from lumon.auto_test.process import owned_process
 from lumon.auto_test.runtime import Recording, forward_web_request
 from lumon.auto_test.runtime import TestRuntime as Runtime
@@ -1726,6 +1735,11 @@ def test_poll_pins_latest_branch_and_tests_once_until_an_eligible_retest(
             assert detail.json()["builds"] == result.builds
             assert detail.json()["model_name"] == result.model_name
             assert detail.json()["gaps"] == list(result.plan.gaps)
+            assert detail.json()["criteria"][0] == {
+                "id": "AC-1",
+                "quote": _REQUIREMENT,
+                "gap": None,
+            }
             assert detail.json()["cases"][0]["test_data"] == "Synthetic account"
             assert detail.json()["cases"][0]["title"] == "=1+1"
             assert detail.json()["cases"][0]["status"] == "passed"
@@ -2004,6 +2018,60 @@ def test_ios_assertion_and_pixel_mapping_use_the_appium_session() -> None:
     assert '"x": 150, "y": 400' in json.dumps(actions[0])
 
 
+def test_dashboard_groups_jira_issues_before_limiting_history(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    store = auto_test.AutoTestService(registry).store(workspace_id)
+    started = datetime(2026, 11, 25, tzinfo=UTC)
+    original = RunReceipt(
+        run_id=uuid4(),
+        workspace_id=workspace_id,
+        jira_site=_JIRA,
+        issue_key=_KEY,
+        issue_title="Save draft",
+        started_at=started,
+        finished_at=started + timedelta(seconds=20),
+        status="blocked",
+        phase="finished",
+    )
+    other_site = original.model_copy(update={"run_id": uuid4(), "jira_site": "other.atlassian.net"})
+    store.save(original)
+    store.save(other_site)
+    latest = original
+    for minute in range(1, 34):
+        latest = original.model_copy(
+            update={
+                "run_id": uuid4(),
+                "started_at": started + timedelta(minutes=minute),
+                "finished_at": started + timedelta(minutes=minute, seconds=20),
+                "status": "completed",
+            }
+        )
+        store.save(latest)
+
+    dashboard = DashboardService(registry=registry, state_root=registry.layout.root)
+    path = f"/api/workspaces/{workspace_id}/auto-test/runs"
+    with TestClient(create_app(dashboard)) as client:
+        assert len(client.get(path).json()["runs"]) == 30
+        history = client.get(path, params={"group_by_issue": True}).json()
+        assert [(run["run_id"], run["attempt_count"]) for run in history["runs"]] == [
+            (str(latest.run_id), 34),
+            (str(other_site.run_id), 1),
+        ]
+        assert history["runs"][0]["status"] == "completed"
+        assert history["attempts"] == []
+        selected = client.get(
+            path, params={"group_by_issue": True, "issue_run_id": str(original.run_id)}
+        ).json()
+        attempts = selected["attempts"]
+        assert len(attempts) == 34
+        assert attempts[0]["run_id"] == str(latest.run_id)
+        assert attempts[-1]["run_id"] == str(original.run_id)
+        assert attempts[-1]["status"] == "blocked" and attempts[-1]["finished_at"]
+        assert all(run["jira_site"] == _JIRA for run in attempts)
+
+
 def test_dashboard_settings_are_workspace_scoped_and_poll_is_off(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
 ) -> None:
@@ -2119,6 +2187,86 @@ def test_jira_status_settings_round_trip_and_reject_overlapping_targets(
     assert client.get(path).json() == saved.json()
 
 
+def test_saved_login_password_is_write_only_and_reused_for_qa_setup(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    dashboard = DashboardService(registry=registry, state_root=registry.layout.root)
+    store = dashboard.settings_store
+    client = TestClient(create_app(dashboard))
+    path = f"/api/workspaces/{workspace_id}/auto-test/settings"
+    password = "  fixture-passphrase %  "
+    username = "fixture.admin"
+    account = {"name": "QA", "username": "", "password": password}
+    platforms = [
+        {
+            "name": "Portal",
+            "platform": "web",
+            "repository": "app",
+            "environments": [
+                {
+                    "name": "DEV",
+                    "kind": "development",
+                    "selected_account": "QA",
+                    "accounts": [account],
+                }
+            ],
+        }
+    ]
+    invalid = client.put(path, json={"platforms": platforms})
+    assert invalid.status_code == 422 and password not in invalid.text
+
+    account["username"] = username
+    saved = client.put(path, json={"platforms": platforms})
+    assert saved.status_code == 200 and password not in saved.text
+    public = client.get(path)
+    assert public.json() == saved.json() and password not in public.text
+    public_profiles = public.json()["platforms"]
+    public_account = public_profiles[0]["environments"][0]["accounts"][0]
+    assert public_account["username"] == username and public_account["password"] is None
+    assert "source" not in public_account
+    assert public_account["credential_id"]
+    sidecar = store.path_for(workspace_id).with_name("auto-test-platforms.json")
+    assert sidecar.stat().st_mode & 0o777 == 0o600
+    assert store.raw_snapshot(workspace_id) is None
+
+    old_version = public.json()["platforms_version"]
+    public_profiles[0]["name"] = "Renamed portal"
+    renamed = client.put(
+        path, json={"platforms": public_profiles}, headers={"If-Match": f'"{old_version}"'}
+    )
+    assert renamed.status_code == 200 and password not in renamed.text
+    settings = AutoTestSettings(platforms=store.load_test_platforms(workspace_id).platforms)
+    credentials = saved_web_login_values(settings, "app", "development")
+    assert saved_web_login_values(settings, "app", "uat") == {}
+    assert saved_web_login_values(settings, "other", "development") == {}
+    planner_metadata = json.dumps(planner_platform_context(settings))
+    assert username not in planner_metadata and password not in planner_metadata
+
+    screen = FixtureScreen()
+    fill = AsyncMock()
+    monkeypatch.setattr(screen, "setup_step", fill)
+    username_variable = public_account["username_variable"]
+    password_variable = public_account["password_variable"]
+    monkeypatch.setenv(password_variable, "fixture-fallback")
+    steps = (
+        TargetSetup(action="fill", selector="#user", environment_variable=username_variable),
+        TargetSetup(action="fill", selector="#password", environment_variable=password_variable),
+    )
+    asyncio.run(screen.setup(steps, credentials=credentials))
+    assert [invocation.args[1] for invocation in fill.await_args_list] == [username, password]
+
+    renamed_version = renamed.json()["platforms_version"]
+    public_account["password"] = "fixture-replacement"
+    rotated = client.put(
+        path, json={"platforms": public_profiles}, headers={"If-Match": f'"{renamed_version}"'}
+    )
+    assert rotated.status_code == 200 and rotated.json()["platforms_version"] != renamed_version
+    assert public_account["password"] not in rotated.text
+    assert password not in sidecar.read_text()
+
+
 def test_sequence_grammar_and_diagnostics() -> None:
     from lumon.auto_test.workflow import validate_workflow
 
@@ -2205,7 +2353,6 @@ def test_planner_corrects_unanchored_checks(
 
 def test_planner_platform_context_omits_credentials_and_commands() -> None:
     from lumon.auto_test.config import LoginProfile, PlatformEnvironment, PlatformProfile
-    from lumon.auto_test.platforms import planner_platform_context
 
     env = PlatformEnvironment(
         name="Test",
