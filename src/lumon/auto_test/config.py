@@ -15,6 +15,11 @@ TestEnvironment = Literal["test", "staging", "development", "uat"]
 Identifier = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")]
 Command = Annotated[tuple[str, ...], Field(min_length=1, max_length=64)]
 ApprovedOrigins = Annotated[tuple[str, ...], Field(max_length=32)]
+JiraStatusName = Annotated[
+    str, Field(min_length=1, max_length=100, pattern=r"^[^\x00-\x1f\x7f-\x9f]+$")
+]
+DEFAULT_QA_STATUS = "IN QA"
+DEFAULT_BLOCKED_STATUS = "Block"
 _PRODUCTION_MARKER = re.compile(r"(?:^|[.:_-])(?:prod|production)(?:$|[.:_-])", re.I)
 
 
@@ -192,6 +197,8 @@ class AutoTestControls(AutoTestPlatformSettings):
     jira_site: str = Field(default="", pattern=r"^([a-z0-9][a-z0-9-]*\.atlassian\.net)?$")
     jira_project: str = Field(default="", pattern=rf"^({JIRA_PROJECT_KEY_PATTERN})?$")
     trigger_jql: str = Field(default="", max_length=8000)
+    qa_status: JiraStatusName = DEFAULT_QA_STATUS
+    blocked_status: JiraStatusName = DEFAULT_BLOCKED_STATUS
 
 
 class AutoTestSettings(AutoTestControls):
@@ -229,6 +236,16 @@ class AutoTestSettings(AutoTestControls):
                     raise ValueError("Register each HTTPS origin in one test environment only.")
                 registered.add(endpoint)
         return environments
+
+
+def jira_status_matches(value: object, target: str) -> bool:
+    if not isinstance(value, str):
+        return False
+    name = " ".join(value.split()).casefold()
+    expected = " ".join(target.split()).casefold()
+    if expected in {DEFAULT_QA_STATUS.casefold(), DEFAULT_BLOCKED_STATUS.casefold()}:
+        name = name.removesuffix(" (migrated)")
+    return name == expected
 
 
 def production_marker(value: str) -> bool:

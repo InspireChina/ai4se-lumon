@@ -25,6 +25,7 @@ const settings: WorkspaceSettings = {
 const testSettings: AutoTestSettings = {
   enabled: false, schedule_expression: "*/5 * * * *", jira_site: "example.atlassian.net",
   jira_project: "TEST", trigger_jql: 'project = TEST AND status = "Ready For QA"',
+  qa_status: "IN QA", blocked_status: "Block",
 };
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); localStorage.clear(); window.history.replaceState(null, "", "/"); });
@@ -304,7 +305,8 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     expect(container.querySelector(`${jira} textarea`)).toBeNull();
     expect(container.querySelector(".auto-delivery-settings-panel #auto-delivery-jql")).not.toBeNull();
     expect(container.querySelector("#auto-test-settings #auto-test-jql")).not.toBeNull();
-    expect(container.querySelectorAll("#auto-test-settings fieldset input")).toHaveLength(1);
+    expect(Array.from(container.querySelectorAll<HTMLInputElement>("#auto-test-settings fieldset input"),
+      (input) => input.name)).toEqual(["schedule_expression", "qa_status", "blocked_status"]);
     const deliveryToggle = ".auto-delivery-settings-panel .settings-toggle";
     const testToggle = "#auto-test-settings .settings-toggle";
     const toggleLabel = (selector: string) => container.querySelector(`${selector} > span`)?.textContent;
@@ -332,6 +334,8 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     await edit(launchField, "yarn start:dev");
     expect(container.querySelector<HTMLButtonElement>('#auto-test-settings button[type="submit"]')?.disabled).toBe(true);
     await edit("#auto-test-jql", 'status = "Ready for Test"');
+    await edit('input[name="qa_status"]', "Verifying");
+    await edit('input[name="blocked_status"]', "Waiting on QA");
     await click(autoTestNavigation);
     expect(confirm).toHaveBeenCalledTimes(3);
 
@@ -352,6 +356,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     expect(saveTest).toHaveBeenLastCalledWith("workspace-one", {
       enabled: false, schedule_expression: testSettings.schedule_expression,
       trigger_jql: 'status = "Ready for Test"',
+      qa_status: "Verifying", blocked_status: "Waiting on QA",
     });
     expect(savedTestSettings.jira_project).toBe("QA");
     expect(field(launchField).value).toBe("yarn start:dev");

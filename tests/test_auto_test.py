@@ -33,7 +33,7 @@ from lumon.auto_test import service as auto_test
 from lumon.auto_test.codex_runner import AutoTestTool, CodexTestRunner
 from lumon.auto_test.config import AutoTestSettings, IosTarget, Platform, QABackend, WebTarget
 from lumon.auto_test.drivers import IosScreen, PointerAction, Screen, UiAction
-from lumon.auto_test.jira import JiraError, JiraIssue, allow_in_qa_retest
+from lumon.auto_test.jira import JiraError, JiraIssue, allow_status_retest
 from lumon.auto_test.jira import TestJira as Jira
 from lumon.auto_test.model import (
     AcceptanceCriterion,
@@ -92,9 +92,13 @@ class FakeJira(Jira):
         self.comment_failure: Literal["rejected", "unconfirmed"] | None = None
         self.replies: list[dict[str, object]] = []
         self.status = "Ready for Test"
+        self.qa_target = "IN QA"
+        self.blocked_target = "Block (migrated)"
         self.qa_requirements: list[str] = []
+        self.block_requirements: list[str] = []
         self.qa_transition_available = True
         self.transition_failure: Literal["rejected", "unconfirmed"] | None = None
+        self.unconfirmed_block = False
         self.transitions: list[str] = []
 
     async def _call(self, *arguments: str, timeout: float = 30) -> dict[str, object]:
@@ -111,9 +115,9 @@ class FakeJira(Jira):
                     if key not in excluded and (retest is None or retest.group(1) == key)
                 ]
                 if (
-                    self.status == "IN QA"
+                    self.status != "Ready for Test"
                     and 'status = "Ready for Test"' in query
-                    and 'status = "IN QA"' not in query
+                    and f"status = {json.dumps(self.status, ensure_ascii=False)}" not in query
                 ):
                     issues = []
                 return {"data": {"issues": issues[: int(limit)]}}
@@ -124,19 +128,31 @@ class FakeJira(Jira):
             case ("get", key, "--fields", "status"):
                 return {"data": [{"key": key, "status": {"name": self.status}}]}
             case ("transition", "--id", "QADEMO-7"):
-                transitions = (
-                    [{"id": "qa", "toName": "IN QA", "requirements": self.qa_requirements}]
-                    if self.qa_transition_available
-                    else []
-                )
+                transitions = [
+                    {
+                        "id": "block",
+                        "toName": self.blocked_target,
+                        "requirements": self.block_requirements,
+                    }
+                ]
+                if self.qa_transition_available:
+                    transitions.append(
+                        {"id": "qa", "toName": self.qa_target, "requirements": self.qa_requirements}
+                    )
                 return {"data": {"transitions": transitions}}
             case ("transition", "--id", "QADEMO-7", "--transition-id", "qa"):
                 self.transitions.append("qa")
                 if self.transition_failure == "rejected":
                     raise JiraError("Jira rejected the IN QA transition.", rejected=True)
-                self.status = "IN QA"
+                self.status = self.qa_target
                 if self.transition_failure == "unconfirmed":
                     raise JiraError("Jira did not confirm the IN QA transition.")
+                return {}
+            case ("transition", "--id", "QADEMO-7", "--transition-id", "block"):
+                self.transitions.append("block")
+                self.status = self.blocked_target
+                if self.unconfirmed_block:
+                    raise JiraError("Jira did not confirm the block transition.")
                 return {}
             case ("attachment", "query", "--issue-id", "QADEMO-7"):
                 return {"data": list(self.files)}
@@ -1049,7 +1065,8 @@ def test_legacy_question_during_execution_preserves_results_and_continues(
         outcome = await service.poll(workspace_id)
         assert outcome.run_id is not None
         result = service.store(workspace_id).load(outcome.run_id)
-        assert result.status == "completed" and not result.jira.block_confirmed
+        assert result.status == "completed" and result.jira.block_confirmed
+        assert jira.status == "Block (migrated)" and jira.transitions == ["qa", "block"]
         assert [item.status for item in result.results] == ["passed", "blocked", "passed"]
         assert result.results[0].artifacts and result.results[1].artifacts
         assert "duplicate draft" not in next(iter(jira.posts.values()))
@@ -1074,7 +1091,7 @@ def test_pilot_moves_the_card_and_publishes_a_blocker(
         result = service.store(workspace_id).load(outcome.run_id)
         assert result.pilot and result.issue_key == _KEY
         assert not jira.queries and result.status == "blocked"
-        assert jira.status == "IN QA" and jira.transitions == ["qa"]
+        assert jira.status == "Block (migrated)" and jira.transitions == ["qa", "block"]
         assert jira.comment_writes == ["create"]
         jira.status = "Ready for Test"
         jira.eligible = [_KEY]
@@ -1088,7 +1105,7 @@ def test_pilot_moves_the_card_and_publishes_a_blocker(
 @pytest.mark.parametrize(
     ("condition", "expected"),
     [
-        ("missing", "did not offer an IN QA transition"),
+        ("missing", "did not offer a transition to IN QA"),
         ("fields", "requires additional fields"),
         ("rejected", "rejected the IN QA transition"),
     ],
@@ -1182,6 +1199,85 @@ def test_scheduled_run_does_not_claim_a_card_already_in_qa(
         assert result.status == "blocked" and "already IN QA" in result.detail
         assert result.jira.qa_claim_status == "none"
         assert not jira.transitions and not builds
+
+    asyncio.run(run())
+
+
+def test_retest_uses_configured_statuses_and_keeps_the_old_run(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    jira = FakeJira()
+    jira.qa_target = "QA Verification"
+    jira.blocked_target = "Waiting for QA Input"
+    service = _service(registry, workspace_id, jira)
+    profile = service.settings_store.load(workspace_id)
+    settings = profile.auto_test.model_copy(
+        update={
+            "qa_status": jira.qa_target,
+            "blocked_status": jira.blocked_target,
+            "trigger_jql": (
+                'status = "Ready for Test" AND sprint in openSprints() AND Flagged = Impediment'
+            ),
+        }
+    )
+    service.settings_store.save(replace(profile, auto_test=settings))
+    _fixture_builds(monkeypatch, _plan())
+
+    async def run() -> None:
+        first = await service.poll(workspace_id)
+        assert first.run_id is not None
+        original = service.store(workspace_id).load(first.run_id)
+        assert original.status == "blocked" and original.jira.block_confirmed
+        assert jira.status == jira.blocked_target and jira.transitions == ["qa", "block"]
+
+        jira.eligible = []
+        assert (await service.poll(workspace_id, retest=first.run_id)).status == "idle"
+        jira.eligible = [_KEY]
+        second = await service.poll(workspace_id, retest=first.run_id)
+        assert second.run_id is not None and second.run_id != first.run_id
+        assert service.store(workspace_id).load(first.run_id) == original
+        assert jira.transitions == ["qa", "block", "qa", "block"]
+        assert 'status = "Waiting for QA Input"' in jira.queries[-1]
+        assert "AND sprint in openSprints() AND Flagged = Impediment" in jira.queries[-1]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("unconfirmed", [False, True])
+def test_retry_reconciles_the_block_transition_without_reposting(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+    unconfirmed: bool,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    jira = FakeJira()
+    jira.unconfirmed_block = unconfirmed
+    if not unconfirmed:
+        jira.block_requirements = ["resolution"]
+    service = _service(registry, workspace_id, jira)
+    _fixture_builds(monkeypatch, _plan())
+
+    async def run() -> None:
+        first = await service.poll(workspace_id)
+        assert first.run_id is not None
+        result = service.store(workspace_id).load(first.run_id)
+        assert result.status == "blocked" and result.jira.status == "partial"
+        assert result.jira.comment_id and not result.jira.block_confirmed
+        expected = "did not confirm" if unconfirmed else "requires additional fields"
+        assert expected in result.jira.detail
+        if not unconfirmed:
+            jira.block_requirements = []
+            jira.status = "Done"
+            skipped = await service.retry_publication(workspace_id, first.run_id)
+            assert "no longer in IN QA" in skipped.jira.detail
+            assert jira.status == "Done" and jira.transitions == ["qa"]
+            jira.status = jira.qa_target
+        retried = await service.retry_publication(workspace_id, first.run_id)
+        assert retried.jira.status == "published" and retried.jira.block_confirmed
+        assert jira.status == jira.blocked_target and jira.transitions == ["qa", "block"]
+        assert jira.comment_writes == ["create"]
 
     asyncio.run(run())
 
@@ -1666,9 +1762,9 @@ def test_poll_pins_latest_branch_and_tests_once_until_an_eligible_retest(
         retry = await service.poll(workspace_id, manual=True, retest=result.run_id)
         assert retry.status == "ran" and retry.run_id != result.run_id
         assert len(jira.posts) == 1 and jira.comment_writes == ["create", "100"]
-        assert jira.transitions == ["qa"]
+        assert jira.transitions == ["qa", "block", "qa", "block"]
         assert all('status = "Ready for Test"' in query for query in jira.queries)
-        assert 'status = "IN QA"' in jira.queries[-1]
+        assert 'status = "Block (migrated)"' in jira.queries[-1]
 
     asyncio.run(run())
 
@@ -1769,18 +1865,18 @@ def test_queue_excludes_only_previously_claimed_candidates_in_the_active_query()
     assert all(query.endswith("ORDER BY Rank ASC") for query in jira.queries)
 
 
-def test_qa_retest_query_preserves_other_conditions_and_quoted_text() -> None:
+def test_retest_query_preserves_other_conditions_and_quoted_text() -> None:
     query = (
         'project = QADEMO AND sprint in openSprints() AND status in (READY, "Ready For QA") '
         'AND Flagged = Impediment AND summary ~ "status = READY" ORDER BY Rank ASC'
     )
-    widened = allow_in_qa_retest(query)
-    assert '(status in (READY, "Ready For QA") OR status = "IN QA")' in widened
+    widened = allow_status_retest(query, 'QA "Review"')
+    assert r'(status in (READY, "Ready For QA") OR status = "QA \"Review\"")' in widened
     assert 'summary ~ "status = READY"' in widened
     assert "sprint in openSprints() AND" in widened and "AND Flagged = Impediment" in widened
     assert widened.endswith("ORDER BY Rank ASC")
-    assert allow_in_qa_retest("status = currentUser()") == "status = currentUser()"
-    assert allow_in_qa_retest("status != Done") == "status != Done"
+    assert allow_status_retest("status = currentUser()", "IN QA") == "status = currentUser()"
+    assert allow_status_retest("status != Done", "IN QA") == "status != Done"
 
 
 def test_case_plan_requires_jira_criteria_and_a_nonempty_text_check() -> None:
@@ -1995,6 +2091,29 @@ def test_platform_profiles_round_trip_and_stale_edits(
     )
     assert failed.is_error
     assert client.get(path).json() == before_schedule
+
+
+def test_jira_status_settings_round_trip_and_reject_overlapping_targets(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    service = DashboardService(registry=registry, state_root=registry.layout.root)
+    client = TestClient(create_app(service))
+    path = f"/api/workspaces/{workspace_id}/auto-test/settings"
+    defaults = client.get(path).json()
+    assert (defaults["qa_status"], defaults["blocked_status"]) == ("IN QA", "Block")
+    saved = client.put(path, json={"qa_status": " Verifying ", "blocked_status": "Waiting on QA"})
+    assert saved.status_code == 200
+    assert client.get(path).json() == saved.json()
+    profile = service.settings_store.load(workspace_id)
+    assert (profile.auto_test.qa_status, profile.auto_test.blocked_status) == (
+        "Verifying",
+        "Waiting on QA",
+    )
+    assert client.put(path, json={"blocked_status": "verifying"}).is_error
+    assert client.put(path, json={"qa_status": ""}).status_code == 422
+    assert client.put(path, json={"blocked_status": "Needs\nInput"}).status_code == 422
+    assert client.get(path).json() == saved.json()
 
 
 def test_sequence_grammar_and_diagnostics() -> None:

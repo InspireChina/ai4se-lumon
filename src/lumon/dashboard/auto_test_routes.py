@@ -190,6 +190,8 @@ def add_auto_test_routes(
             jira_site=settings.jira_site,
             jira_project=settings.jira_project,
             trigger_jql=settings.trigger_jql,
+            qa_status=settings.qa_status,
+            blocked_status=settings.blocked_status,
             platforms=profiles,
         )
 

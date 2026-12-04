@@ -5,7 +5,8 @@ import { describeSchedule } from "../../shared/schedule";
 import type { AutoTestSettings } from "../../shared/types";
 import { AutoTestPlatforms } from "./AutoTestPlatforms";
 
-type TestControls = Pick<AutoTestSettings, "enabled" | "schedule_expression" | "trigger_jql">;
+type TestControls = Pick<AutoTestSettings,
+  "enabled" | "schedule_expression" | "trigger_jql" | "qa_status" | "blocked_status">;
 
 export function AutoTestSettingsPanel({ settings, onDirtyChange, onSave }: {
   settings?: AutoTestSettings;
@@ -13,18 +14,18 @@ export function AutoTestSettingsPanel({ settings, onDirtyChange, onSave }: {
   onSave: (update: Partial<AutoTestSettings>) => Promise<boolean>;
 }): React.JSX.Element {
   const { t } = useI18n();
-  const { enabled = false, schedule_expression = "", trigger_jql = "" } = settings ?? {};
-  const [draft, setDraft] = useState<TestControls>({ enabled, schedule_expression, trigger_jql });
+  const { enabled = false, schedule_expression = "", trigger_jql = "", qa_status = "", blocked_status = "" } = settings ?? {};
+  const [draft, setDraft] = useState<TestControls>({ enabled, schedule_expression, trigger_jql, qa_status, blocked_status });
   const [saving, setSaving] = useState(false);
   const [platformDirty, setPlatformDirty] = useState(false);
-  const scheduleDirty = draft.enabled !== enabled || draft.schedule_expression !== schedule_expression
-    || draft.trigger_jql !== trigger_jql;
-  const dirty = scheduleDirty || platformDirty;
+  const controlsDirty = draft.enabled !== enabled || draft.schedule_expression !== schedule_expression
+    || draft.trigger_jql !== trigger_jql || draft.qa_status !== qa_status || draft.blocked_status !== blocked_status;
+  const dirty = controlsDirty || platformDirty;
   const scheduleHint = describeSchedule(draft.schedule_expression, t);
 
   useEffect(() => {
-    setDraft({ enabled, schedule_expression, trigger_jql });
-  }, [enabled, schedule_expression, trigger_jql]);
+    setDraft({ enabled, schedule_expression, trigger_jql, qa_status, blocked_status });
+  }, [enabled, schedule_expression, trigger_jql, qa_status, blocked_status]);
 
   useEffect(() => { onDirtyChange(dirty); }, [dirty, onDirtyChange]);
 
@@ -33,7 +34,7 @@ export function AutoTestSettingsPanel({ settings, onDirtyChange, onSave }: {
   }
 
   async function save(): Promise<void> {
-    if (!settings || saving || !scheduleDirty) return;
+    if (!settings || saving || !controlsDirty) return;
     setSaving(true);
     try {
       await onSave(draft);
@@ -80,6 +81,16 @@ export function AutoTestSettingsPanel({ settings, onDirtyChange, onSave }: {
                     placeholder={t("settings.autoTestJqlPlaceholder")} spellCheck={false} value={draft.trigger_jql}
                     onChange={(event) => edit("trigger_jql", event.target.value)} />
                 </label>
+                <label>
+                  <span className="field-label">{t("settings.autoTestQaStatus")}</span>
+                  <input name="qa_status" className="text-input" value={draft.qa_status} required maxLength={100}
+                    onChange={(event) => edit("qa_status", event.target.value)} />
+                </label>
+                <label>
+                  <span className="field-label">{t("settings.autoTestBlockedStatus")}</span>
+                  <input name="blocked_status" className="text-input" value={draft.blocked_status} required maxLength={100}
+                    onChange={(event) => edit("blocked_status", event.target.value)} />
+                </label>
               </fieldset>
             </form>
             <AutoTestPlatforms profiles={settings.platforms ?? []} version={settings.platforms_version}
@@ -87,9 +98,9 @@ export function AutoTestSettingsPanel({ settings, onDirtyChange, onSave }: {
               onSave={(platforms, platforms_version) => onSave({ platforms, platforms_version })} />
           </div>
           <div className="settings-actions">
-            {scheduleDirty && <span className="unsaved-label">{t("settings.unsaved")}</span>}
+            {controlsDirty && <span className="unsaved-label">{t("settings.unsaved")}</span>}
             <button type="submit" form="auto-test-schedule-form" className="button button-primary"
-              disabled={saving || !scheduleDirty} aria-label={t("settings.autoTestSaveAria")}>
+              disabled={saving || !controlsDirty} aria-label={t("settings.autoTestSaveAria")}>
               {saving ? <LoaderCircle size={16} className="spin" aria-hidden="true" /> : <Save size={16} aria-hidden="true" />}
               {t("settings.webhookSave")}
             </button>

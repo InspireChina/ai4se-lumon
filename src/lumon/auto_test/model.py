@@ -144,6 +144,10 @@ class TestRun(Record):
     jira: JiraReceipt = JiraReceipt()
 
     @property
+    def has_blockers(self) -> bool:
+        return self.status == "blocked" or any(case.status == "blocked" for case in self.results)
+
+    @property
     def awaiting_legacy_clarification(self) -> bool:
         if self.plan is None:
             return self.clarification_run_id is not None

@@ -26,7 +26,10 @@ it("shows claiming and run provenance, gaps, cases, and case evidence", async ()
       artifacts: [{ filename: "screen.png", kind: "screenshot", case_id: "TC-001", platform: "web", attempt: 1 }],
     }],
   };
-  vi.spyOn(dashboardApi, "autoTestSettings").mockResolvedValue({ enabled: true, schedule_expression: "", jira_site: "example.atlassian.net", jira_project: "QA", trigger_jql: "test" });
+  vi.spyOn(dashboardApi, "autoTestSettings").mockResolvedValue({
+    enabled: true, schedule_expression: "", jira_site: "example.atlassian.net", jira_project: "QA",
+    trigger_jql: "test", qa_status: "QA Verification", blocked_status: "Waiting for QA Input",
+  });
   vi.spyOn(dashboardApi, "autoTestHistory").mockResolvedValue({ runs: [run], poll: null, starting: false });
   vi.spyOn(dashboardApi, "autoTestRun").mockResolvedValue(detail);
   vi.spyOn(dashboardApi, "autoTestWorkflow").mockResolvedValue({ source: "@startuml\nA -> B: Test\n@enduml", revision: "r", saved: false });
@@ -36,7 +39,7 @@ it("shows claiming and run provenance, gaps, cases, and case evidence", async ()
   const root = createRoot(mount);
   try {
     await act(async () => root.render(<I18nProvider><AutoTestPage workspaceId="ws" onSettings={vi.fn()} onError={vi.fn()} /></I18nProvider>));
-    expect(mount.textContent).toContain("Claiming IN QA");
+    expect(mount.textContent).toContain("Claiming Jira card");
     await act(async () => mount.querySelector<HTMLButtonElement>(".auto-test-open")!.click());
     expect(mount.textContent).toContain("app@main (12345678)");
     expect(mount.textContent).toContain("Missing evidence");

@@ -33,6 +33,8 @@ export interface AutoTestSettings {
   jira_site: string;
   jira_project: string;
   trigger_jql: string;
+  qa_status: string;
+  blocked_status: string;
 }
 
 export interface AutoTestWorkflow {

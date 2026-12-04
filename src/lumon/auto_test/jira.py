@@ -14,7 +14,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal, cast
 
-from lumon.auto_test.config import AutoTestSettings
+from lumon.auto_test.config import AutoTestSettings, jira_status_matches
 from lumon.auto_test.jira_reference import MAX_REFERENCE_BYTES, REFERENCE_SUFFIXES, read_reference
 from lumon.auto_test.model import ISSUE_PATTERN, Artifact, TestRun
 from lumon.auto_test.store import RunStore
@@ -150,29 +150,47 @@ class TestJira:
             raise JiraError("Unable to verify the selected Jira issue.")
         return values[0]
 
-    async def in_qa(self, key: str) -> bool:
+    async def issue_status(self, key: str) -> str:
         status = _object((await self._get(key, "--fields", "status")).get("status"))
         name = status.get("name")
         if not isinstance(name, str) or not name.strip():
             raise JiraError("Jira did not return the issue status.")
-        return _is_in_qa(name)
+        return name
 
-    async def start_testing(self, key: str, *, allow_in_qa: bool = False) -> None:
-        if await self.in_qa(key):
+    async def start_testing(self, key: str, qa_status: str, *, allow_in_qa: bool = False) -> None:
+        current = await self.issue_status(key)
+        if jira_status_matches(current, qa_status):
             if allow_in_qa:
                 return
-            raise JiraError("The Jira issue is already IN QA.", rejected=True)
+            raise JiraError(f"The Jira issue is already {qa_status}.", rejected=True)
+        await self._transition_to(key, current, qa_status)
+
+    async def mark_blocked(self, key: str, *, qa_status: str, blocked_status: str) -> None:
+        current = await self.issue_status(key)
+        if jira_status_matches(current, blocked_status):
+            return
+        if not jira_status_matches(current, qa_status):
+            raise JiraError(f"The Jira issue is no longer in {qa_status}.", rejected=True)
+        await self._transition_to(key, current, blocked_status)
+
+    async def _transition_to(self, key: str, current: str, target: str) -> None:
         response = await self._call("transition", "--id", key)
         transitions = _records(_object(response.get("data")).get("transitions"))
-        matches = [item for item in transitions if _is_in_qa(item.get("toName"))]
+        matches = [item for item in transitions if jira_status_matches(item.get("toName"), target)]
+        if len(matches) > 1:
+            raise JiraError(f"Jira offered multiple transitions to {target}.", rejected=True)
         transition_id = _matching_id(matches)
         if transition_id is None:
-            raise JiraError("Jira did not offer an IN QA transition.", rejected=True)
+            raise JiraError(f"Jira did not offer a transition to {target}.", rejected=True)
         if matches[0].get("requirements"):
-            raise JiraError("The IN QA transition requires additional fields.", rejected=True)
+            raise JiraError(
+                f"The transition to {target} requires additional fields.", rejected=True
+            )
+        if await self.issue_status(key) != current:
+            raise JiraError("The Jira issue status changed before the transition.", rejected=True)
         await self._call("transition", "--id", key, "--transition-id", transition_id)
-        if not await self.in_qa(key):
-            raise JiraError("The Jira IN QA transition could not be verified.")
+        if not jira_status_matches(await self.issue_status(key), target):
+            raise JiraError(f"The Jira transition to {target} could not be verified.")
 
     async def attachments(self, key: str) -> list[dict[str, object]]:
         response = await self._call("attachment", "query", "--issue-id", key)
@@ -267,13 +285,14 @@ def eligible_query(
     return query
 
 
-def allow_in_qa_retest(jql: str) -> str:
-    """Permit IN QA for positive status clauses while preserving other JQL conditions."""
+def allow_status_retest(jql: str, current_status: str) -> str:
+    """Permit the verified status while preserving the other JQL conditions."""
     predicate, sorting = split_jql(jql)
+    quoted_status = json.dumps(current_status, ensure_ascii=False)
 
     def widen(match: re.Match[str]) -> str:
         status = match.group("status")
-        return f'({status} OR status = "IN QA")' if status is not None else match.group(0)
+        return f"({status} OR status = {quoted_status})" if status is not None else match.group(0)
 
     return f"{_JQL_STATUS_TOKEN.sub(widen, predicate)} {sorting}".strip()
 
@@ -338,12 +357,6 @@ def _text(value: object) -> str:
     return ""
 
 
-def _is_in_qa(value: object) -> bool:
-    if not isinstance(value, str):
-        return False
-    return " ".join(value.split()).casefold().removesuffix(" (migrated)") == "in qa"
-
-
 def _matching_id(items: list[dict[str, object]]) -> str | None:
     if not items:
         return None
@@ -358,13 +371,13 @@ def _matching_id(items: list[dict[str, object]]) -> str | None:
 
 
 class JiraPublisher:
-    """Persist write intent before each call so an uncertain result is never resent blindly."""
+    """Publish evidence and reconcile prior Jira writes before retrying."""
 
     def __init__(self, gateway: TestJira, store: RunStore) -> None:
         self.gateway = gateway
         self.store = store
 
-    async def publish(self, run: TestRun) -> TestRun:
+    async def publish(self, run: TestRun, *, qa_status: str, blocked_status: str) -> TestRun:
         if run.status not in {"completed", "blocked"}:
             raise PreflightError("Only a completed or blocked Auto Test run can be published.")
         if self.gateway.site != run.jira_site:
@@ -387,8 +400,36 @@ class JiraPublisher:
         except JiraError as exc:
             run = self.store.load(run.run_id)
             errors.append(str(exc))
+        if (
+            run.has_blockers
+            and run.jira.qa_claim_status == "confirmed"
+            and not run.jira.block_confirmed
+        ):
+            try:
+                run = await self._block(run, qa_status=qa_status, blocked_status=blocked_status)
+            except JiraError as exc:
+                errors.append(str(exc))
         status = ("partial" if run.jira.comment_id else "failed") if errors else "published"
         return self._save(run, status=status, detail="\n".join(errors)[:3000])
+
+    async def _block(self, run: TestRun, *, qa_status: str, blocked_status: str) -> TestRun:
+        latest = next(
+            (
+                previous
+                for previous in self.store.list()
+                if previous.workspace_id == run.workspace_id
+                and previous.jira_site == run.jira_site
+                and previous.issue_key == run.issue_key
+            ),
+            None,
+        )
+        # A retry of an old publication must not change the status of a newer run.
+        if latest is not None and latest.run_id == run.run_id:
+            await self.gateway.mark_blocked(
+                run.issue_key, qa_status=qa_status, blocked_status=blocked_status
+            )
+            return self._save(run, block_confirmed=True)
+        return run
 
     async def _attachment(self, run: TestRun, artifact: Artifact) -> TestRun:
         def verify(items: list[dict[str, object]]) -> str | None:
@@ -430,9 +471,7 @@ class JiraPublisher:
             _verify_blocker_prefix(run, marker, existing, comments)
         if not matched:
             same_run = existing is not None
-            blocked = run.status == "blocked" or any(
-                item.status == "blocked" for item in run.results
-            )
+            blocked = run.has_blockers
             previous_text = ""
             target = next((item for item in comments if str(item.get("id")) == existing), None)
             if blocked and target is None:
@@ -532,10 +571,7 @@ def _latest_blocker(
         if previous.workspace_id == run.workspace_id
         and previous.jira_site == run.jira_site
         and previous.issue_key == run.issue_key
-        and (
-            previous.status == "blocked"
-            or any(item.status == "blocked" for item in previous.results)
-        )
+        and previous.has_blockers
         and previous.jira.comment_id is not None
     }
     candidates = [

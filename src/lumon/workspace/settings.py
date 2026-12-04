@@ -21,6 +21,7 @@ from lumon.auto_test.config import (
     JIRA_PROJECT_KEY_PATTERN,
     AutoTestPlatformSettings,
     AutoTestSettings,
+    jira_status_matches,
 )
 from lumon.errors import InvalidInputError, PreflightError
 from lumon.tools.feishu_webhook import validate_webhook_url
@@ -592,6 +593,10 @@ def validate_auto_test_settings(settings: AutoTestSettings) -> None:
     validate_schedule_expression(settings.schedule_expression, label="Auto Test")
     if _UNSUPPORTED_PROMPT_CHARACTERS.search(settings.trigger_jql):
         raise InvalidInputError("Auto Test JQL contains unsupported control characters.")
+    if jira_status_matches(settings.qa_status, settings.blocked_status) or jira_status_matches(
+        settings.blocked_status, settings.qa_status
+    ):
+        raise InvalidInputError("Use different Jira statuses for In QA and Blocked.")
     if settings.enabled and (
         not settings.jira_site or not settings.jira_project or not settings.trigger_jql
     ):

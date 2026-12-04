@@ -9,12 +9,12 @@ participant "锁定源码" as Source
 participant "隔离运行环境" as Runtime
 
 == 1. 认领 Jira 卡片并准备上下文 ==
-Lumon -> Jira: 按触发 JQL 匹配卡片，并将其状态移至「IN QA」
-alt 卡片已处于「IN QA」且状态已确认
+Lumon -> Jira: 按触发 JQL 匹配卡片，并移至设置的测试中状态
+alt 卡片已处于测试中状态且流转已确认
   Jira --> Lumon: 返回卡片正文、评论及已解析的 HTML 或 Excel 附件
   Lumon -> Source: 在只读工作副本中锁定已登记仓库的分支提交
   Lumon -> Planner: 传入 Jira 证据、锁定仓库、平台配置、构建覆盖项及测试环境
-else 无可用的「IN QA」流转或状态无法确认
+else 无法移至测试中状态或无法回读确认
   Jira --> Lumon: 拒绝流转或状态回读失败
   Lumon -> Jira: 中止本轮测试，标记为阻塞，并在原卡写入阻塞说明
 end
@@ -109,6 +109,10 @@ loop 逐条执行可执行用例
   end
 end
 Lumon -> Jira: 导出 Excel 测试用例并上传附件，\n写入测试结果评论或追加阻塞记录
+opt 已认领卡片且本轮有阻塞
+  Lumon -> Jira: 将仍在测试中的卡片移至设置的阻塞状态
+  Jira --> Lumon: 返回卡片状态以确认流转
+end
 note over Lumon, Jira
 若操作员手动停止运行，保留本地证据并跳过 Jira 发布。
 若附件上传或评论写入未确认成功，保存待确认状态；

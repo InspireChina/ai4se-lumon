@@ -20,14 +20,14 @@ from pydantic import ValidationError
 
 from lumon.agents.agent.config import AgentConfigStore
 from lumon.auto_test.codex_runner import AutoTestTool, CodexTestRunner, agent_test_runner
-from lumon.auto_test.config import AutoTestSettings, Platform
+from lumon.auto_test.config import AutoTestSettings, Platform, jira_status_matches
 from lumon.auto_test.drivers import ScreenRequest
 from lumon.auto_test.jira import (
     JiraError,
     JiraIssue,
     JiraPublisher,
     TestJira,
-    allow_in_qa_retest,
+    allow_status_retest,
 )
 from lumon.auto_test.model import (
     ISSUE_PATTERN,
@@ -151,17 +151,13 @@ class AutoTestService:
             issue_key = previous.issue_key
             pilot = previous.pilot
         runs = tuple(run for run in store.list() if run.jira_site == settings.jira_site)
-        resuming_qa = (
-            previous is not None
-            and previous.jira.qa_claim_status in {"pending", "confirmed"}
-            and await gateway.in_qa(previous.issue_key)
-        )
+        resume_status = await _retest_status(gateway, settings, previous)
         issue = await _next_issue(
             gateway, settings, runs, issue_key, direct=pilot_issue is not None
         )
-        if issue is None and resuming_qa:
+        if issue is None and resume_status is not None:
             resume_settings = settings.model_copy(
-                update={"trigger_jql": allow_in_qa_retest(settings.trigger_jql)}
+                update={"trigger_jql": allow_status_retest(settings.trigger_jql, resume_status)}
             )
             issue = await _next_issue(gateway, resume_settings, runs, issue_key, direct=False)
         if issue is None:
@@ -189,7 +185,11 @@ class AutoTestService:
                 phase="claiming",
                 jira=run.jira.model_copy(update={"qa_claim_status": "pending"}),
             )
-            await gateway.start_testing(issue.key, allow_in_qa=pilot or resuming_qa)
+            await gateway.start_testing(
+                issue.key,
+                settings.qa_status,
+                allow_in_qa=pilot or jira_status_matches(resume_status, settings.qa_status),
+            )
         except LumonError as exc:
             rejected = isinstance(exc, JiraError) and exc.rejected
             claim_status = "none" if rejected else run.jira.qa_claim_status
@@ -210,8 +210,12 @@ class AutoTestService:
                 jira=run.jira.model_copy(update={"qa_claim_status": "confirmed"}),
             )
             run = await self._run(run, store, workspace, issue, settings, codex)
-        if run.status == "blocked" or (run.status == "completed" and not pilot):
-            await JiraPublisher(gateway, store).publish(run)
+        if run.status == "blocked" or (
+            run.status == "completed" and (not pilot or run.has_blockers)
+        ):
+            await JiraPublisher(gateway, store).publish(
+                run, qa_status=settings.qa_status, blocked_status=settings.blocked_status
+            )
         return store.save_poll(PollResult(status="ran", run_id=run.run_id))
 
     async def retry_publication(self, workspace_id: UUID, run_id: UUID) -> TestRun:
@@ -225,7 +229,9 @@ class AutoTestService:
             settings = self.settings_store.load(workspace_id).auto_test
             run = store.load(run_id)
             _require_run_scope(run, workspace_id, settings)
-            return await JiraPublisher(self.jira(run.jira_site), store).publish(run)
+            return await JiraPublisher(self.jira(run.jira_site), store).publish(
+                run, qa_status=settings.qa_status, blocked_status=settings.blocked_status
+            )
 
     def history(self, workspace_id: UUID) -> tuple[TestRun, ...]:
         store = self.store(workspace_id)
@@ -305,6 +311,23 @@ class AutoTestService:
                     update={"detail": f"{run.detail} Excel export failed.".strip()}
                 )
         return _update(store, run, finished_at=datetime.now(UTC), phase="finished")
+
+
+async def _retest_status(
+    gateway: TestJira, settings: AutoTestSettings, previous: TestRun | None
+) -> str | None:
+    if previous is None:
+        return None
+    claimed = previous.jira.qa_claim_status in {"pending", "confirmed"}
+    blocked = previous.jira.block_confirmed
+    if not (claimed or blocked):
+        return None
+    current = await gateway.issue_status(previous.issue_key)
+    if claimed and jira_status_matches(current, settings.qa_status):
+        return current
+    if blocked and jira_status_matches(current, settings.blocked_status):
+        return current
+    return None
 
 
 async def _next_issue(
