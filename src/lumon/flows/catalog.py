@@ -104,6 +104,40 @@ class FlowCatalog:
         except (OSError, UnicodeDecodeError) as exc:
             raise FlowValidationError(f"Unable to read flow: {path.name}") from exc
 
+    def read_sequence(self, flow_id: str, *, max_bytes: int) -> str | None:
+        """Read an optional PlantUML sequence from the Workspace flow directory."""
+
+        path = self._sequence_path(flow_id)
+        if not path.exists():
+            return None
+        if not path.is_file():
+            raise FlowValidationError("The workflow diagram must be a regular file.")
+        try:
+            with path.open("rb") as stream:
+                content = stream.read(max_bytes + 1)
+            if len(content) > max_bytes:
+                raise FlowValidationError("The workflow diagram file is too large.")
+            return content.decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise FlowValidationError("Unable to read the workflow diagram.") from exc
+
+    def save_sequence(self, flow_id: str, source: str) -> None:
+        """Atomically save a validated PlantUML sequence."""
+
+        self._ensure_directory()
+        _atomic_write(self._sequence_path(flow_id), source.encode("utf-8"))
+
+    def delete_sequence(self, flow_id: str) -> bool:
+        """Delete a saved sequence after validating its path."""
+        path = self._sequence_path(flow_id)
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise FlowValidationError("Unable to delete the workflow diagram.") from exc
+        return True
+
     def create(self, content: str) -> FlowDefinition:
         """Validate and create a new flow without replacing an existing file."""
 
@@ -196,14 +230,20 @@ class FlowCatalog:
             raise FlowValidationError(f"duplicate flow id: {flow_id}")
         return matches[0] if matches else None
 
-    def _path_for_id(self, flow_id: str | None) -> Path:
+    def _sequence_path(self, flow_id: str) -> Path:
+        path = self._path_for_id(flow_id, suffix=".puml")
+        if self.layout.flows_dir.is_symlink() or path.is_symlink():
+            raise FlowValidationError("The workflow diagram path must not be a symbolic link.")
+        return path
+
+    def _path_for_id(self, flow_id: str | None, *, suffix: str = _FLOW_SUFFIX) -> Path:
         normalized = str(flow_id or "").strip()
         if not _FLOW_ID_RE.fullmatch(normalized):
             raise FlowValidationError(
                 "Flow ID must use lowercase letters, numbers, '.', '_' or '-'."
             )
         directory = self.layout.flows_dir
-        path = directory / f"{normalized}{_FLOW_SUFFIX}"
+        path = directory / f"{normalized}{suffix}"
         try:
             path.resolve().relative_to(self.layout.root)
         except ValueError as exc:

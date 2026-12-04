@@ -11,19 +11,30 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import FileResponse
+from pydantic import Field
 
-from lumon.auto_test.config import AutoTestControls, AutoTestPlatformSettings, AutoTestSettings
+from lumon.auto_test.config import (
+    AutoTestControls,
+    AutoTestPlatformSettings,
+    AutoTestSettings,
+    Platform,
+)
 from lumon.auto_test.model import (
     Artifact,
+    CaseResult,
     CaseStatus,
     JiraReceipt,
+    Observation,
     PollResult,
     Record,
+    Revision,
     RunStatus,
+    Step,
     TestRun,
 )
 from lumon.auto_test.platforms import platform_profiles
@@ -31,6 +42,14 @@ from lumon.auto_test.scheduler import AutoTestScheduler
 from lumon.auto_test.service import AutoTestService
 from lumon.auto_test.sources import Sources
 from lumon.auto_test.workbook import WorkbookSheet, read_workbook_preview
+from lumon.auto_test.workflow import (
+    MAX_SOURCE_LENGTH,
+    WorkflowDiagram,
+    read_workflow,
+    reset_workflow,
+    save_workflow,
+    validate_workflow,
+)
 from lumon.errors import InvalidInputError, LumonError, PreflightError, WorkspaceNotFoundError
 from lumon.workspace.settings import WorkspaceSettings, validate_auto_test_settings
 
@@ -42,6 +61,22 @@ class PlatformControls(AutoTestControls):
 
 class AutoTestLaunch(Record):
     retest: UUID | None = None
+
+
+class WorkflowSource(Record):
+    source: str = Field(max_length=MAX_SOURCE_LENGTH)
+
+
+class WorkflowUpdate(WorkflowSource):
+    revision: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class WorkflowResponse(WorkflowUpdate):
+    saved: bool
+
+    @classmethod
+    def from_diagram(cls, diagram: WorkflowDiagram) -> WorkflowResponse:
+        return cls(source=diagram.source, revision=diagram.revision, saved=diagram.saved)
 
 
 class RunSummary(Record):
@@ -60,6 +95,33 @@ class RunSummary(Record):
     publishable: bool
 
 
+class RunCaseDetail(Record):
+    case_id: str
+    title: str
+    path: Literal["Happy", "Alternative", "Sad", "Sad(Edge)"]
+    primary_platform: Platform
+    platforms: tuple[Platform, ...]
+    ac_refs: tuple[str, ...]
+    preconditions: str
+    test_data: str
+    steps: tuple[Step, ...]
+    expected: str
+    status: CaseStatus
+    detail: str
+    observations: tuple[Observation, ...]
+    artifacts: tuple[Artifact, ...]
+
+
+class RunDetailResponse(RunSummary):
+    finished_at: datetime | None
+    model_name: str
+    pilot: bool
+    revisions: tuple[Revision, ...]
+    builds: dict[str, str]
+    gaps: tuple[str, ...]
+    cases: tuple[RunCaseDetail, ...]
+
+
 class AutoTestHistory(Record):
     runs: tuple[RunSummary, ...]
     poll: PollResult | None
@@ -75,6 +137,40 @@ def add_auto_test_routes(
     scheduler = AutoTestScheduler(service.registry.layout.root)
     children: set[UUID] = set()
     waits: set[asyncio.Task[int]] = set()
+
+    def workspace_path(workspace_id: UUID) -> Path:
+        registration = service.registry.find(workspace_id)
+        if registration is None:
+            raise WorkspaceNotFoundError("The Auto Test Workspace is not registered.")
+        return registration.path
+
+    @router.get(path + "/workflow", response_model=WorkflowResponse)
+    def workflow(workspace_id: UUID) -> WorkflowResponse:
+        return WorkflowResponse.from_diagram(read_workflow(workspace_path(workspace_id)))
+
+    @router.post(path + "/workflow/validate", status_code=204)
+    def validate_diagram(request: Request, workspace_id: UUID, payload: WorkflowSource) -> Response:
+        check_origin(request)
+        workspace_path(workspace_id)
+        validate_workflow(payload.source)
+        return Response(status_code=204)
+
+    @router.put(path + "/workflow", response_model=WorkflowResponse)
+    async def update_workflow(
+        request: Request, workspace_id: UUID, payload: WorkflowUpdate
+    ) -> WorkflowResponse:
+        check_origin(request)
+        saved = save_workflow(workspace_path(workspace_id), payload.source, payload.revision)
+        return WorkflowResponse.from_diagram(saved)
+
+    @router.delete(path + "/workflow", response_model=WorkflowResponse)
+    async def delete_workflow(
+        request: Request,
+        workspace_id: UUID,
+        revision: Annotated[str, Query(pattern=r"^[a-f0-9]{64}$")],
+    ) -> WorkflowResponse:
+        check_origin(request)
+        return WorkflowResponse.from_diagram(reset_workflow(workspace_path(workspace_id), revision))
 
     def controls(
         settings: AutoTestSettings, workspace_id: UUID, workspace: Path
@@ -197,6 +293,47 @@ def add_auto_test_routes(
             starting=workspace_id in children,
         )
 
+    @router.get(path + "/runs/{run_id}", response_model=RunDetailResponse)
+    def run_detail(workspace_id: UUID, run_id: UUID) -> RunDetailResponse:
+        store = service.store(workspace_id)
+        run = store.load(run_id)
+        cases: list[RunCaseDetail] = []
+        if run.plan is not None:
+            results = {result.case_id: result for result in run.results}
+            for index, case in enumerate(run.plan.cases, 1):
+                case_id = f"TC-{index:03d}"
+                result = results.get(
+                    case_id, CaseResult(case_id=case_id, status="not_run", detail="")
+                )
+                cases.append(
+                    RunCaseDetail(
+                        case_id=case_id,
+                        title=case.title,
+                        path=case.path,
+                        primary_platform=case.primary_platform,
+                        platforms=case.platforms,
+                        ac_refs=case.ac_refs,
+                        preconditions=case.preconditions,
+                        test_data=case.test_data,
+                        steps=case.steps,
+                        expected=case.expected,
+                        status=result.status,
+                        detail=result.detail,
+                        observations=result.observations,
+                        artifacts=result.artifacts,
+                    )
+                )
+        return RunDetailResponse(
+            **_summary(run, store.stopping(run_id)).model_dump(),
+            finished_at=run.finished_at,
+            model_name=run.model_name,
+            pilot=run.pilot,
+            revisions=run.revisions,
+            builds=run.builds,
+            gaps=run.plan.gaps if run.plan else (),
+            cases=tuple(cases),
+        )
+
     @router.post(path + "/runs", status_code=202)
     async def launch(
         request: Request, workspace_id: UUID, payload: AutoTestLaunch
@@ -309,5 +446,6 @@ def _summary(run: TestRun, stopping: bool) -> RunSummary:
         artifacts=run.artifacts,
         jira=run.jira,
         stopping=stopping,
-        publishable=run.status in {"completed", "blocked"},
+        publishable=run.status in {"completed", "blocked"}
+        and not run.awaiting_legacy_clarification,
     )

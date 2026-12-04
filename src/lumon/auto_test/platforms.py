@@ -60,3 +60,28 @@ def platform_profiles(settings: AutoTestSettings) -> tuple[PlatformProfile, ...]
     if settings.ios is not None and (ios_kind := _ios_environment(settings.ios)):
         profiles.append(_profile("ios", settings.ios.repository, ios_kind))
     return tuple(profiles)
+
+
+def planner_platform_context(settings: AutoTestSettings) -> list[dict[str, object]]:
+    """Expose only non-secret profile metadata to the planner."""
+    contexts: list[dict[str, object]] = []
+    for profile in platform_profiles(settings):
+        default = profile.environments[0]
+        contexts.append(
+            {
+                "name": profile.name,
+                "platform": profile.platform,
+                "repository": profile.repository,
+                "default_environment": {
+                    "name": default.name,
+                    "kind": default.kind,
+                    "description": default.description,
+                },
+                "environments": [
+                    {"name": env.name, "kind": env.kind} for env in profile.environments
+                ],
+                "default_login_profile": default.selected_account or "guest",
+                "login_profiles": [account.name for account in default.accounts],
+            }
+        )
+    return contexts

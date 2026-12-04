@@ -13,6 +13,7 @@ import time
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
+from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
 from textwrap import dedent
@@ -29,29 +30,31 @@ from pydantic import ValidationError
 
 from lumon.agents.agent.config import AgentConfig, AgentConfigStore
 from lumon.auto_test import service as auto_test
-from lumon.auto_test.codex_runner import CodexTestRunner
+from lumon.auto_test.codex_runner import AutoTestTool, CodexTestRunner
 from lumon.auto_test.config import AutoTestSettings, IosTarget, Platform, QABackend, WebTarget
 from lumon.auto_test.drivers import IosScreen, PointerAction, Screen, UiAction
-from lumon.auto_test.jira import JiraError, JiraIssue
+from lumon.auto_test.jira import JiraError, JiraIssue, allow_in_qa_retest
 from lumon.auto_test.jira import TestJira as Jira
 from lumon.auto_test.model import (
     AcceptanceCriterion,
     Case,
     CasePlan,
     Check,
-    ClarificationAnswer,
     ClarificationQuestion,
+    JiraReceipt,
     Step,
 )
+from lumon.auto_test.model import TestRun as RunReceipt
 from lumon.auto_test.planning import CasePlanner, PlannedTest, validate_plan
 from lumon.auto_test.process import owned_process
 from lumon.auto_test.runtime import Recording, forward_web_request
 from lumon.auto_test.runtime import TestRuntime as Runtime
 from lumon.auto_test.sources import Sources
 from lumon.auto_test.targets import IosChoice, WebChoice, ios_target, web_target
+from lumon.auto_test.workbook import read_workbook_preview
 from lumon.dashboard.routes import create_app
 from lumon.dashboard.service import DashboardService
-from lumon.errors import PreflightError
+from lumon.errors import InvalidInputError, PreflightError
 from lumon.workspace.config import WorkspaceConfig
 from lumon.workspace.manifest import WorkspaceManifest
 from lumon.workspace.model import RepositoryRecord
@@ -66,6 +69,15 @@ _PNG = base64.b64decode(
 )
 
 
+class _CommentText(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+
+    def handle_data(self, data: str) -> None:
+        self.parts.append(data)
+
+
 class FakeJira(Jira):
     def __init__(self) -> None:
         super().__init__(_JIRA)
@@ -73,13 +85,17 @@ class FakeJira(Jira):
         self.queries: list[str] = []
         self.files: list[dict[str, object]] = []
         self.posts: dict[str, str] = {}
+        self.rich_bodies: dict[str, dict[str, object]] = {}
         self.comment_writes: list[str] = []
         self.uploads: list[str] = []
         self.upload_failure: Literal["rejected", "unconfirmed"] | None = None
+        self.comment_failure: Literal["rejected", "unconfirmed"] | None = None
         self.replies: list[dict[str, object]] = []
         self.status = "Ready for Test"
+        self.qa_requirements: list[str] = []
+        self.qa_transition_available = True
+        self.transition_failure: Literal["rejected", "unconfirmed"] | None = None
         self.transitions: list[str] = []
-        self.requirements: list[str] = []
 
     async def _call(self, *arguments: str, timeout: float = 30) -> dict[str, object]:
         del timeout
@@ -94,6 +110,12 @@ class FakeJira(Jira):
                     for key in self.eligible
                     if key not in excluded and (retest is None or retest.group(1) == key)
                 ]
+                if (
+                    self.status == "IN QA"
+                    and 'status = "Ready for Test"' in query
+                    and 'status = "IN QA"' not in query
+                ):
+                    issues = []
                 return {"data": {"issues": issues[: int(limit)]}}
             case ("get", key, "--full"):
                 return {
@@ -102,22 +124,19 @@ class FakeJira(Jira):
             case ("get", key, "--fields", "status"):
                 return {"data": [{"key": key, "status": {"name": self.status}}]}
             case ("transition", "--id", "QADEMO-7"):
-                return {
-                    "data": {
-                        "transitions": [
-                            {
-                                "id": "fixture-block",
-                                "toName": "Block (migrated)",
-                                "requirements": self.requirements,
-                            }
-                        ]
-                    }
-                }
-            case ("transition", "--id", "QADEMO-7", "--transition-id", transition):
-                assert self.posts and not self.requirements
-                self.transitions.append(transition)
-                self.status = "Block (migrated)"
-                self.eligible = []
+                transitions = (
+                    [{"id": "qa", "toName": "IN QA", "requirements": self.qa_requirements}]
+                    if self.qa_transition_available
+                    else []
+                )
+                return {"data": {"transitions": transitions}}
+            case ("transition", "--id", "QADEMO-7", "--transition-id", "qa"):
+                self.transitions.append("qa")
+                if self.transition_failure == "rejected":
+                    raise JiraError("Jira rejected the IN QA transition.", rejected=True)
+                self.status = "IN QA"
+                if self.transition_failure == "unconfirmed":
+                    raise JiraError("Jira did not confirm the IN QA transition.")
                 return {}
             case ("attachment", "query", "--issue-id", "QADEMO-7"):
                 return {"data": list(self.files)}
@@ -143,7 +162,11 @@ class FakeJira(Jira):
                 return {}
             case ("comment", "query", *_):
                 comments = [
-                    {"id": key, "body": body, "created": "2026-10-12T10:00:00Z"}
+                    {
+                        "id": key,
+                        "body": self.rich_bodies.get(key, body),
+                        "created": "2026-10-12T10:00:00Z",
+                    }
                     for key, body in self.posts.items()
                 ]
                 return {"data": [*comments, *self.replies]}
@@ -153,10 +176,10 @@ class FakeJira(Jira):
                 "--issue-id",
                 "QADEMO-7",
                 "--body-format",
-                "markdown",
+                body_format,
                 "--body",
                 body,
-            ):
+            ) if body_format in {"markdown", "html"}:
                 self.comment_writes.append("create")
                 self.posts[str(len(self.posts) + 100)] = body
                 return {}
@@ -168,12 +191,33 @@ class FakeJira(Jira):
                 "--issue-id",
                 "QADEMO-7",
                 "--body-format",
-                "markdown",
+                body_format,
                 "--body",
                 body,
-            ):
+            ) if body_format in {"markdown", "html"}:
                 self.comment_writes.append(comment_id)
+                failure = self.comment_failure
+                self.comment_failure = None
+                if failure == "rejected":
+                    raise JiraError("Jira rejected the comment update.", rejected=True)
                 self.posts[comment_id] = body
+                if body_format == "html":
+                    parser = _CommentText()
+                    parser.feed(body)
+                    self.rich_bodies[comment_id] = {
+                        "type": "doc",
+                        "version": 1,
+                        "content": [
+                            {
+                                "type": "paragraph",
+                                "content": [{"type": "text", "text": " ".join(parser.parts)}],
+                            }
+                        ],
+                    }
+                else:
+                    self.rich_bodies.pop(comment_id, None)
+                if failure == "unconfirmed":
+                    raise JiraError("Jira did not confirm the comment update.")
                 return {}
             case _:
                 raise AssertionError(arguments)
@@ -286,14 +330,13 @@ def _service(
     return service
 
 
-def _fixture_builds(monkeypatch: pytest.MonkeyPatch, plan: CasePlan) -> list[tuple[Platform, str]]:
+def _fixture_builds(
+    monkeypatch: pytest.MonkeyPatch, plan: CasePlan | None = None
+) -> list[tuple[Platform, str]]:
     builds: list[tuple[Platform, str]] = []
 
     async def ready(self: CodexTestRunner) -> None:
         pass
-
-    async def generate(self: CasePlanner, *args: object) -> PlannedTest:
-        return PlannedTest(plan=plan, web=None, ios=None)
 
     async def build(
         self: Runtime, platform: Platform, *, choice: WebChoice | IosChoice | None = None
@@ -304,7 +347,13 @@ def _fixture_builds(monkeypatch: pytest.MonkeyPatch, plan: CasePlan) -> list[tup
         return source.revision.sha
 
     monkeypatch.setattr(CodexTestRunner, "require_ready", ready)
-    monkeypatch.setattr(CasePlanner, "generate", generate)
+    if plan is not None:
+        planned = PlannedTest(plan=plan, web=None, ios=None)
+
+        async def generate(self: CasePlanner, *args: object) -> PlannedTest:
+            return planned
+
+        monkeypatch.setattr(CasePlanner, "generate", generate)
     monkeypatch.setattr(Runtime, "build", build)
     return builds
 
@@ -381,10 +430,10 @@ def test_agent_discovers_web_build_from_pinned_source_without_a_profile(
             assert schema["type"] == "object"
             if tool["name"] == "source_context":
                 target_schema = schema["$defs"]["CasePlan"]
-                assert {"questions", "answers"} <= set(target_schema["required"])
-                assert "default" not in target_schema["properties"]["questions"]
+                assert set(target_schema["required"]) == {"criteria", "cases", "gaps"}
+                assert set(target_schema["properties"]) == {"criteria", "cases", "gaps"}
             else:
-                assert set(schema["required"]) == {"status", "question"}
+                assert set(schema["required"]) == {"status"}
             scope = {"threadId": "thread-1", "turnId": "turn-1"}
             reply(turn, {"turn": {"id": "turn-1"}})
             send({"id": "approval", "method": "item/commandExecution/requestApproval",
@@ -407,6 +456,9 @@ def test_agent_discovers_web_build_from_pinned_source_without_a_profile(
                 context = call("source", {"repository": "app", "action": "read",
                                           "query": "package.json"})
                 assert "fixture-build" in context["text"]
+                lock = call("lock", {"repository": "app", "action": "read", "query": "yarn.lock"})
+                assert "Lockfile present: yarn.lock" in lock["text"]
+                assert "# yarn lockfile" not in lock["text"]
                 restricted = call("config", {"repository": "app", "action": "read",
                                                "query": ".env"})
                 assert "outside the allowed repository files" in restricted["text"]
@@ -704,86 +756,225 @@ async def _record(self: Runtime, platform: Platform, path: Path) -> AsyncGenerat
         path.write_bytes(b"fixture recording" * 20)
 
 
-def test_clarifications_require_a_new_reply_and_current_jql_before_resuming(
+@pytest.mark.parametrize("failed_legacy_retry", (False, True))
+def test_old_question_allows_one_new_run_after_the_issue_matches_jql(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
     monkeypatch: pytest.MonkeyPatch,
+    failed_legacy_retry: bool,
 ) -> None:
     registry, workspace_id, _, _, _ = workspace
     jira = FakeJira()
     service = _service(registry, workspace_id, jira)
     question = ClarificationQuestion(criterion=_REQUIREMENT, question="Which draft can QA save?")
-    plan = _plan(_case("Save an approved draft"))
-    builds = _fixture_builds(monkeypatch, plan)
-    contexts: list[JiraIssue] = []
-
-    async def generate(
-        self: CasePlanner,
-        folder: Path,
-        settings: AutoTestSettings,
-        issue: JiraIssue,
-        sources: Sources,
-    ) -> PlannedTest:
-        contexts.append(issue)
-        if not issue.questions:
-            draft = plan.model_copy(update={"questions": (question,)})
-        else:
-            assert issue.questions == (question,)
-            response = ClarificationAnswer(number=1, quote="Use a new QA draft.")
-            draft = plan.model_copy(update={"answers": (response,)})
-        return PlannedTest(plan=validate_plan(draft, issue), web=None, ios=None)
-
-    async def operate(*args: object) -> None:
-        pass
-
-    monkeypatch.setattr(CasePlanner, "generate", generate)
-    monkeypatch.setattr(Runtime, "record", _record)
-    monkeypatch.setattr(auto_test, "_operate", operate)
+    _fixture_builds(monkeypatch, _plan())
+    old_run = RunReceipt(
+        run_id=uuid4(),
+        workspace_id=workspace_id,
+        jira_site=_JIRA,
+        issue_key=_KEY,
+        issue_title="Save draft",
+        status="blocked",
+        plan=_plan().model_copy(update={"questions": (question,)}),
+        jira=JiraReceipt(status="partial", comment_id="80"),
+    )
+    jira.posts["80"] = f"## Lumon Auto Test run {old_run.run_id}\n\n{question.question}"
 
     async def run() -> None:
         store = service.store(workspace_id)
-        initial = await service.poll(workspace_id)
-        assert initial.run_id is not None
-        blocked = store.load(initial.run_id)
-        assert blocked.status == "blocked" and blocked.jira.block_confirmed
-        assert blocked.results[0].status == "not_run"
-        assert not builds and not jira.uploads
-        assert jira.transitions == ["fixture-block"] and jira.comment_writes == ["create"]
-        assert question.question in next(iter(jira.posts.values()))
-        await service.retry_publication(workspace_id, initial.run_id)
-        assert jira.transitions == ["fixture-block"] and jira.comment_writes == ["create"]
-
-        jira.eligible = [_KEY]
-        jira.replies.append(
-            {"id": "80", "created": "2026-10-12T09:00:00Z", "body": "Use a new QA draft."}
-        )
-        assert (await service.poll(workspace_id)).status == "idle"
-        assert len(contexts) == 1
-
-        jira.replies.append(
-            {"id": "200", "created": "2026-10-12T10:30:00Z", "body": "Use a new QA draft."}
-        )
+        store.save(old_run)
+        if failed_legacy_retry:
+            store.save(
+                RunReceipt(
+                    run_id=uuid4(),
+                    workspace_id=workspace_id,
+                    jira_site=_JIRA,
+                    issue_key=_KEY,
+                    issue_title="Save draft",
+                    status="blocked",
+                    clarification_run_id=old_run.run_id,
+                )
+            )
+        assert store.load(old_run.run_id) == old_run
+        with pytest.raises(PreflightError, match="Retest this issue"):
+            await service.retry_publication(workspace_id, old_run.run_id)
+        assert not jira.comment_writes and not jira.uploads
         jira.eligible = []
-        assert (await service.poll(workspace_id, pilot_issue=_KEY)).status == "idle"
+        assert (await service.poll(workspace_id)).status == "idle"
+
         jira.eligible = [_KEY]
-        jira.status = "Ready for Test"
         resumed = await service.poll(workspace_id)
-        assert resumed.run_id is not None and resumed.run_id != initial.run_id
+        assert resumed.run_id is not None and resumed.run_id != old_run.run_id
         result = store.load(resumed.run_id)
-        assert result.status == "completed" and result.results[0].status == "passed"
-        assert result.clarification_run_id == initial.run_id
-        assert contexts[-1].replies == ("Use a new QA draft.",)
-        assert len(builds) == 1 and jira.transitions == ["fixture-block"]
+        assert result.jira.comment_id == "80"
+        assert result.clarification_run_id is None
+        assert jira.posts["80"].count(question.question) == 1
+        assert str(result.run_id) in jira.posts["80"]
+        assert jira.comment_writes == ["80"]
+        assert store.load(old_run.run_id) == old_run
+        assert (await service.poll(workspace_id)).status == "idle"
 
     asyncio.run(run())
 
 
-def test_unconfirmed_reply_cannot_clear_a_question() -> None:
-    question = ClarificationQuestion(criterion=_REQUIREMENT, question="Which draft can QA save?")
-    answer = ClarificationAnswer(number=1, quote="Use a new QA draft.")
-    plan = _plan(_case("Save a draft")).model_copy(update={"answers": (answer,)})
-    issue = JiraIssue(_KEY, "Draft", _REQUIREMENT, questions=(question,), replies=("Checking.",))
-    plan = validate_plan(plan, issue)
-    assert plan.questions == (question,) and not plan.answers
+def test_business_gap_does_not_stop_a_supported_case_or_publish_a_question(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    jira = FakeJira()
+    provisional = "The draft expiry copy is still provisional."
+    jira.replies.append({"id": "80", "body": provisional})
+    service = _service(registry, workspace_id, jira)
+    settings = service.settings_store.load(workspace_id)
+    uat_web = WebTarget(repository="app", build=(("yarn", "build:uat"),), output="dist")
+    service.settings_store.save(
+        replace(settings, auto_test=settings.auto_test.model_copy(update={"web": uat_web}))
+    )
+    plan = _plan(_case("Save draft"))
+    gap = "Exact draft expiry copy awaits approval."
+    question = ClarificationQuestion(criterion=provisional, question="What is the final copy?")
+    plan = plan.model_copy(
+        update={
+            "criteria": (
+                *plan.criteria,
+                AcceptanceCriterion(id="AC-2", quote=provisional, gap=gap),
+            ),
+            "questions": (question,),
+        }
+    )
+    _fixture_builds(monkeypatch)
+    monkeypatch.setattr(Runtime, "record", _record)
+
+    async def respond(
+        self: CodexTestRunner,
+        prompt: str,
+        tool: AutoTestTool,
+        output_schema: dict[str, object],
+        *,
+        instructions: str,
+        timeout: float,
+        screenshot: bytes | None = None,
+    ) -> str:
+        if tool.name == "source_context":
+            assert jira.status == "IN QA"
+            assert provisional in prompt
+            assert "workspace_case_design_guidance" not in prompt
+            assert '"configured_web_environment": "uat"' in prompt
+            assert '"registered_test_environments": []' in prompt
+            return PlannedTest(plan=plan, web=None, ios=None).model_dump_json()
+        return '{"status":"performed"}'
+
+    monkeypatch.setattr(CodexTestRunner, "turn", respond)
+
+    async def run() -> None:
+        outcome = await service.poll(workspace_id)
+        assert outcome.run_id is not None
+        result = service.store(workspace_id).load(outcome.run_id)
+        assert result.status == "completed", result.detail
+        assert result.results[0].status == "passed"
+        assert result.jira.qa_claim_status == "confirmed"
+        assert jira.status == "IN QA" and jira.transitions == ["qa"]
+        assert result.plan is not None and not result.plan.questions
+        assert result.plan.gaps == (f"AC-2 · {gap}",)
+        assert result.workbook is not None
+        assert result.jira.status == "published" and not result.jira.block_confirmed
+        comment = next(iter(jira.posts.values()))
+        assert "**Coverage gaps**" in comment and gap in comment
+        assert question.question not in comment
+
+    asyncio.run(run())
+
+
+def test_planner_compares_jira_linked_source_against_the_pinned_revision(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, workspace_id, _, remote, _ = workspace
+    jira = FakeJira()
+    copy = remote / "draft-copy.json"
+    restricted = remote / ".env"
+    link = remote / "reference.html"
+    copy.write_text('{"expired": "Earlier fixture wording"}\n')
+    restricted.write_text("FIXTURE=earlier-local-value\n")
+    link.symlink_to("local-fixture-file")
+    _git(remote, "add", "--", copy.name, restricted.name, link.name)
+    _git(remote, "commit", "-qm", "Add draft fixtures")
+    baseline = _git(remote, "rev-parse", "HEAD")
+    copy.write_text('{"expired": "New fixture wording"}\n')
+    restricted.write_text("FIXTURE=new-local-value\n")
+    link.unlink()
+    link.write_text("Now a regular fixture file\n")
+    _git(remote, "commit", "-qam", "Revise expired draft copy\n\nRefs QADEMO-7")
+    change = _git(remote, "rev-parse", "HEAD")
+    (remote / "unrelated.md").write_text("Another issue\n")
+    _git(remote, "add", "--", "unrelated.md")
+    _git(remote, "commit", "-qm", "QADEMO-70 adds a separate note")
+    pinned = _git(remote, "rev-parse", "HEAD")
+    service = _service(registry, workspace_id, jira)
+    _fixture_builds(monkeypatch)
+
+    async def respond(
+        self: CodexTestRunner,
+        prompt: str,
+        tool: AutoTestTool,
+        output_schema: dict[str, object],
+        *,
+        instructions: str,
+        timeout: float,
+        screenshot: bytes | None = None,
+    ) -> str:
+        assert tool.name == "source_context" and '"compare"' in instructions
+
+        async def compare(path: str) -> str:
+            evidence = await tool.handle({"repository": "app", "action": "compare", "query": path})
+            return evidence["text"]
+
+        listing = await compare("")
+        assert f"Baseline: {baseline} (parent of Jira-linked {change})" in listing
+        assert f"Pinned revision: {pinned}" in listing
+        assert copy.name in listing and "unrelated.md" in listing
+        assert restricted.name not in listing and link.name not in listing
+        diff = await compare(copy.name)
+        assert '-{"expired": "Earlier fixture wording"}' in diff
+        assert '+{"expired": "New fixture wording"}' in diff
+        assert "No diff for this path" in await compare("index.html")
+        assert "outside the allowed" in await compare(restricted.name)
+        assert "outside the allowed" in await compare(f"../{copy.name}")
+        assert "regular source files" in await compare(link.name)
+        return PlannedTest(plan=_plan(), web=None, ios=None).model_dump_json()
+
+    monkeypatch.setattr(CodexTestRunner, "turn", respond)
+
+    async def run() -> None:
+        outcome = await service.poll(workspace_id, pilot_issue=_KEY)
+        assert outcome.run_id is not None
+        receipt = service.store(workspace_id).load(outcome.run_id)
+        assert receipt.plan is not None and receipt.revisions[0].sha == pinned
+        assert receipt.status == "blocked" and receipt.jira.comment_id is not None
+
+    asyncio.run(run())
+
+
+def test_planner_reports_an_unavailable_regression_baseline_for_shallow_history(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+) -> None:
+    _, _, root, remote, _ = workspace
+    (remote / "index.html").write_text("Current QA fixture")
+    _git(remote, "commit", "-qam", "#QADEMO-7 update test fixture")
+    _git(root, "clone", "-q", "--depth", "1", remote.as_uri(), "repos/shallow")
+    record = RepositoryRecord("shallow", remote.as_uri(), "repos/shallow", "main")
+    WorkspaceConfig("test", (record,)).write(root / "lumon" / "workspace.toml")
+
+    async def run() -> None:
+        sources = Sources(root, "shallow-regression")
+        try:
+            evidence = await sources.context("shallow", "compare", "", issue_key=_KEY)
+            assert "parent of the Jira change in local history" in evidence
+            assert "Baseline:" not in evidence
+        finally:
+            await sources.close()
+
+    asyncio.run(run())
 
 
 def test_jira_plan_reads_attached_acceptance_text_without_executing_it() -> None:
@@ -832,7 +1023,7 @@ def test_jira_plan_reads_attached_acceptance_text_without_executing_it() -> None
     assert validate_plan(plan, issue).criteria == plan.criteria
 
 
-def test_question_during_execution_stops_remaining_cases_and_preserves_results(
+def test_legacy_question_during_execution_preserves_results_and_continues(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -844,6 +1035,7 @@ def test_question_during_execution_stops_remaining_cases_and_preserves_results(
         (
             '{"status":"performed"}',
             '{"status":"needs_answer","question":"What outcome should a duplicate draft show?"}',
+            '{"status":"performed"}',
         )
     )
 
@@ -857,41 +1049,15 @@ def test_question_during_execution_stops_remaining_cases_and_preserves_results(
         outcome = await service.poll(workspace_id)
         assert outcome.run_id is not None
         result = service.store(workspace_id).load(outcome.run_id)
-        assert result.status == "blocked" and result.jira.block_confirmed
-        assert [item.status for item in result.results] == ["passed", "blocked", "not_run"]
+        assert result.status == "completed" and not result.jira.block_confirmed
+        assert [item.status for item in result.results] == ["passed", "blocked", "passed"]
         assert result.results[0].artifacts and result.results[1].artifacts
-        assert "duplicate draft" in next(iter(jira.posts.values()))
+        assert "duplicate draft" not in next(iter(jira.posts.values()))
 
     asyncio.run(run())
 
 
-def test_block_transition_requires_fields_to_be_supplied_outside_auto_test(
-    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    registry, workspace_id, _, _, _ = workspace
-    jira = FakeJira()
-    jira.requirements = ["Resolution"]
-    service = _service(registry, workspace_id, jira)
-    question = ClarificationQuestion(criterion=_REQUIREMENT, question="Which draft can QA save?")
-    _fixture_builds(monkeypatch, _plan().model_copy(update={"questions": (question,)}))
-
-    async def run() -> None:
-        outcome = await service.poll(workspace_id)
-        assert outcome.run_id is not None
-        blocked = service.store(workspace_id).load(outcome.run_id)
-        assert blocked.status == "blocked"
-        assert blocked.jira.status == "partial" and "additional inputs" in blocked.jira.detail
-        assert not jira.transitions and jira.comment_writes == ["create"]
-        jira.requirements = []
-        retried = await service.retry_publication(workspace_id, outcome.run_id)
-        assert retried.jira.block_confirmed and jira.transitions == ["fixture-block"]
-        assert jira.comment_writes == ["create"]
-
-    asyncio.run(run())
-
-
-def test_pilot_targets_one_issue_and_keeps_ordinary_results_local(
+def test_pilot_moves_the_card_and_publishes_a_blocker(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -907,11 +1073,492 @@ def test_pilot_targets_one_issue_and_keeps_ordinary_results_local(
         assert outcome.run_id is not None
         result = service.store(workspace_id).load(outcome.run_id)
         assert result.pilot and result.issue_key == _KEY
-        assert not jira.queries and not jira.posts
+        assert not jira.queries and result.status == "blocked"
+        assert jira.status == "IN QA" and jira.transitions == ["qa"]
+        assert jira.comment_writes == ["create"]
+        jira.status = "Ready for Test"
         jira.eligible = [_KEY]
         following = await service.poll(workspace_id)
         assert following.run_id is not None and following.run_id != outcome.run_id
-        assert jira.posts
+        assert jira.comment_writes == ["create", "100"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("condition", "expected"),
+    [
+        ("missing", "did not offer an IN QA transition"),
+        ("fields", "requires additional fields"),
+        ("rejected", "rejected the IN QA transition"),
+    ],
+)
+def test_in_qa_transition_failure_blocks_before_planning(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+    condition: str,
+    expected: str,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    jira = FakeJira()
+    if condition == "missing":
+        jira.qa_transition_available = False
+    elif condition == "fields":
+        jira.qa_requirements = ["assignee"]
+    else:
+        jira.transition_failure = "rejected"
+    service = _service(registry, workspace_id, jira)
+    builds = _fixture_builds(monkeypatch, _plan(_case("Save draft")))
+
+    async def run() -> None:
+        outcome = await service.poll(workspace_id)
+        assert outcome.run_id is not None
+        result = service.store(workspace_id).load(outcome.run_id)
+        assert result.status == "blocked" and result.plan is None
+        assert expected in result.detail and result.jira.qa_claim_status == "none"
+        assert jira.status == "Ready for Test" and not builds
+        assert result.jira.status == "published"
+        assert expected in next(iter(jira.posts.values()))
+
+    asyncio.run(run())
+
+
+def test_retest_recovers_an_unconfirmed_in_qa_transition(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    jira = FakeJira()
+    jira.transition_failure = "unconfirmed"
+    service = _service(registry, workspace_id, jira)
+    builds = _fixture_builds(monkeypatch, _plan(_case("Save draft")))
+    monkeypatch.setattr(Runtime, "record", _record)
+
+    async def operate(*args: object) -> None:
+        pass
+
+    monkeypatch.setattr(auto_test, "_operate", operate)
+
+    async def run() -> None:
+        first = await service.poll(workspace_id)
+        assert first.run_id is not None
+        failed = service.store(workspace_id).load(first.run_id)
+        assert failed.status == "blocked" and failed.jira.qa_claim_status == "pending"
+        assert jira.status == "IN QA" and not builds
+        jira.eligible = []
+        assert (await service.poll(workspace_id, retest=first.run_id)).status == "idle"
+        jira.eligible = [_KEY]
+        retry = await service.poll(workspace_id, retest=first.run_id)
+        assert retry.run_id is not None
+        result = service.store(workspace_id).load(retry.run_id)
+        assert result.status == "completed" and result.jira.qa_claim_status == "confirmed"
+        assert result.results[0].status == "passed" and jira.transitions == ["qa"]
+        assert 'status = "IN QA"' in jira.queries[-1]
+
+    asyncio.run(run())
+
+
+def test_scheduled_run_does_not_claim_a_card_already_in_qa(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+
+    class StaleJira(FakeJira):
+        async def candidate(
+            self, settings: AutoTestSettings, claimed: frozenset[str], issue_key: str | None = None
+        ) -> str | None:
+            return _KEY
+
+    jira = StaleJira()
+    jira.status = "IN QA"
+    service = _service(registry, workspace_id, jira)
+    builds = _fixture_builds(monkeypatch, _plan(_case("Save draft")))
+
+    async def run() -> None:
+        outcome = await service.poll(workspace_id)
+        assert outcome.run_id is not None
+        result = service.store(workspace_id).load(outcome.run_id)
+        assert result.status == "blocked" and "already IN QA" in result.detail
+        assert result.jira.qa_claim_status == "none"
+        assert not jira.transitions and not builds
+
+    asyncio.run(run())
+
+
+def _legacy_blocker_document(run_id: UUID, description: str) -> dict[str, object]:
+    return {
+        "type": "doc",
+        "version": 1,
+        "content": [
+            {
+                "type": "heading",
+                "attrs": {"level": 2},
+                "content": [{"type": "text", "text": f"Lumon Auto Test run {run_id}"}],
+            },
+            {
+                "type": "paragraph",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Questions blocking Auto Test",
+                        "marks": [{"type": "strong"}],
+                    }
+                ],
+            },
+            {
+                "type": "orderedList",
+                "attrs": {"order": 1},
+                "content": [
+                    {
+                        "type": "listItem",
+                        "content": [
+                            {
+                                "type": "paragraph",
+                                "content": [{"type": "text", "text": description}],
+                            }
+                        ],
+                    }
+                ],
+            },
+        ],
+    }
+
+
+def test_preflight_failure_appends_a_blocker_before_starting(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    jira = FakeJira()
+    jira.posts["101"] = "Latest blocker"
+    jira.rich_bodies["101"] = _legacy_blocker_document(uuid4(), "Existing question")
+    service = _service(registry, workspace_id, jira)
+    _fixture_builds(monkeypatch, _plan())
+
+    async def unavailable(self: CodexTestRunner) -> None:
+        raise PreflightError("The Agent login is unavailable.")
+
+    monkeypatch.setattr(CodexTestRunner, "require_ready", unavailable)
+
+    async def run() -> None:
+        outcome = await service.poll(workspace_id)
+        assert outcome.run_id is not None
+        result = service.store(workspace_id).load(outcome.run_id)
+        assert result.status == "blocked" and result.jira.qa_claim_status == "none"
+        assert jira.status == "Ready for Test" and not jira.transitions
+        assert result.jira.comment_id == "101" and jira.comment_writes == ["101"]
+        assert "The Agent login is unavailable." in jira.posts["101"]
+
+    asyncio.run(run())
+
+
+def test_blocked_result_appends_to_the_latest_blocker_without_losing_content(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    jira = FakeJira()
+    jira.posts.update({"100": "Earlier blocker", "101": "Latest blocker"})
+    jira.rich_bodies["100"] = _legacy_blocker_document(uuid4(), "Earlier question")
+    jira.rich_bodies["101"] = _legacy_blocker_document(uuid4(), "Existing question <keep>")
+    service = _service(registry, workspace_id, jira)
+    _fixture_builds(
+        monkeypatch,
+        _plan().model_copy(update={"gaps": ("The QA fixture is unavailable.",)}),
+    )
+
+    async def run() -> None:
+        outcome = await service.poll(workspace_id)
+        assert outcome.run_id is not None
+        result = service.store(workspace_id).load(outcome.run_id)
+        assert result.status == "blocked" and result.jira.comment_id == "101"
+        assert jira.comment_writes == ["101"] and jira.posts["100"] == "Earlier blocker"
+        updated = jira.posts["101"]
+        assert "<strong>Questions blocking Auto Test</strong>" in updated
+        assert '<ol start="1">' in updated and "Existing question &lt;keep&gt;" in updated
+        assert "The QA fixture is unavailable." in updated and str(result.run_id) in updated
+        await service.retry_publication(workspace_id, result.run_id)
+        assert jira.comment_writes == ["101"]
+
+    asyncio.run(run())
+
+
+def test_latest_blocker_is_found_across_jira_comment_pages(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+
+    class PaginatedJira(FakeJira):
+        async def _call(self, *arguments: str, timeout: float = 30) -> dict[str, object]:
+            if arguments[:2] != ("comment", "query"):
+                return await super()._call(*arguments, timeout=timeout)
+            response = await super()._call(*arguments, timeout=timeout)
+            comments = cast(list[dict[str, object]], response["data"])
+            if "--after" in arguments:
+                return {"data": comments[50:], "pageInfo": {"hasNextPage": False}}
+            return {
+                "data": comments[:50],
+                "pageInfo": {"hasNextPage": True, "nextCursor": "page-2"},
+            }
+
+    jira = PaginatedJira()
+    jira.posts["100"] = "Earlier blocker"
+    jira.rich_bodies["100"] = _legacy_blocker_document(uuid4(), "Earlier question")
+    jira.posts.update({str(index): "Unrelated comment" for index in range(101, 150)})
+    jira.posts["200"] = "Latest blocker"
+    jira.rich_bodies["200"] = _legacy_blocker_document(uuid4(), "Latest question")
+    service = _service(registry, workspace_id, jira)
+    _fixture_builds(monkeypatch, _plan())
+
+    async def run() -> None:
+        outcome = await service.poll(workspace_id)
+        assert outcome.run_id is not None
+        result = service.store(workspace_id).load(outcome.run_id)
+        assert result.jira.status == "published" and result.jira.comment_id == "200"
+        assert jira.comment_writes == ["200"] and len(jira.posts) == 51
+        assert "Latest question" in jira.posts["200"]
+        assert jira.posts["100"] == "Earlier blocker"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("origin", ["labelled", "delivery"])
+def test_latest_other_blocker_is_reused_with_its_mention(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+    origin: str,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    jira = FakeJira()
+    jira.posts.update({"101": "Earlier Auto Test blocker", "102": "Later blocker"})
+    jira.rich_bodies["101"] = _legacy_blocker_document(uuid4(), "Earlier question")
+    label = "Blocker" if origin == "labelled" else "Lumon Delivery Blocker: fixture"
+    jira.rich_bodies["102"] = {
+        "type": "doc",
+        "version": 1,
+        "content": [
+            {
+                "type": "paragraph",
+                "content": [
+                    {"type": "text", "text": label},
+                    {"type": "text", "text": " "},
+                    {"type": "mention", "attrs": {"id": "fixture-account", "text": "@QA"}},
+                ],
+            },
+            {
+                "type": "paragraph",
+                "content": [{"type": "text", "text": "Existing blocker details."}],
+            },
+        ],
+    }
+    service = _service(registry, workspace_id, jira)
+    _fixture_builds(monkeypatch, _plan())
+
+    async def run() -> None:
+        outcome = await service.poll(workspace_id)
+        assert outcome.run_id is not None
+        result = service.store(workspace_id).load(outcome.run_id)
+        assert result.jira.status == "published" and result.jira.comment_id == "102"
+        assert jira.comment_writes == ["102"] and jira.posts["101"] == "Earlier Auto Test blocker"
+        assert 'data-type="mention" data-user-id="fixture-account"' in jira.posts["102"]
+        assert "Existing blocker details." in jira.posts["102"]
+
+    asyncio.run(run())
+
+
+def test_unconfirmed_blocker_update_is_reconciled_before_retry(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    jira = FakeJira()
+    jira.posts["101"] = "Latest blocker"
+    jira.rich_bodies["101"] = _legacy_blocker_document(uuid4(), "Existing question")
+    jira.comment_failure = "unconfirmed"
+    service = _service(registry, workspace_id, jira)
+    _fixture_builds(monkeypatch, _plan())
+
+    async def run() -> None:
+        outcome = await service.poll(workspace_id)
+        assert outcome.run_id is not None
+        first = service.store(workspace_id).load(outcome.run_id)
+        assert first.jira.status == "failed" and first.jira.uncertain_writes == ("comment",)
+        retried = await service.retry_publication(workspace_id, first.run_id)
+        assert retried.jira.status == "published" and retried.jira.comment_id == "101"
+        assert not retried.jira.uncertain_writes and jira.comment_writes == ["101"]
+
+    asyncio.run(run())
+
+
+def test_missing_previous_blocker_content_stays_unconfirmed_on_retry(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+
+    class DroppingJira(FakeJira):
+        async def _call(self, *arguments: str, timeout: float = 30) -> dict[str, object]:
+            response = await super()._call(*arguments, timeout=timeout)
+            if arguments[:2] == ("comment", "update"):
+                comment_id = arguments[3]
+                parser = _CommentText()
+                parser.feed(self.posts[comment_id])
+                text = " ".join(parser.parts)
+                text = text[text.rfind("Lumon Auto Test run ") :]
+                self.rich_bodies[comment_id] = {
+                    "type": "doc",
+                    "version": 1,
+                    "content": [{"type": "paragraph", "content": [{"type": "text", "text": text}]}],
+                }
+            return response
+
+    jira = DroppingJira()
+    jira.posts["101"] = "Latest blocker"
+    jira.rich_bodies["101"] = _legacy_blocker_document(uuid4(), "Existing question")
+    service = _service(registry, workspace_id, jira)
+    _fixture_builds(monkeypatch, _plan())
+
+    async def run() -> None:
+        outcome = await service.poll(workspace_id)
+        assert outcome.run_id is not None
+        first = service.store(workspace_id).load(outcome.run_id)
+        assert first.jira.status == "failed" and first.jira.uncertain_writes == ("comment",)
+        assert first.jira.blocker_comment_id == "101" and first.jira.blocker_previous_sha256
+        assert "previous Jira blocker content" in first.jira.detail
+        retried = await service.retry_publication(workspace_id, first.run_id)
+        assert retried.jira.status == "failed" and retried.jira.uncertain_writes == ("comment",)
+        assert jira.comment_writes == ["101"]
+
+    asyncio.run(run())
+
+
+def test_rejected_blocker_update_does_not_create_a_replacement(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    jira = FakeJira()
+    jira.posts["101"] = "Latest blocker"
+    jira.rich_bodies["101"] = _legacy_blocker_document(uuid4(), "Existing question")
+    jira.comment_failure = "rejected"
+    service = _service(registry, workspace_id, jira)
+    _fixture_builds(monkeypatch, _plan())
+
+    async def run() -> None:
+        outcome = await service.poll(workspace_id)
+        assert outcome.run_id is not None
+        first = service.store(workspace_id).load(outcome.run_id)
+        assert first.jira.status == "failed" and not first.jira.uncertain_writes
+        assert jira.posts["101"] == "Latest blocker" and jira.comment_writes == ["101"]
+        retried = await service.retry_publication(workspace_id, first.run_id)
+        assert retried.jira.status == "published" and retried.jira.comment_id == "101"
+        assert jira.comment_writes == ["101", "101"] and len(jira.posts) == 1
+
+    asyncio.run(run())
+
+
+def test_changed_result_cannot_hide_missing_earlier_blocker_content(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    jira = FakeJira()
+    jira.posts["101"] = "Latest blocker"
+    jira.rich_bodies["101"] = _legacy_blocker_document(uuid4(), "Existing question")
+    service = _service(registry, workspace_id, jira)
+    _fixture_builds(monkeypatch, _plan())
+
+    async def run() -> None:
+        outcome = await service.poll(workspace_id)
+        assert outcome.run_id is not None
+        store = service.store(workspace_id)
+        first = store.load(outcome.run_id)
+        assert first.jira.status == "published" and first.jira.blocker_previous_sha256
+        jira.rich_bodies["101"] = {
+            "type": "doc",
+            "version": 1,
+            "content": [
+                {
+                    "type": "paragraph",
+                    "content": [{"type": "text", "text": f"Lumon Auto Test run {first.run_id}"}],
+                }
+            ],
+        }
+        store.save(first.model_copy(update={"detail": "A different QA error."}))
+        retried = await service.retry_publication(workspace_id, first.run_id)
+        assert (
+            retried.jira.status == "partial"
+            and "previous Jira blocker content" in retried.jira.detail
+        )
+        assert jira.comment_writes == ["101"]
+
+    asyncio.run(run())
+
+
+def test_blocker_changed_during_preparation_is_not_overwritten(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+
+    class ChangingJira(FakeJira):
+        def __init__(self) -> None:
+            super().__init__()
+            self.read_count = 0
+
+        async def comments(self, key: str) -> list[dict[str, object]]:
+            self.read_count += 1
+            if self.read_count == 2:
+                self.rich_bodies["101"] = _legacy_blocker_document(uuid4(), "New human edit")
+            return await super().comments(key)
+
+    jira = ChangingJira()
+    jira.posts["101"] = "Latest blocker"
+    jira.rich_bodies["101"] = _legacy_blocker_document(uuid4(), "Existing question")
+    service = _service(registry, workspace_id, jira)
+    receipt = RunReceipt(
+        run_id=uuid4(),
+        workspace_id=workspace_id,
+        jira_site=_JIRA,
+        issue_key=_KEY,
+        issue_title="Save draft",
+        status="blocked",
+        detail="The QA fixture is unavailable.",
+    )
+    service.store(workspace_id).save(receipt)
+
+    async def run() -> None:
+        result = await service.retry_publication(workspace_id, receipt.run_id)
+        assert result.jira.status == "failed" and "comment changed" in result.jira.detail
+        assert not jira.comment_writes
+        assert "New human edit" in str(jira.rich_bodies["101"])
+        retried = await service.retry_publication(workspace_id, receipt.run_id)
+        assert retried.jira.status == "published" and jira.comment_writes == ["101"]
+
+    asyncio.run(run())
+
+
+def test_unsupported_blocker_format_is_left_intact(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    jira = FakeJira()
+    original = _legacy_blocker_document(uuid4(), "Existing question")
+    original["content"] = [*cast(list[object], original["content"]), {"type": "mediaSingle"}]
+    jira.posts["101"] = "Latest blocker"
+    jira.rich_bodies["101"] = original
+    service = _service(registry, workspace_id, jira)
+    _fixture_builds(monkeypatch, _plan())
+
+    async def run() -> None:
+        outcome = await service.poll(workspace_id)
+        assert outcome.run_id is not None
+        result = service.store(workspace_id).load(outcome.run_id)
+        assert result.jira.status == "failed"
+        assert "unsupported formatting" in result.jira.detail
+        assert jira.rich_bodies["101"] == original and not jira.comment_writes
 
     asyncio.run(run())
 
@@ -926,7 +1573,7 @@ def test_poll_pins_latest_branch_and_tests_once_until_an_eligible_retest(
     builds = _fixture_builds(
         monkeypatch,
         _plan(
-            _case("=1+1"),
+            _case("=1+1").model_copy(update={"test_data": "Synthetic account"}),
             _case("Repeatable iOS issue", "ios", selector="draft-status"),
             _case("Visual outcome", checked=False),
             _case("Needs a deployment probe", backends=("backend",)),
@@ -968,14 +1615,31 @@ def test_poll_pins_latest_branch_and_tests_once_until_an_eligible_retest(
             assert b"=1+1" in book.read("xl/sharedStrings.xml")
             assert b"Evidence" in book.read("xl/workbook.xml")
             assert head.encode() in book.read("xl/sharedStrings.xml")
+        sheets = read_workbook_preview(path)
+        assert sheets[0].rows[0][7] == "Test Data"
+        assert sheets[0].rows[1][7] == "Synthetic account"
         dashboard = DashboardService(registry=registry, state_root=registry.layout.root)
         prefix = f"/api/workspaces/{workspace_id}/auto-test/runs/{result.run_id}/artifacts"
         with TestClient(create_app(dashboard)) as client:
+            detail = client.get(f"/api/workspaces/{workspace_id}/auto-test/runs/{result.run_id}")
+            assert detail.status_code == 200
+            assert detail.json()["revisions"][0]["sha"] == head
+            assert detail.json()["builds"] == result.builds
+            assert detail.json()["model_name"] == result.model_name
+            assert detail.json()["gaps"] == list(result.plan.gaps)
+            assert detail.json()["cases"][0]["test_data"] == "Synthetic account"
+            assert detail.json()["cases"][0]["title"] == "=1+1"
+            assert detail.json()["cases"][0]["status"] == "passed"
+            assert detail.json()["cases"][0]["artifacts"]
             workbook = client.get(f"{prefix}/{result.workbook.filename}/preview")
             assert workbook.status_code == 200
             cases, evidence = workbook.json()
             assert cases["name"] == "Test Cases" and evidence["name"] == "Evidence"
-            assert cases["rows"][1][5:8] == ["=1+1", result.plan.cases[0].preconditions, ""]
+            assert cases["rows"][1][5:8] == [
+                "=1+1",
+                result.plan.cases[0].preconditions,
+                "Synthetic account",
+            ]
             assert head in evidence["rows"][1][4]
 
             video, screenshot = result.results[0].artifacts
@@ -1001,9 +1665,10 @@ def test_poll_pins_latest_branch_and_tests_once_until_an_eligible_retest(
         jira.eligible = [_KEY]
         retry = await service.poll(workspace_id, manual=True, retest=result.run_id)
         assert retry.status == "ran" and retry.run_id != result.run_id
-        assert len(jira.posts) == 2
+        assert len(jira.posts) == 1 and jira.comment_writes == ["create", "100"]
+        assert jira.transitions == ["qa"]
         assert all('status = "Ready for Test"' in query for query in jira.queries)
-        assert jira.queries[-1].endswith(f"AND key = {_KEY} ORDER BY Rank ASC")
+        assert 'status = "IN QA"' in jira.queries[-1]
 
     asyncio.run(run())
 
@@ -1104,6 +1769,20 @@ def test_queue_excludes_only_previously_claimed_candidates_in_the_active_query()
     assert all(query.endswith("ORDER BY Rank ASC") for query in jira.queries)
 
 
+def test_qa_retest_query_preserves_other_conditions_and_quoted_text() -> None:
+    query = (
+        'project = QADEMO AND sprint in openSprints() AND status in (READY, "Ready For QA") '
+        'AND Flagged = Impediment AND summary ~ "status = READY" ORDER BY Rank ASC'
+    )
+    widened = allow_in_qa_retest(query)
+    assert '(status in (READY, "Ready For QA") OR status = "IN QA")' in widened
+    assert 'summary ~ "status = READY"' in widened
+    assert "sprint in openSprints() AND" in widened and "AND Flagged = Impediment" in widened
+    assert widened.endswith("ORDER BY Rank ASC")
+    assert allow_in_qa_retest("status = currentUser()") == "status = currentUser()"
+    assert allow_in_qa_retest("status != Done") == "status != Done"
+
+
 def test_case_plan_requires_jira_criteria_and_a_nonempty_text_check() -> None:
     plan = _plan(_case("Save draft"))
     with pytest.raises(PreflightError, match="unsupported by Jira"):
@@ -1112,6 +1791,81 @@ def test_case_plan_requires_jira_criteria_and_a_nonempty_text_check() -> None:
     invalid = plan.cases[0].model_copy(update={"checks": (empty,)})
     with pytest.raises(PreflightError, match="expected value"):
         validate_plan(_plan(invalid), JiraIssue(_KEY, "Save draft", _REQUIREMENT))
+
+
+@pytest.mark.parametrize("corrected", [True, False])
+def test_planner_requests_one_citation_correction_and_validates_it(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str], corrected: bool
+) -> None:
+    _, _, root, _, _ = workspace
+    good = PlannedTest(plan=_plan(_case("Save draft")), web=None, ios=None)
+    bad_ac = AcceptanceCriterion(id="AC-1", quote="Unrelated requirement", gap=None)
+    bad = good.model_copy(update={"plan": good.plan.model_copy(update={"criteria": (bad_ac,)})})
+    runner = Mock(spec=CodexTestRunner)
+    runner.turn = AsyncMock(
+        side_effect=[bad.model_dump_json(), (good if corrected else bad).model_dump_json()]
+    )
+    generate = CasePlanner(runner).generate(
+        root, _settings(), JiraIssue(_KEY, "Save draft", _REQUIREMENT), Sources(root, "citations")
+    )
+    if corrected:
+        assert asyncio.run(generate).plan == good.plan
+    else:
+        with pytest.raises(PreflightError, match="AC-1 is unsupported"):
+            asyncio.run(generate)
+    assert runner.turn.await_count == 2
+    assert _REQUIREMENT in runner.turn.await_args_list[1].args[0]
+
+
+def test_dashboard_workflow_saves_a_sequence_and_uses_it_for_planning(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+) -> None:
+    registry, workspace_id, root, _, _ = workspace
+    directory = root / "lumon" / "flows"
+    directory.mkdir()
+    legacy = directory / "test-case-generation.md"
+    legacy.write_text(
+        '---\nid = "test-case-generation"\nname = "Test case generation"\n'
+        'brief = "Plan test cases"\n---\n\nLegacy guidance for case planning.\n',
+        encoding="utf-8",
+    )
+    diagram = directory / "auto-test-case-generation.puml"
+    client = TestClient(
+        create_app(DashboardService(registry=registry, state_root=registry.layout.root))
+    )
+    path = f"/api/workspaces/{workspace_id}/auto-test/workflow"
+    opened = client.get(path).json()
+    assert not opened["saved"] and opened["source"].startswith("@startuml")
+    assert not diagram.exists()
+
+    plan = PlannedTest(plan=_plan(_case("Save draft")), web=None, ios=None)
+    runner = Mock(spec=CodexTestRunner)
+    runner.turn = AsyncMock(return_value=plan.model_dump_json())
+    planner = CasePlanner(runner)
+    issue = JiraIssue(_KEY, "Save draft", _REQUIREMENT)
+    asyncio.run(planner.generate(root, _settings(), issue, Sources(root, "diagram")))
+    assert "认领 Jira 卡片" in runner.turn.await_args_list[-1].kwargs["instructions"]
+    assert "Legacy guidance for case planning." not in runner.turn.await_args_list[-1].args[0]
+
+    invalid = "@startuml\n!include other.puml\nAlice -> Bob: Draft cases\n@enduml\n"
+    assert client.post(path + "/validate", json={"source": invalid}).is_error
+    assert client.put(path, json={"source": invalid, "revision": opened["revision"]}).is_error
+    assert not diagram.exists()
+
+    source = "@startuml\n' Editor comment\nAlice -> Bob: Group cases by behavior\n@enduml\n"
+    assert client.post(path + "/validate", json={"source": source}).status_code == 204
+    saved = client.put(path, json={"source": source, "revision": opened["revision"]})
+    assert saved.status_code == 200
+    assert client.get(path).json() == saved.json()
+    assert saved.json()["saved"] and diagram.read_text(encoding="utf-8") == source
+    assert client.put(path, json={"source": source, "revision": opened["revision"]}).is_error
+
+    asyncio.run(planner.generate(root, _settings(), issue, Sources(root, "diagram")))
+    instructions = runner.turn.await_args_list[-1].kwargs["instructions"]
+    assert "@startuml\nAlice -> Bob: Group cases by behavior\n@enduml\n" in instructions
+    assert "Editor comment" not in instructions
+    assert "Legacy guidance for case planning." not in runner.turn.await_args_list[-1].args[0]
+    assert "Legacy guidance for case planning." in legacy.read_text(encoding="utf-8")
 
 
 def test_ios_assertion_and_pixel_mapping_use_the_appium_session() -> None:
@@ -1241,3 +1995,216 @@ def test_platform_profiles_round_trip_and_stale_edits(
     )
     assert failed.is_error
     assert client.get(path).json() == before_schedule
+
+
+def test_sequence_grammar_and_diagnostics() -> None:
+    from lumon.auto_test.workflow import validate_workflow
+
+    source = """@startuml
+Alice -> Bob: Start
+par branch
+Alice ->>+ Bob: Work
+else other
+note over Alice, Bob
+Safe note body
+end note
+note over "Service: API"
+'quoted' body
+end note
+end
+activate Bob
+return done
+autonumber resume
+== Finish ==
+@enduml"""
+    assert validate_workflow(source) == source
+    for statement, message in (
+        ("else branch", "else"),
+        ("end", "Unmatched"),
+        ("end note", "Unmatched"),
+        ("!include x", "preprocessing directives"),
+        ("note over Alice\n!include x\nend note", "preprocessing directives"),
+        ("note over Alice\ntext", "Unclosed note"),
+        ("note over Alice\nend rnote", "Mismatched"),
+        ("alt branch", "Unclosed sequence"),
+        ("note over Alice\n<img src=x>\nend note", "Images and preprocessing"),
+    ):
+        with pytest.raises(InvalidInputError, match=message):
+            validate_workflow(f"@startuml\nAlice -> Bob: Start\n{statement}\n@enduml")
+
+
+def test_workflow_reset_checks_revision(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    client = TestClient(
+        create_app(DashboardService(registry=registry, state_root=registry.layout.root))
+    )
+    path = f"/api/workspaces/{workspace_id}/auto-test/workflow"
+    default = client.get(path).json()
+    saved = client.put(
+        path, json={"source": "@startuml\nA -> B: Test\n@enduml", "revision": default["revision"]}
+    ).json()
+    assert client.delete(path, params={"revision": default["revision"]}).is_error
+    restored = client.delete(path, params={"revision": saved["revision"]})
+    assert restored.status_code == 200
+    assert restored.json() == default
+
+
+def test_plan_rejects_unanchored_negative_checks() -> None:
+    case = _case("Save draft")
+    negative = case.checks[0].model_copy(update={"operator": "not_visible"})
+    with pytest.raises(PreflightError, match="positive anchor"):
+        validate_plan(
+            _plan(case.model_copy(update={"checks": (negative,)})),
+            JiraIssue(_KEY, "Save draft", _REQUIREMENT),
+        )
+
+
+def test_planner_corrects_unanchored_checks(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+) -> None:
+    _, _, root, _, _ = workspace
+    case = _case("Save draft")
+    good = PlannedTest(plan=_plan(case), web=None, ios=None)
+    negative = case.checks[0].model_copy(update={"operator": "not_visible"})
+    bad = good.model_copy(update={"plan": _plan(case.model_copy(update={"checks": (negative,)}))})
+    runner = Mock(spec=CodexTestRunner)
+    runner.turn = AsyncMock(side_effect=[bad.model_dump_json(), good.model_dump_json()])
+    planned = asyncio.run(
+        CasePlanner(runner).generate(
+            root, _settings(), JiraIssue(_KEY, "Save draft", _REQUIREMENT), Sources(root, "anchor")
+        )
+    )
+    assert planned.plan == good.plan
+    assert "positive anchor" in runner.turn.await_args_list[1].args[0]
+
+
+def test_planner_platform_context_omits_credentials_and_commands() -> None:
+    from lumon.auto_test.config import LoginProfile, PlatformEnvironment, PlatformProfile
+    from lumon.auto_test.platforms import planner_platform_context
+
+    env = PlatformEnvironment(
+        name="Test",
+        kind="test",
+        description="QA",
+        startup_command="do not run",
+        accounts=(
+            LoginProfile(
+                name="Tester",
+                username_variable="LUMON_QA_USERNAME",
+                password_variable="LUMON_QA_PASSWORD",
+            ),
+        ),
+        selected_account="Tester",
+    )
+    profile = PlatformProfile(name="Web", platform="web", repository="app", environments=(env,))
+    settings = AutoTestSettings(platforms=(profile,))
+    context = planner_platform_context(settings)
+    assert context[0]["default_login_profile"] == "Tester"
+    assert context[0]["login_profiles"] == ["Tester"]
+    assert "LUMON_QA_" not in str(context)
+    assert "do not run" not in str(context)
+
+
+def test_step_prompt_is_scoped_to_current_action(tmp_path: Path) -> None:
+    case = _case("Save draft").model_copy(
+        update={
+            "test_data": "Synthetic user",
+            "steps": (
+                Step(platform="web", action="Open form"),
+                Step(platform="web", action="Save"),
+                Step(platform="web", action="Close"),
+            ),
+        }
+    )
+    runner = Mock(spec=CodexTestRunner)
+    runner.turn = AsyncMock(return_value='{"status":"blocked"}')
+    recording = Recording(FixtureScreen(), tmp_path / "video.webm", 0)
+    with pytest.raises(PreflightError, match="step 2/3: Save"):
+        asyncio.run(auto_test._operate(runner, recording, "Save", case, 2))  # pyright: ignore[reportPrivateUsage]
+    prompt = runner.turn.await_args.args[0]
+    assert "Synthetic user" in prompt and "Step 2 of 3 (web)" in prompt
+    assert "Open form" in prompt and "do not perform yet" in prompt and "Close" in prompt
+
+
+def test_new_source_suffixes_preserve_restrictions(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+) -> None:
+    _, _, root, remote, _ = workspace
+    suffixes = (
+        "mjs",
+        "cjs",
+        "mts",
+        "cts",
+        "svelte",
+        "css",
+        "scss",
+        "strings",
+        "xcstrings",
+        "storyboard",
+        "xib",
+    )
+    for suffix in suffixes:
+        (remote / f"fixture.{suffix}").write_text("safe source")
+    (remote / "config.json").write_text("private")
+    _git(remote, "add", ".")
+    _git(remote, "commit", "-qm", "add source fixtures")
+
+    async def run() -> None:
+        sources = Sources(root, "suffixes")
+        try:
+            for suffix in suffixes:
+                assert await sources.context("app", "read", f"fixture.{suffix}") == "safe source"
+            assert "outside the allowed" in await sources.context("app", "read", "config.json")
+        finally:
+            await sources.close()
+
+    asyncio.run(run())
+
+
+def test_runtime_requires_configured_platform_repository(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lumon.auto_test.config import PlatformEnvironment, PlatformProfile
+
+    _, _, root, _, _ = workspace
+    profile = PlatformProfile(
+        name="Web",
+        platform="web",
+        repository="app",
+        environments=(PlatformEnvironment(name="DEV", kind="development"),),
+    )
+    settings = AutoTestSettings(platforms=(profile,))
+    choice = WebChoice(
+        repository="other",
+        environment="development",
+        directory=".",
+        script=None,
+        output="missing",
+        base_path="/",
+        start_path="/",
+    )
+
+    def allow_platform(platform: Platform) -> None:
+        assert platform == "web"
+
+    monkeypatch.setattr("lumon.auto_test.runtime._require_isolated_platform", allow_platform)
+
+    async def run() -> None:
+        sources = Sources(root, "platform-choice")
+        try:
+            async with AsyncExitStack() as stack:
+                runtime = Runtime(settings, sources, root / "build", stack)
+                with pytest.raises(PreflightError, match="not configured"):
+                    await runtime.build("web", choice=choice)
+                with pytest.raises(PreflightError, match="static Web target has no index"):
+                    await runtime.build(
+                        "web", choice=choice.model_copy(update={"repository": "app"})
+                    )
+                assert sources.revisions[0].repository == "app"
+        finally:
+            await sources.close()
+
+    asyncio.run(run())

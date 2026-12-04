@@ -7,6 +7,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
+from pydantic.json_schema import SkipJsonSchema
 
 from lumon.auto_test.config import Platform
 
@@ -44,6 +45,7 @@ class Case(Record):
     primary_platform: Platform
     path: Literal["Happy", "Alternative", "Sad", "Sad(Edge)"]
     preconditions: Text
+    test_data: str = Field(default="", max_length=1200)
     steps: tuple[Step, ...] = Field(min_length=1, max_length=12)
     expected: Text
     checks: tuple[Check, ...] = Field(max_length=12)
@@ -68,8 +70,9 @@ class CasePlan(Record):
     criteria: tuple[AcceptanceCriterion, ...] = Field(max_length=100)
     cases: tuple[Case, ...] = Field(max_length=80)
     gaps: tuple[Text, ...] = Field(max_length=180)
-    questions: tuple[ClarificationQuestion, ...] = Field(default=(), max_length=5)
-    answers: tuple[ClarificationAnswer, ...] = Field(default=(), max_length=5)
+    # Load older receipts without asking the planner for these fields.
+    questions: SkipJsonSchema[tuple[ClarificationQuestion, ...]] = Field(default=(), max_length=5)
+    answers: SkipJsonSchema[tuple[ClarificationAnswer, ...]] = Field(default=(), max_length=5)
 
 
 class Revision(Record):
@@ -109,7 +112,10 @@ class CaseResult(Record):
 
 class JiraReceipt(Record):
     status: Literal["pending", "published", "partial", "failed"] = "pending"
+    qa_claim_status: Literal["none", "pending", "confirmed"] = "none"
     comment_id: str | None = None
+    blocker_comment_id: str | None = None
+    blocker_previous_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
     attachments: dict[str, str] = Field(default_factory=dict)
     uncertain_writes: tuple[str, ...] = ()
     block_confirmed: bool = False
@@ -136,6 +142,12 @@ class TestRun(Record):
     results: tuple[CaseResult, ...] = ()
     workbook: Artifact | None = None
     jira: JiraReceipt = JiraReceipt()
+
+    @property
+    def awaiting_legacy_clarification(self) -> bool:
+        if self.plan is None:
+            return self.clarification_run_id is not None
+        return bool(self.plan.questions)
 
     @property
     def artifacts(self) -> tuple[Artifact, ...]:

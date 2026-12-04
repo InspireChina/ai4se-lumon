@@ -242,6 +242,139 @@
   overflow-wrap: anywhere;
 }
 .auto-test-preview-message { margin: 0; padding: 36px 20px; color: var(--muted); }
+
+.auto-test-workflow {
+  width: min(1220px, calc(100% - 32px));
+  height: min(744px, calc(100dvh - 32px));
+}
+
+.auto-test-workflow.is-expanded {
+  width: calc(100% - 32px);
+  height: calc(100dvh - 32px);
+}
+
+.auto-test-workflow .auto-test-preview-header h2 { margin: 0; }
+
+.auto-test-workflow-panels {
+  display: grid;
+  flex: 1;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.16fr);
+  min-height: 0;
+}
+
+.auto-test-workflow.is-expanded .auto-test-workflow-panels {
+  grid-template-columns: minmax(0, 1fr);
+  overflow: hidden;
+}
+
+.auto-test-workflow-source,
+.auto-test-workflow-preview {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  gap: 9px;
+  padding: 16px 18px;
+}
+
+.auto-test-workflow-source[hidden] { display: none; }
+.auto-test-workflow.is-expanded .auto-test-workflow-preview { border: 0; }
+
+.auto-test-workflow-preview {
+  border-inline-start: 1px solid var(--line);
+  background: #faf9f7;
+}
+
+.auto-test-workflow-source label,
+.auto-test-workflow-preview h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.auto-test-workflow-preview-heading {
+  display: flex;
+  min-height: 28px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.auto-test-workflow-preview-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.auto-test-workflow-preview-controls button {
+  flex: none;
+  min-height: 28px;
+  padding-inline: 8px;
+  font-size: 12px;
+}
+
+.auto-test-workflow-source textarea {
+  flex: 1;
+  min-height: 0;
+  padding: 12px;
+  resize: none;
+  font-size: 12px;
+  line-height: 1.6;
+  tab-size: 2;
+}
+
+.auto-test-workflow-preview p,
+.auto-test-workflow-actions :is(p, span) {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.auto-test-workflow :is(p, span)[role="alert"] { color: #9e3328; }
+
+.auto-test-workflow-image {
+  flex: 1;
+  min-height: 0;
+  padding: 12px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel);
+  overscroll-behavior: contain;
+}
+
+.auto-test-workflow-image img {
+  display: block;
+  height: auto;
+  max-width: 100%;
+  margin-inline: auto;
+}
+
+.auto-test-workflow-image.is-actual img { max-width: none; }
+.auto-test-workflow.is-expanded .auto-test-workflow-image:not(.is-actual) img { width: 100%; }
+
+.auto-test-workflow-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  margin-top: auto;
+  padding: 12px 18px;
+  border-top: 1px solid var(--line);
+}
+
+.auto-test-workflow-actions :is(p, span) { margin-inline-end: auto; }
+.auto-test-workflow-actions button { flex: none; }
+
+@media (max-width: 720px) {
+  .auto-test-workflow-panels { grid-template-columns: minmax(0, 1fr); overflow-y: auto; }
+  .auto-test-workflow-source textarea { min-height: 248px; }
+  .auto-test-workflow-preview { border-inline-start: 0; border-top: 1px solid var(--line); }
+  .auto-test-workflow:not(.is-expanded) .auto-test-workflow-image { min-height: 220px; }
+}
+
 .auto-test-preview-media {
   display: block;
   width: 100%;
@@ -331,3 +464,13 @@
   .auto-test-outcomes > div:nth-child(odd) { padding-inline-start: 0; }
   .auto-test-outcomes > div:nth-child(even) { border-inline-end: 0; }
 }
+
+.auto-test-case-list { margin-block: 24px; }
+.auto-test-case-list h2 { margin: 0 0 12px; font-size: 16px; }
+.auto-test-case { padding: 16px 0; border-bottom: 1px solid var(--line-soft); color: var(--ink); }
+.auto-test-case:first-of-type { border-top: 1px solid var(--line); }
+.auto-test-case h3 { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 0 0 8px; font-size: 14px; }
+.auto-test-case p, .auto-test-case ol { margin: 8px 0; font-size: 13px; line-height: 1.5; }
+.auto-test-case .auto-test-case-meta { color: var(--muted); }
+.auto-test-case ol { padding-inline-start: 20px; }
+.auto-test-case .button { margin: 8px 8px 0 0; min-height: 32px; font-size: 12px; }

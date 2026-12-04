@@ -35,6 +35,12 @@ export interface AutoTestSettings {
   trigger_jql: string;
 }
 
+export interface AutoTestWorkflow {
+  source: string;
+  revision: string;
+  saved: boolean;
+}
+
 export interface AutoTestRun {
   run_id: string;
   issue_key: string;
@@ -55,6 +61,21 @@ export interface AutoTestRun {
     attempt: number | null;
   }[];
   jira: { status: "pending" | "published" | "partial" | "failed"; detail: string; comment_id: string | null };
+}
+
+export interface AutoTestCaseDetail {
+  case_id: string; title: string; path: string; primary_platform: "web" | "ios";
+  platforms: ("web" | "ios")[]; ac_refs: string[]; preconditions: string; test_data: string;
+  steps: { platform: "web" | "ios"; action: string }[]; expected: string;
+  status: "passed" | "failed" | "review" | "blocked" | "not_run"; detail: string;
+  observations: { platform: string; expected: string; actual: string; matched: boolean }[];
+  artifacts: AutoTestRun["artifacts"];
+}
+
+export interface AutoTestRunDetail extends AutoTestRun {
+  finished_at: string | null; model_name: string; pilot: boolean;
+  revisions: { repository: string; branch: string; sha: string }[];
+  builds: Record<string, string>; gaps: string[]; cases: AutoTestCaseDetail[];
 }
 
 export interface AutoTestWorkbookSheet {

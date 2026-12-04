@@ -81,6 +81,16 @@ class TestRuntime:
         selection = target or choice
         if selection is None:
             raise PreflightError(f"The Agent did not find a supported {platform} build target.")
+        if target is None and self.settings.platforms is not None:
+            profiles = [
+                profile for profile in self.settings.platforms if profile.platform == platform
+            ]
+            if profiles and selection.repository not in {
+                profile.repository for profile in profiles
+            }:
+                raise PreflightError(
+                    f"The selected {platform} repository is not configured for this platform."
+                )
         source = await self.sources.pin(selection.repository)
         if target is None and platform == "web" and isinstance(choice, WebChoice):
             target = web_target(choice, source.path)

@@ -3,8 +3,10 @@ import type {
   AgentSettings,
   AgentSettingsUpdate,
   AutoTestHistory,
+  AutoTestRunDetail,
   AutoTestSettings,
   AutoTestWorkbookSheet,
+  AutoTestWorkflow,
   BootstrapState,
   CapabilityDocument,
   CapabilitySummary,
@@ -92,6 +94,25 @@ export const dashboardApi = {
   },
   autoTestHistory(workspaceId: string): Promise<AutoTestHistory> {
     return request(`/api/workspaces/${workspaceId}/auto-test/runs`, { cache: "no-store" });
+  },
+  autoTestRun(workspaceId: string, runId: string, signal: AbortSignal): Promise<AutoTestRunDetail> {
+    return request(`/api/workspaces/${workspaceId}/auto-test/runs/${runId}`, { cache: "no-store", signal });
+  },
+  resetAutoTestWorkflow(workspaceId: string, revision: string): Promise<AutoTestWorkflow> {
+    return request(`/api/workspaces/${workspaceId}/auto-test/workflow?revision=${encodeURIComponent(revision)}`, { method: "DELETE" });
+  },
+  autoTestWorkflow(workspaceId: string, signal: AbortSignal): Promise<AutoTestWorkflow> {
+    return request(`/api/workspaces/${workspaceId}/auto-test/workflow`, { cache: "no-store", signal });
+  },
+  validateAutoTestWorkflow(workspaceId: string, source: string, signal: AbortSignal): Promise<void> {
+    return request(`/api/workspaces/${workspaceId}/auto-test/workflow/validate`, {
+      method: "POST", body: JSON.stringify({ source }), signal,
+    });
+  },
+  saveAutoTestWorkflow(workspaceId: string, source: string, revision: string): Promise<AutoTestWorkflow> {
+    return request(`/api/workspaces/${workspaceId}/auto-test/workflow`, {
+      method: "PUT", body: JSON.stringify({ source, revision }),
+    });
   },
   autoTestWorkbookPreview(fileUrl: string, signal: AbortSignal): Promise<AutoTestWorkbookSheet[]> {
     return request(`${fileUrl}/preview`, { cache: "no-store", signal });

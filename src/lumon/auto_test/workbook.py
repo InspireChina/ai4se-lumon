@@ -220,7 +220,7 @@ def _write_workbook(run: TestRun, evidence_dir: Path) -> Artifact:
                 case.path,
                 case.title,
                 case.preconditions,
-                "",
+                case.test_data,
                 steps,
                 case.expected,
                 "Lumon",

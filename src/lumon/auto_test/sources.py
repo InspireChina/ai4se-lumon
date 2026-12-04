@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import shutil
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
-from lumon.auto_test.model import Revision
+from lumon.auto_test.model import ISSUE_PATTERN, Revision
 from lumon.auto_test.process import command
 from lumon.errors import PreflightError
 from lumon.workspace.config import load_workspace_config
@@ -23,6 +24,17 @@ from lumon.workspace.repository_worktree import (
 )
 
 _SOURCE_SUFFIXES = {
+    ".mjs",
+    ".cjs",
+    ".mts",
+    ".cts",
+    ".svelte",
+    ".css",
+    ".scss",
+    ".strings",
+    ".xcstrings",
+    ".storyboard",
+    ".xib",
     ".ts",
     ".tsx",
     ".js",
@@ -45,6 +57,11 @@ _SOURCE_SUFFIXES = {
 }
 _EXCLUDED_PARTS = {".git", "node_modules", "Pods", "vendor", "dist", "build"}
 _LOCKFILES = {"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "Podfile.lock"}
+_HISTORY_LIMIT = 128
+_SOURCE_LIMIT = 12000
+_FILE_MODES = {"000000", "100644", "100755"}
+_DIFF_OPTIONS = ("--no-renames", "--no-ext-diff", "--no-textconv", "--no-color")
+SourceAction = Literal["list", "read", "compare"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,7 +159,9 @@ class Sources:
                 # The existing helper preserves anything it cannot verify as run-owned.
                 continue
 
-    async def context(self, repository: str, action: Literal["list", "read"], query: str) -> str:
+    async def context(
+        self, repository: str, action: SourceAction, query: str, *, issue_key: str = ""
+    ) -> str:
         source = self.pinned.get(repository)
         if source is None:
             if not any(record.name == repository for record in self.registered()):
@@ -153,31 +172,160 @@ class Sources:
                 return "Unable to pin the configured branch of this repository."
         if action == "read":
             return _read_source(source.path, query)
+        if action == "compare":
+            try:
+                return await _compare_source(source, issue_key, query)
+            except PreflightError as exc:
+                return str(exc)
         return _list_sources(source.path, query)
 
 
+async def _compare_source(source: Source, issue_key: str, query: str) -> str:
+    path = PurePosixPath(query)
+    if query and not _allowed_source_path(path):
+        raise PreflightError("Source file is outside the allowed repository files.")
+    linked = await _linked_change(source, issue_key)
+    baseline = (
+        await _read_git(
+            source,
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            f"{linked}^1",
+            label="Read the parent of the Jira change in local history",
+        )
+    ).strip()
+    revisions = (baseline, source.revision.sha)
+    paths = (path.as_posix(),) if query else ()
+    changes = await _read_git(
+        source,
+        "diff",
+        *_DIFF_OPTIONS,
+        "--raw",
+        "-z",
+        *revisions,
+        "--",
+        *paths,
+        label="List regression source changes",
+    )
+    heading = (
+        f"Baseline: {baseline} (parent of Jira-linked {linked})\n"
+        f"Pinned revision: {source.revision.sha}\n"
+        "This comparison can include other changes in the same history.\n"
+    )
+    changed_files = _regular_source_changes(changes, listing=not query)
+    if not query:
+        listing = "\n".join(changed_files[:80]) or "No changes in listable source paths."
+        if len(changed_files) > 80:
+            listing += f"\nShowing 80 of {len(changed_files)} changed source paths."
+        return f"{heading}\n{listing}"
+    if not changes:
+        return f"{heading}\nNo diff for this path between the two revisions."
+    if path.as_posix() not in changed_files:
+        raise PreflightError("The comparison is only available for regular source files.")
+    patch = await _read_git(
+        source,
+        "diff",
+        *_DIFF_OPTIONS,
+        "--unified=3",
+        *revisions,
+        "--",
+        *paths,
+        label="Read regression source diff",
+    )
+    if len(patch) > _SOURCE_LIMIT:
+        patch = patch[:_SOURCE_LIMIT] + "\nDiff truncated at the source output limit.\n"
+    return f"{heading}\n{patch}"
+
+
+async def _linked_change(source: Source, issue_key: str) -> str:
+    if not re.fullmatch(ISSUE_PATTERN, issue_key):
+        raise PreflightError("A valid Jira issue key is required for a source comparison.")
+    history = await _read_git(
+        source,
+        "log",
+        "--first-parent",
+        "--no-show-signature",
+        "-z",
+        "--format=%H%x00%B",
+        f"--max-count={_HISTORY_LIMIT}",
+        source.revision.sha,
+        "--",
+        label="Read local Git history for regression planning",
+    )
+    token = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(issue_key)}(?![A-Za-z0-9_])", re.I)
+    fields = history.split("\0")
+    if fields[-1] or len(fields) % 2 != 1:
+        raise PreflightError("Local Git history could not be read for a source comparison.")
+    matches = [
+        revision
+        for revision, message in zip(fields[:-1:2], fields[1:-1:2], strict=True)
+        if token.search(message) and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", revision)
+    ]
+    if not matches:
+        raise PreflightError(
+            f"No Jira-linked commit found in the latest {_HISTORY_LIMIT} first-parent commits "
+            "available locally."
+        )
+    return matches[-1]
+
+
+async def _read_git(source: Source, *arguments: str, label: str) -> str:
+    output = await command(
+        ("git", "--no-pager", "--no-replace-objects", "--literal-pathspecs", *arguments),
+        label=label,
+        cwd=source.path,
+        read=True,
+        timeout=15,
+    )
+    return output.decode("utf-8", errors="replace")
+
+
+def _regular_source_changes(raw: str, *, listing: bool) -> tuple[str, ...]:
+    fields = raw.split("\0")
+    if fields[-1] or len(fields) % 2 != 1:
+        raise PreflightError("Unable to read the changed source paths from Git.")
+    return tuple(
+        name
+        for header, name in zip(fields[:-1:2], fields[1:-1:2], strict=True)
+        if set(header.removeprefix(":").split()[:2]) <= _FILE_MODES
+        and _allowed_source_path(PurePosixPath(name), listing=listing)
+    )
+
+
+def _allowed_source_path(path: PurePosixPath, *, listing: bool = False) -> bool:
+    if (
+        path.is_absolute()
+        or not path.parts
+        or any(
+            part.startswith(".") or part in _EXCLUDED_PARTS or "\0" in part for part in path.parts
+        )
+    ):
+        return False
+    if path.name in _LOCKFILES:
+        return listing
+    if path.name.casefold() in {"secrets.json", "credentials.json", "config.json"}:
+        return False
+    return path.suffix in _SOURCE_SUFFIXES or path.name in {"Podfile", "Jenkinsfile"}
+
+
 def _source_file(root: Path, name: str, *, listing: bool = False) -> Path | None:
+    if not _allowed_source_path(PurePosixPath(name), listing=listing):
+        return None
     path = root / name
     if path.resolve() != path or not path.is_file() or root not in path.parents:
-        return None
-    parts = path.relative_to(root).parts
-    if any(part.startswith(".") or part in _EXCLUDED_PARTS for part in parts):
-        return None
-    if path.name in _LOCKFILES:
-        return path if listing else None
-    if path.name.casefold() in {"secrets.json", "credentials.json", "config.json"}:
-        return None
-    if path.suffix not in _SOURCE_SUFFIXES and path.name not in {"Podfile", "Jenkinsfile"}:
         return None
     return path
 
 
 def _read_source(root: Path, query: str) -> str:
+    if PurePosixPath(query).name in _LOCKFILES and _source_file(root, query, listing=True):
+        return f"Lockfile present: {query}. Use its name to identify the package manager."
     path = _source_file(root, query)
     if path is None:
         return "Source file is outside the allowed repository files."
     with path.open("rb") as stream:
-        return stream.read(12000).decode("utf-8", errors="replace")
+        return stream.read(_SOURCE_LIMIT).decode("utf-8", errors="replace")
 
 
 def _list_sources(root: Path, query: str) -> str:

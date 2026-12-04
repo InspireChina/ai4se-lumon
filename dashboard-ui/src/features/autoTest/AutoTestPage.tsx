@@ -1,11 +1,12 @@
 import {
   ArrowLeft, ArrowUpRight, ChevronRight, Download, FileSpreadsheet, FlaskConical, Image, LoaderCircle,
-  Play, RotateCw, Settings, Square, Video,
+  Play, RotateCw, Settings, Square, Video, Workflow,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, dashboardApi } from "../../app/api";
 import { useI18n } from "../../shared/i18n";
-import type { AutoTestHistory, AutoTestRun } from "../../shared/types";
+import type { AutoTestHistory, AutoTestRun, AutoTestRunDetail } from "../../shared/types";
+import { AutoTestWorkflowDialog } from "./AutoTestWorkflowDialog";
 import { EvidencePreview, type EvidenceFile } from "./EvidencePreview";
 import "./autoTest.css";
 
@@ -17,7 +18,7 @@ type Props = {
 
 const messages = {
   en: {
-    run: "Run now", runs: "Test runs", settings: "Settings",
+    run: "Run now", runs: "Test runs", settings: "Settings", workflow: "Workflow",
     issue: "Jira issue", status: "Status", results: "Results", started: "Started",
     stop: "Stop", stopping: "Stopping", retry: "Retest", publish: "Retry Jira publication",
     files: "Evidence", noRuns: "No test runs yet", next: "Run a test to see its results here.",
@@ -29,10 +30,12 @@ const messages = {
     stopped: "Stopped", interrupted: "Interrupted", planning: "Planning cases", building: "Building",
     testing: "Testing", passed: "Passed", failed: "Failed", review: "Review",
     not_run: "Not run", pending: "Pending", published: "Published", partial: "Partially published",
+    preflight: "Preflight", claiming: "Claiming IN QA", gaps: "Coverage gaps", cases: "Test cases", provenance: "Provenance",
+    preconditions: "Preconditions", testData: "Test data", expected: "Expected", observed: "Observed",
     idle: "No eligible Jira issues.", publication: "Jira publication",
   },
   "zh-TW": {
-    run: "立即執行", runs: "測試記錄", settings: "設定",
+    run: "立即執行", runs: "測試記錄", settings: "設定", workflow: "流程",
     issue: "Jira 卡片", status: "狀態", results: "結果", started: "開始時間",
     stop: "停止", stopping: "正在停止", retry: "重測", publish: "重試 Jira 發佈",
     files: "測試證據", noRuns: "目前沒有測試記錄", next: "執行測試後，結果會顯示在這裡。",
@@ -44,10 +47,12 @@ const messages = {
     stopped: "已停止", interrupted: "已中斷", planning: "生成用例", building: "構建中",
     testing: "測試中", passed: "通過", failed: "失敗", review: "待複核",
     not_run: "未執行", pending: "待發佈", published: "已發佈", partial: "部分發佈",
+    preflight: "環境預檢", claiming: "認領 IN QA", gaps: "覆蓋缺口", cases: "測試用例", provenance: "來源",
+    preconditions: "前置條件", testData: "測試資料", expected: "預期結果", observed: "實際結果",
     idle: "沒有符合條件的 Jira 卡片。", publication: "Jira 發佈",
   },
   "zh-CN": {
-    run: "立即执行", runs: "测试记录", settings: "配置",
+    run: "立即执行", runs: "测试记录", settings: "配置", workflow: "流程",
     issue: "Jira 卡片", status: "状态", results: "结果", started: "开始时间",
     stop: "停止", stopping: "正在停止", retry: "重测", publish: "重试 Jira 发布",
     files: "测试证据", noRuns: "暂无测试记录", next: "执行测试后，结果会显示在这里。",
@@ -59,6 +64,8 @@ const messages = {
     stopped: "已停止", interrupted: "已中断", planning: "生成用例", building: "构建中",
     testing: "测试中", passed: "通过", failed: "失败", review: "待复核",
     not_run: "未执行", pending: "待发布", published: "已发布", partial: "部分发布",
+    preflight: "环境预检", claiming: "认领 IN QA", gaps: "覆盖缺口", cases: "测试用例", provenance: "来源",
+    preconditions: "前置条件", testData: "测试数据", expected: "预期结果", observed: "实际结果",
     idle: "没有符合条件的 Jira 卡片。", publication: "Jira 发布",
   },
 };
@@ -78,7 +85,7 @@ function RunStatus({ run, copy }: { run: AutoTestRun; copy: Copy }): React.JSX.E
 function phaseLabel(run: AutoTestRun, copy: Copy): string {
   if (run.status !== "running") return "";
   const phase = run.phase;
-  return phase === "planning" || phase === "building" || phase === "testing" ? copy[phase] : "";
+  return phase === "planning" || phase === "building" || phase === "testing" || phase === "preflight" || phase === "claiming" ? copy[phase] : "";
 }
 
 export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React.JSX.Element {
@@ -86,6 +93,7 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
   const copy = messages[locale];
   const [history, setHistory] = useState<AutoTestHistory>();
   const [currentId, setCurrentId] = useState<string>();
+  const [workflowOpen, setWorkflowOpen] = useState(false);
   const returnTo = useRef<string | undefined>(undefined);
   const [configured, setConfigured] = useState<boolean>();
   const [pending, setPending] = useState(false);
@@ -174,6 +182,9 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
           <button className="button button-secondary" type="button" onClick={onSettings}>
             <Settings size={15} aria-hidden="true" />{copy.settings}
           </button>
+          <button className="button button-secondary" type="button" onClick={() => setWorkflowOpen(true)}>
+            <Workflow size={15} aria-hidden="true" />{copy.workflow}
+          </button>
           <button className="button button-primary" type="button" disabled={pending || busy || !configured || !history}
             onClick={() => void perform(() => dashboardApi.startAutoTest(workspaceId))}>
             {checking ? <LoaderCircle size={15} className="spin" aria-hidden="true" /> : <Play size={15} aria-hidden="true" />}
@@ -194,6 +205,7 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
           {history && <p>{configured === false ? copy.configure : copy.next}</p>}
         </section>
       )}
+      {workflowOpen && <AutoTestWorkflowDialog workspaceId={workspaceId} onClose={() => setWorkflowOpen(false)} />}
     </div>
   );
 }
@@ -255,6 +267,18 @@ function RunDetail({ run, workspaceId, copy, started, pending, busy, perform, on
   onBack: () => void; onRetest: () => Promise<void>;
 }): React.JSX.Element {
   const [preview, setPreview] = useState<EvidenceFile>();
+  const [detail, setDetail] = useState<AutoTestRunDetail>();
+  const [detailError, setDetailError] = useState<string>();
+  const counts = JSON.stringify(run.counts);
+  useEffect(() => {
+    const controller = new AbortController();
+    void dashboardApi.autoTestRun(workspaceId, run.run_id, controller.signal).then((value) => {
+      if (!controller.signal.aborted) { setDetail(value); setDetailError(undefined); }
+    }).catch((error: unknown) => {
+      if (!controller.signal.aborted) setDetailError(error instanceof Error ? error.message : copy.previewFailed);
+    });
+    return () => controller.abort();
+  }, [workspaceId, run.run_id, run.status, run.phase, run.detail, run.jira.status, run.artifacts.length, counts, copy.previewFailed]);
   const issue = `https://${run.jira_site}/browse/${run.issue_key}`;
   const fileBase = `/api/workspaces/${workspaceId}/auto-test/runs/${run.run_id}/artifacts/`;
   const phase = phaseLabel(run, copy);
@@ -296,6 +320,26 @@ function RunDetail({ run, workspaceId, copy, started, pending, busy, perform, on
         ))}
       </dl>
       {run.detail && <p className="auto-test-notes">{run.detail}</p>}
+
+      {detailError && <p role="alert">{detailError}</p>}
+      {detail && (detail.model_name || detail.revisions.length > 0 || Object.keys(detail.builds).length > 0) &&
+        <section className="auto-test-case-list"><h2>{copy.provenance}</h2>
+          {detail.model_name && <p>{detail.model_name}</p>}
+          {detail.revisions.map((revision) => <p key={revision.repository}>{revision.repository}@{revision.branch} ({revision.sha.slice(0, 8)})</p>)}
+          {Object.entries(detail.builds).map(([platform, build]) => <p key={platform}>{platform}: {build}</p>)}
+        </section>}
+      {detail && detail.gaps.length > 0 && <section className="auto-test-case-list"><h2>{copy.gaps}</h2>
+        <ul>{detail.gaps.map((gap, index) => <li key={index}>{gap}</li>)}</ul></section>}
+      {detail && detail.cases.length > 0 && <section className="auto-test-case-list"><h2>{copy.cases}</h2>
+        {detail.cases.map((item) => <article key={item.case_id} className="auto-test-case">
+          <h3>{item.case_id} · {item.title} <span className={`status-pill status-${item.status === "passed" ? "ready" : item.status === "failed" || item.status === "blocked" ? "warning" : "neutral"}`}>{copy[item.status]}</span></h3>
+          <p className="auto-test-case-meta">{item.path} · {item.ac_refs.join(", ")}</p>
+          <p><strong>{copy.preconditions}:</strong> {item.preconditions}</p>{item.test_data && <p><strong>{copy.testData}:</strong> {item.test_data}</p>}
+          <ol>{item.steps.map((step, index) => <li key={index}>{step.platform}: {step.action}</li>)}</ol>
+          <p><strong>{copy.expected}:</strong> {item.expected}</p>{item.detail && <p>{item.detail}</p>}
+          {item.observations.map((observation, index) => <p key={index}><strong>{copy.observed}:</strong> {observation.platform}: {observation.actual}</p>)}
+          {item.artifacts.filter((file) => file.kind !== "workbook").map((file) => <button key={file.filename} type="button" className="button button-secondary" onClick={() => setPreview({ kind: file.kind, url: fileBase + encodeURIComponent(file.filename), label: `${item.case_id} · ${file.kind === "video" ? copy.recording : copy.screenshot}` })}>{file.kind === "video" ? copy.recording : copy.screenshot}</button>)}
+        </article>)}</section>}
 
       {run.artifacts.length > 0 && (
         <section className="auto-test-evidence" aria-labelledby="auto-test-evidence-title">
