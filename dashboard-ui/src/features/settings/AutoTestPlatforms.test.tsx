@@ -15,7 +15,13 @@ it("lists usernames and saves several accounts with notes while preserving other
   const legacy = { note: "Test manager", username_variable: "LUMON_QA_DEV_USER", password_variable: "LUMON_QA_DEV_PASSWORD" };
   const viewer = { ...legacy, note: "Read-only access", username: "qa.viewer" };
   const dev = { ...newEnvironment("DEV", "development"), accounts: [legacy, viewer] };
-  const environments = [dev, newEnvironment("UAT", "uat")];
+  const uat = {
+    ...newEnvironment("UAT", "uat"),
+    description: "Acceptance",
+    startup_command: "yarn start:uat",
+    accounts: [{ ...viewer, credential_id: "00000000-0000-4000-8000-000000000001" }],
+  };
+  const environments = [dev, uat];
   const mobileEnvironments = [newEnvironment("DEV", "development")];
   const onSave = vi.fn(async () => true);
   // jsdom implements the element but not its native modal methods.
@@ -40,6 +46,10 @@ it("lists usernames and saves several accounts with notes while preserving other
     const dialog = () => node.querySelector<HTMLDialogElement>("dialog")!;
     const button = (scope: ParentNode, label: string) =>
       Array.from(scope.querySelectorAll("button")).find(item => (item.getAttribute("aria-label") ?? item.textContent) === label)!;
+    const edit = (input: HTMLInputElement, value: string) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    };
 
     await act(async () => button(node, "Add platform").click());
     expect(dialog().open).toBe(true);
@@ -48,9 +58,16 @@ it("lists usernames and saves several accounts with notes while preserving other
     await act(async () => button(dialog(), "Cancel").click());
 
     await act(async () => button(cards[0], "Edit platform · Portal").click());
-    expect(Array.from(dialog().querySelectorAll("summary strong"), heading => heading.textContent)).toEqual(["DEV", "UAT"]);
-    expect(dialog().querySelector('button[aria-pressed]')).toBeNull();
-    await act(async () => button(dialog(), "Cancel").click());
+    expect(dialog().textContent).not.toMatch(/Environments|Add environment|DEV|UAT/);
+    expect(dialog().querySelectorAll("select")).toHaveLength(2);
+    const appName = dialog().querySelector<HTMLInputElement>("input[maxlength='80']")!;
+    await act(async () => edit(appName, "Renamed Portal"));
+    await act(async () => button(dialog(), "Save").click());
+    expect(onSave).toHaveBeenLastCalledWith([
+      { name: "Renamed Portal", platform: "web", repository: "admin", environments },
+      { name: "App", platform: "ios", repository: "mobile", environments: mobileEnvironments },
+    ], undefined);
+    onSave.mockClear();
 
     await act(async () => button(cards[1], "Manage accounts · App").click());
     expect(dialog().textContent).toContain("No accounts");
@@ -69,10 +86,6 @@ it("lists usernames and saves several accounts with notes while preserving other
     expect(dialog().querySelector("h2")?.textContent).toBe("Login accounts");
     expect(dialog().querySelector("h2")).toBe(document.activeElement);
     expect(dialog().textContent).not.toMatch(/Application name|Environments|UAT/);
-    const edit = (input: HTMLInputElement, value: string) => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    };
     expect(dialog().querySelectorAll("select")).toHaveLength(0);
     const username = dialog().querySelector<HTMLInputElement>('input[autocomplete="off"]')!;
     await act(async () => edit(username, "qa.tester"));

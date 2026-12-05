@@ -60,9 +60,20 @@ from lumon.auto_test.model import (
 )
 from lumon.auto_test.model import TestRun as RunReceipt
 from lumon.auto_test.planning import CasePlanner, PlannedTest, validate_plan
-from lumon.auto_test.platforms import planner_platform_context, web_login_setup
+from lumon.auto_test.platforms import (
+    ios_environment,
+    ios_login_setup,
+    planner_platform_context,
+    web_login_setup,
+)
 from lumon.auto_test.process import owned_process
-from lumon.auto_test.runtime import Recording, WebBuild, forward_web_request
+from lumon.auto_test.runtime import (
+    IosBuild,
+    Recording,
+    WebBuild,
+    _simulator,  # pyright: ignore[reportPrivateUsage]
+    forward_web_request,
+)
 from lumon.auto_test.runtime import TestRuntime as Runtime
 from lumon.auto_test.sources import Sources
 from lumon.auto_test.targets import IosChoice, WebChoice, ios_target, web_target
@@ -571,9 +582,11 @@ def test_agent_discovers_web_build_from_pinned_source_without_a_profile(
     assert not (root / "repos/app/dist").exists()
 
 
+@pytest.mark.parametrize("variant", ["uat", "qa", "staging", "local", "dev", "development", "test"])
 def test_ios_build_uses_shared_qa_scheme_and_worker_simulator(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    variant: str,
 ) -> None:
     ios = tmp_path / "ios"
     scheme = ios / "App.xcodeproj/xcshareddata/xcschemes/FixtureQA.xcscheme"
@@ -581,7 +594,7 @@ def test_ios_build_uses_shared_qa_scheme_and_worker_simulator(
     scheme.write_text("<Scheme/>")
     (ios / "Podfile").touch()
     (ios / "Podfile.lock").touch()
-    (tmp_path / "config.uat.js").write_text("QA config")
+    (tmp_path / f"config.{variant}.js").write_text("QA config")
 
     async def simulators(*args: object, **options: object) -> bytes:
         del args, options
@@ -607,29 +620,100 @@ def test_ios_build_uses_shared_qa_scheme_and_worker_simulator(
         configuration="Debug",
         app="Fixture.app",
         bundle_id="com.example.fixture",
-        qa_config_file="config.uat.js",
+        qa_config_file=f"config.{variant}.js",
     )
 
     target = asyncio.run(ios_target(choice, tmp_path.resolve()))
     assert target.scheme == "FixtureQA" and (tmp_path / target.project).is_dir()
     assert target.device_type.endswith("iPhone-18") and target.runtime.endswith("iOS-27-0")
     assert target.build == (
-        ("cp", "./config.uat.js", "./config.js"),
+        ("cp", f"./config.{variant}.js", "./config.js"),
         ("pod", "install", "--deployment", "--project-directory=ios"),
     )
 
 
-def test_ios_cannot_build_or_launch_without_network_isolation(tmp_path: Path) -> None:
+def test_ios_build_and_record_use_the_configured_simulator(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, _, root, _, head = workspace
+    built: list[tuple[IosTarget, Path, str]] = []
+    recorded: list[tuple[IosBuild, Path]] = []
+    commands: list[tuple[str, ...]] = []
+    target = _settings().ios
+    assert target is not None
+    target = target.model_copy(update={"build": (("yarn", "install"),)})
+    settings = _settings().model_copy(update={"ios": target})
+
+    async def build_command(arguments: tuple[str, ...], **kwargs: object) -> bytes:
+        commands.append(arguments)
+        return b""
+
+    async def build_ios(self: Runtime, target: IosTarget, checkout: Path, sha: str) -> str:
+        built.append((target, checkout, sha))
+        self.ios = IosBuild(target, checkout / target.app, "fixture-device", Mock())
+        return "fixture iOS build"
+
+    @asynccontextmanager
+    async def ios_recording(
+        build: IosBuild,
+        path: Path,
+        setup: tuple[TargetSetup, ...],
+        credentials: Mapping[str, str],
+    ) -> AsyncGenerator[Recording]:
+        recorded.append((build, path))
+        assert setup == () and credentials == {}
+        yield Recording(FixtureScreen(), path, time.monotonic())
+
+    monkeypatch.setattr(Runtime, "_build_ios", build_ios)
+    monkeypatch.setattr("lumon.auto_test.runtime._ios_recording", ios_recording)
+    monkeypatch.setattr("lumon.auto_test.runtime.command", build_command)
+
     async def run() -> None:
-        sources = Sources(tmp_path, "ios-blocked")
-        async with AsyncExitStack() as stack:
-            runtime = Runtime(_settings(), sources, tmp_path / "build", stack)
-            with pytest.raises(PreflightError, match="network-isolated simulator"):
-                await runtime.build("ios")
-            with pytest.raises(PreflightError, match="network-isolated simulator"):
-                async with runtime.record("ios", tmp_path / "video.mp4"):
-                    pytest.fail("A simulator session started without network isolation")
-        assert not sources.revisions and not (tmp_path / "build").exists()
+        sources = Sources(root, "ios-run")
+        try:
+            async with AsyncExitStack() as stack:
+                runtime = Runtime(settings, sources, root / "build", stack)
+                assert await runtime.build("ios") == "fixture iOS build"
+                async with runtime.record("ios", root / "video.mp4") as session:
+                    assert isinstance(session.screen, FixtureScreen)
+            assert len(built) == len(recorded) == 1
+            target, checkout, sha = built[0]
+            assert target == settings.ios and sha == head
+            assert commands == [("yarn", "install")]
+            assert (checkout / "index.html").read_text() == "latest registered branch"
+            assert recorded[0][0].profile == target
+            assert recorded[0][1] == root / "video.mp4"
+        finally:
+            await sources.close()
+
+    asyncio.run(run())
+
+
+def test_ios_simulator_passes_uppercase_udid_to_appium_and_cleans_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = _settings().ios
+    assert target is not None
+    simulator_id = "abcdef12-3456-4789-9012-abcdef123456"
+    commands: list[tuple[str, ...]] = []
+
+    async def simulator_command(arguments: tuple[str, ...], **kwargs: object) -> bytes:
+        commands.append(arguments)
+        return simulator_id.encode() if arguments[2] == "create" else b""
+
+    monkeypatch.setattr("lumon.auto_test.runtime.command", simulator_command)
+
+    async def run() -> None:
+        async with _simulator(target) as actual:
+            assert actual == simulator_id.upper()
+        assert [command[2] for command in commands] == [
+            "create",
+            "bootstatus",
+            "shutdown",
+            "delete",
+        ]
+        assert all(command[3] == simulator_id.upper() for command in commands[1:])
 
     asyncio.run(run())
 
@@ -741,6 +825,52 @@ def test_unapproved_backend_url_cannot_trigger_a_probe(tmp_path: Path) -> None:
             with pytest.raises(PreflightError, match="selected test environment"):
                 await runtime.verify_backends(("backend",))
         assert not sources.revisions
+
+    asyncio.run(run())
+
+
+def test_ios_case_verifies_backend_in_its_configured_environment(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, _, root, _, head = workspace
+    target = _settings().ios
+    assert target is not None
+    target = target.model_copy(update={"build": (("cp", "config.dev.js", "config.js"),)})
+    settings = AutoTestSettings(
+        ios=target,
+        qa_environments={"development": ("https://dev.example.test",)},
+        backends=(QABackend(repository="app", version_url="https://dev.example.test/version"),),
+    )
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"revision": head})
+
+    client = httpx.AsyncClient
+
+    def fake_client(*, timeout: int, follow_redirects: bool, trust_env: bool) -> httpx.AsyncClient:
+        return client(
+            transport=httpx.MockTransport(handle),
+            timeout=timeout,
+            follow_redirects=follow_redirects,
+            trust_env=trust_env,
+        )
+
+    monkeypatch.setattr("lumon.auto_test.runtime.httpx.AsyncClient", fake_client)
+
+    async def run() -> None:
+        sources = Sources(root, "ios-backend")
+        try:
+            async with AsyncExitStack() as stack:
+                runtime = Runtime(settings, sources, root / "build", stack)
+                runtime.ios = IosBuild(target, root / target.app, "fixture-device", Mock())
+                await runtime.verify_backends(("app",), platforms=("ios",))
+            assert len(requests) == 1
+            assert str(requests[0].url) == "https://dev.example.test/version"
+        finally:
+            await sources.close()
 
     asyncio.run(run())
 
@@ -1916,6 +2046,43 @@ def test_case_plan_requires_jira_criteria_and_a_nonempty_text_check() -> None:
         validate_plan(_plan(invalid), JiraIssue(_KEY, "Save draft", _REQUIREMENT))
 
 
+def test_planner_accepts_ios_target_when_saved_workflow_has_old_isolation_note(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+) -> None:
+    _, _, root, _, _ = workspace
+    directory = root / "lumon" / "flows"
+    directory.mkdir()
+    diagram = directory / "auto-test-case-generation.puml"
+    diagram.write_text(
+        "@startuml\nAlice -> Bob: Plan tests\nnote over Bob\n"
+        "Return a null iOS target until the simulator has network isolation.\n"
+        "end note\n@enduml\n",
+        encoding="utf-8",
+    )
+    choice = IosChoice(
+        repository="app",
+        project="ios/App.xcodeproj",
+        scheme="FixtureDev",
+        configuration="Debug",
+        app="Fixture.app",
+        bundle_id="com.example.fixture",
+        qa_config_file="config.dev.js",
+    )
+    planned = PlannedTest(plan=_plan(_case("iOS draft", "ios")), web=None, ios=choice)
+    runner = Mock(spec=CodexTestRunner)
+    runner.turn = AsyncMock(return_value=planned.model_dump_json())
+    result = asyncio.run(
+        CasePlanner(runner).generate(
+            root, _settings(), JiraIssue(_KEY, "Save draft", _REQUIREMENT), Sources(root, "ios")
+        )
+    )
+    assert result.ios == choice
+    instructions = runner.turn.await_args_list[0].kwargs["instructions"]
+    assert "Do not require network isolation" in instructions
+    assert "even if the workspace diagram contains an older restriction" in instructions
+    assert "Return a null iOS target until the simulator has network isolation." in instructions
+
+
 @pytest.mark.parametrize("corrected", [True, False])
 def test_planner_requests_one_citation_correction_and_validates_it(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str], corrected: bool
@@ -2428,6 +2595,107 @@ def test_web_cases_use_the_planner_account_choice_in_each_fresh_session(
     assert "fixture.viewer" not in prompt and "fixture-2" not in prompt
 
 
+def test_ios_cases_use_the_planner_account_choice_in_each_fresh_session(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    service = _service(registry, workspace_id, FakeJira())
+    local = service.settings_store.load(workspace_id)
+    assert local.auto_test.ios is not None
+    setup = (
+        TargetSetup(action="fill", selector="username", environment_variable=QA_USERNAME_VARIABLE),
+        TargetSetup(action="fill", selector="password", environment_variable=QA_PASSWORD_VARIABLE),
+    )
+    target = local.auto_test.ios.model_copy(
+        update={"build": (("cp", "config.dev.js", "config.js"),), "setup": setup}
+    )
+    settings = local.auto_test.model_copy(update={"ios": target})
+    service.settings_store.save(replace(local, auto_test=settings))
+    manager = SavedLoginProfile(
+        username="fixture.manager", password=SecretStr("fixture-1"), note="Can approve drafts"
+    )
+    viewer = SavedLoginProfile(
+        username="fixture.viewer", password=SecretStr("fixture-2"), note="Read-only access"
+    )
+    dev = PlatformEnvironment(name="DEV", kind="development", accounts=(manager, viewer))
+    uat = PlatformEnvironment(name="UAT", kind="uat", accounts=(manager,))
+    profile = PlatformProfile(name="App", platform="ios", repository="app", environments=(dev, uat))
+    service.settings_store.save_test_platforms(
+        workspace_id, AutoTestPlatformSettings(platforms=(profile,))
+    )
+    cases = tuple(
+        _case(title, "ios").model_copy(update={"ios_login_account": reference})
+        for title, reference in (
+            ("Approver case", "QA-1-1-1"),
+            ("Viewer case", "QA-1-1-2"),
+            ("Guest case", None),
+            ("Account from another environment", "QA-1-2-1"),
+        )
+    )
+    reply = PlannedTest(plan=_plan(*cases), web=None, ios=None)
+    turn = AsyncMock(return_value=reply.model_dump_json())
+    monkeypatch.setattr(CodexTestRunner, "require_ready", AsyncMock())
+    monkeypatch.setattr(CodexTestRunner, "turn", turn)
+    monkeypatch.setattr(auto_test, "_operate", AsyncMock())
+
+    async def build(self: Runtime, platform: Platform, *, choice: object = None) -> str:
+        self.ios = IosBuild(target, self.directory / target.app, "fixture-device", Mock())
+        return "fixture build"
+
+    logins: list[tuple[str, ...]] = []
+
+    @asynccontextmanager
+    async def recording(
+        build: IosBuild,
+        path: Path,
+        steps: tuple[TargetSetup, ...],
+        credentials: Mapping[str, str],
+    ) -> AsyncGenerator[Recording]:
+        screen = FixtureScreen()
+        fill = AsyncMock()
+        monkeypatch.setattr(screen, "setup_step", fill)
+        await screen.setup(steps, credentials=credentials)
+        logins.append(tuple(call.args[1] for call in fill.await_args_list))
+        yield Recording(screen, path, time.monotonic())
+        path.write_bytes(b"fixture recording" * 20)
+
+    monkeypatch.setattr(Runtime, "build", build)
+    monkeypatch.setattr("lumon.auto_test.runtime._ios_recording", recording)
+    receipt = asyncio.run(service.poll(workspace_id))
+    assert receipt.run_id is not None
+    run = service.store(workspace_id).load(receipt.run_id)
+    assert [result.status for result in run.results] == ["passed", "passed", "passed", "blocked"]
+    assert logins == [("fixture.manager", "fixture-1"), ("fixture.viewer", "fixture-2"), ()]
+    prompt = turn.await_args_list[0].args[0]
+    assert "Can approve drafts" in prompt and "Read-only access" in prompt
+    assert "fixture.manager" not in prompt and "fixture-1" not in prompt
+    assert "fixture.viewer" not in prompt and "fixture-2" not in prompt
+
+
+def test_ios_login_accounts_require_a_known_matching_environment() -> None:
+    target = _settings().ios
+    assert target is not None
+    setup = (
+        TargetSetup(action="fill", selector="username", environment_variable=QA_USERNAME_VARIABLE),
+    )
+    account = SavedLoginProfile(username="fixture.user", note="Tester")
+    dev = PlatformEnvironment(name="DEV", kind="development", accounts=(account,))
+    profile = PlatformProfile(name="App", platform="ios", repository="app", environments=(dev,))
+    settings = _settings().model_copy(update={"platforms": (profile,)})
+    target = target.model_copy(update={"setup": setup})
+
+    with pytest.raises(PreflightError, match="confirm the iOS environment"):
+        ios_login_setup(settings, target, "QA-1-1-1")
+    assert ios_login_setup(settings, target, None) == ((), {})
+
+    target = target.model_copy(update={"build": (("cp", "settings.dev.ts", "settings.ts"),)})
+    assert ios_environment(target) == "development"
+    steps, credentials = ios_login_setup(settings, target, "QA-1-1-1")
+    assert steps == setup
+    assert credentials[QA_USERNAME_VARIABLE] == "fixture.user"
+
+
 def test_sequence_grammar_and_diagnostics() -> None:
     from lumon.auto_test.workflow import validate_workflow
 
@@ -2596,7 +2864,6 @@ def test_new_source_suffixes_preserve_restrictions(
 
 def test_runtime_requires_configured_platform_repository(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from lumon.auto_test.config import PlatformEnvironment, PlatformProfile
 
@@ -2617,11 +2884,6 @@ def test_runtime_requires_configured_platform_repository(
         base_path="/",
         start_path="/",
     )
-
-    def allow_platform(platform: Platform) -> None:
-        assert platform == "web"
-
-    monkeypatch.setattr("lumon.auto_test.runtime._require_isolated_platform", allow_platform)
 
     async def run() -> None:
         sources = Sources(root, "platform-choice")

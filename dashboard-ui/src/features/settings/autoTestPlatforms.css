@@ -315,8 +315,6 @@
 .at-fields,
 .at-pair,
 .at-login-fields,
-.at-environments,
-.at-environment-fields,
 .at-login-profile {
   display: grid;
   gap: 14px;
@@ -403,70 +401,6 @@ body:has(.at-dialog-accounts[open]) { overflow: hidden; }
   color: var(--muted);
   font-size: 13px;
 }
-
-.at-environments {
-  padding-block-start: 13px;
-  border-top: 1px solid var(--line-soft);
-  gap: 8px;
-}
-
-.at-environment-heading {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.at-environment-heading h3 {
-  margin: 0;
-  font-size: 13px;
-}
-
-.at-environment {
-  border: 1px solid var(--line);
-  border-radius: 9px;
-}
-
-.at-environment summary {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 12px;
-  cursor: pointer;
-  font-size: 13px;
-  list-style: none;
-}
-
-.at-environment summary::-webkit-details-marker {
-  display: none;
-}
-
-.at-environment summary strong {
-  overflow-wrap: anywhere;
-}
-
-.at-environment summary span {
-  color: var(--muted);
-  font-size: 12px;
-}
-
-.at-environment summary svg {
-  flex-shrink: 0;
-  margin-inline-start: auto;
-  color: var(--muted);
-}
-
-.at-environment[open] summary svg {
-  transform: rotate(180deg);
-}
-
-.at-environment-fields {
-  padding: 12px;
-  border-top: 1px solid var(--line-soft);
-}
-
-.at-fit { justify-self: start; }
 
 @container auto-test-settings (max-width: 850px) {
   .at-card {

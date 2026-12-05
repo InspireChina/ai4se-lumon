@@ -20,24 +20,30 @@ from lumon.auto_test.config import (
 from lumon.auto_test.targets import web_environment
 from lumon.errors import PreflightError
 
-_IOS_CONFIG = re.compile(r"(?:index|config)\.(dev|development|test|uat|staging)\.js")
+_IOS_CONFIG = re.compile(r".+\.(dev|development|test|qa|local|uat|staging)\.[^.]+", re.IGNORECASE)
 _KINDS: dict[str, TestEnvironment] = {
     "dev": "development",
     "development": "development",
     "test": "test",
+    "qa": "test",
+    "local": "development",
     "uat": "uat",
     "staging": "staging",
 }
 
 
-def _ios_environment(target: IosTarget) -> TestEnvironment | None:
+def ios_environment(target: IosTarget) -> TestEnvironment | None:
+    """Resolve a known test variant from the configured iOS build or scheme."""
     variants: set[TestEnvironment] = {
-        _KINDS[match[1]]
+        _KINDS[match[1].lower()]
         for step in target.build
         for argument in step
         if (match := _IOS_CONFIG.fullmatch(PurePath(argument).name))
     }
-    return variants.pop() if len(variants) == 1 else None
+    if variants:
+        return variants.pop() if len(variants) == 1 else None
+    scheme = target.scheme.lower()
+    return next((kind for suffix, kind in _KINDS.items() if scheme.endswith(suffix)), None)
 
 
 def _profile(platform: Platform, repository: str, kind: TestEnvironment) -> PlatformProfile:
@@ -63,7 +69,7 @@ def platform_profiles(settings: AutoTestSettings) -> tuple[PlatformProfile, ...]
             pass
         else:
             profiles.append(_profile("web", settings.web.repository, kind))
-    if settings.ios is not None and (ios_kind := _ios_environment(settings.ios)):
+    if settings.ios is not None and (ios_kind := ios_environment(settings.ios)):
         profiles.append(_profile("ios", settings.ios.repository, ios_kind))
     return tuple(profiles)
 
@@ -111,15 +117,18 @@ def _account_pool(
     }
 
 
-def _web_accounts(
-    settings: AutoTestSettings, repository: str, environment: TestEnvironment
+def _platform_accounts(
+    settings: AutoTestSettings,
+    platform: Platform,
+    repository: str,
+    environment: TestEnvironment | None,
 ) -> dict[str, LoginProfile]:
     pool: dict[str, LoginProfile] = {}
     for profile_number, profile in enumerate(platform_profiles(settings), 1):
-        if profile.platform != "web" or profile.repository != repository:
+        if profile.platform != platform or profile.repository != repository:
             continue
         for environment_number, item in enumerate(profile.environments, 1):
-            if item.kind == environment:
+            if environment is None or item.kind == environment:
                 pool.update(_account_pool(profile_number, environment_number, item))
     return pool
 
@@ -128,18 +137,44 @@ def web_login_setup(
     settings: AutoTestSettings, target: WebTarget, reference: str | None
 ) -> tuple[tuple[TargetSetup, ...], dict[str, str]]:
     """Resolve the case's account before the browser starts recording."""
-    pool = _web_accounts(settings, target.repository, web_environment(target))
-    has_login_steps = any(step.action == "fill" for step in target.setup)
+    pool = _platform_accounts(settings, "web", target.repository, web_environment(target))
+    return _login_setup(target.setup, pool, reference, "Web")
+
+
+def ios_login_setup(
+    settings: AutoTestSettings, target: IosTarget, reference: str | None
+) -> tuple[tuple[TargetSetup, ...], dict[str, str]]:
+    """Resolve the case's account before the iOS simulator starts recording."""
+    environment = ios_environment(target)
+    if environment is None and reference is not None:
+        raise PreflightError(
+            "Could not confirm the iOS environment for the selected login account."
+        )
+    pool = _platform_accounts(settings, "ios", target.repository, environment)
+    return _login_setup(target.setup, pool, reference, "iOS")
+
+
+def _login_setup(
+    setup: tuple[TargetSetup, ...],
+    pool: dict[str, LoginProfile],
+    reference: str | None,
+    platform: str,
+) -> tuple[tuple[TargetSetup, ...], dict[str, str]]:
+    has_login_steps = any(step.action == "fill" for step in setup)
     if reference is None:
         # A guest case must skip login. Legacy targets without a pool keep their setup.
-        return ((), {}) if pool and has_login_steps else (target.setup, {})
+        return ((), {}) if pool and has_login_steps else (setup, {})
 
     account = pool.get(reference)
     if account is None:
-        raise PreflightError("The case's login account is unavailable for this Web environment.")
+        raise PreflightError(
+            f"The case's login account is unavailable for this {platform} environment."
+        )
     if not has_login_steps:
-        raise PreflightError("The Web test target needs login steps to use a saved account.")
-    steps = _bind_login_steps(target.setup, account, tuple(pool.values()))
+        raise PreflightError(
+            f"The {platform} test target needs login steps to use a saved account."
+        )
+    steps = _bind_login_steps(setup, account, tuple(pool.values()), platform)
     if not isinstance(account, SavedLoginProfile):
         return steps, {}
     # An empty value prevents falling back to an environment password for this account.
@@ -151,7 +186,10 @@ def web_login_setup(
 
 
 def _bind_login_steps(
-    steps: tuple[TargetSetup, ...], account: LoginProfile, pool: tuple[LoginProfile, ...]
+    steps: tuple[TargetSetup, ...],
+    account: LoginProfile,
+    pool: tuple[LoginProfile, ...],
+    platform: str,
 ) -> tuple[TargetSetup, ...]:
     usernames = {QA_USERNAME_VARIABLE, *(item.username_variable for item in pool)}
     passwords = {QA_PASSWORD_VARIABLE, *(item.password_variable for item in pool)}
@@ -163,7 +201,9 @@ def _bind_login_steps(
         username = step.environment_variable in usernames
         password = step.environment_variable in passwords
         if username == password:
-            raise PreflightError("Use an unambiguous username or password variable in Web login.")
+            raise PreflightError(
+                f"Use an unambiguous username or password variable in {platform} login."
+            )
         variable = account.username_variable if username else account.password_variable
         bound.append(step.model_copy(update={"environment_variable": variable}))
     return tuple(bound)

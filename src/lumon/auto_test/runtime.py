@@ -1,4 +1,4 @@
-"""Build and run isolated Chromium and iOS acceptance-test targets."""
+"""Build and run Chromium and iOS acceptance-test targets."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ from lumon.auto_test.config import (
 )
 from lumon.auto_test.drivers import IosScreen, Screen, WebScreen, origin
 from lumon.auto_test.isolation import isolated_chromium, offline_build
-from lumon.auto_test.platforms import web_login_setup
+from lumon.auto_test.platforms import ios_environment, ios_login_setup, web_login_setup
 from lumon.auto_test.process import build_environment, command, owned_process
 from lumon.auto_test.sources import Sources
 from lumon.auto_test.targets import IosChoice, WebChoice, ios_target, web_environment, web_target
@@ -78,7 +78,6 @@ class TestRuntime:
     async def build(
         self, platform: Platform, *, choice: WebChoice | IosChoice | None = None
     ) -> str:
-        _require_isolated_platform(platform)
         target = self.settings.web if platform == "web" else self.settings.ios
         selection = target or choice
         if selection is None:
@@ -113,9 +112,12 @@ class TestRuntime:
             _inside(checkout, target.directory) if isinstance(target, WebTarget) else checkout
         )
         for number, arguments in enumerate(target.build, 1):
+            build_arguments = (
+                offline_build(arguments) if isinstance(target, WebTarget) else arguments
+            )
             await command(
-                offline_build(arguments),
-                label=f"{platform} offline build step {number}",
+                build_arguments,
+                label=f"{platform} build step {number}",
                 cwd=directory,
                 timeout=1800,
             )
@@ -176,10 +178,18 @@ class TestRuntime:
         self.ios = IosBuild(target, app, udid, appium)
         return f"{target.repository}@{sha} · {target.bundle_id} {version} · {target.runtime}"
 
-    async def verify_backends(self, repositories: tuple[str, ...]) -> None:
+    async def verify_backends(
+        self, repositories: tuple[str, ...], *, platforms: tuple[Platform, ...] = ("web", "ios")
+    ) -> None:
         if not repositories:
             return
-        approved = self.web.approved_origins if self.web is not None else ()
+        approved: set[str] = set()
+        if "web" in platforms and self.web is not None:
+            approved.update(self.web.approved_origins)
+        if "ios" in platforms and self.ios is not None:
+            environment = ios_environment(self.ios.profile)
+            if environment is not None:
+                approved.update(self.settings.qa_environments.get(environment, ()))
         probes = {backend.repository: backend.version_url for backend in self.settings.backends}
         async with httpx.AsyncClient(timeout=10, follow_redirects=False, trust_env=False) as client:
             for repository in dict.fromkeys(repositories):
@@ -209,21 +219,16 @@ class TestRuntime:
     async def record(
         self, platform: Platform, path: Path, *, login_account: str | None = None
     ) -> AsyncGenerator[Recording]:
-        _require_isolated_platform(platform)
         if platform == "web" and self.web is not None:
             setup, credentials = web_login_setup(self.settings, self.web.profile, login_account)
             async with _web_recording(self.web, path, setup, credentials) as recording:
                 yield recording
         elif platform == "ios" and self.ios is not None:
-            async with _ios_recording(self.ios, path) as recording:
+            setup, credentials = ios_login_setup(self.settings, self.ios.profile, login_account)
+            async with _ios_recording(self.ios, path, setup, credentials) as recording:
                 yield recording
         else:
             raise PreflightError(f"The {platform} QA build is unavailable.")
-
-
-def _require_isolated_platform(platform: Platform) -> None:
-    if platform == "ios":
-        raise PreflightError("iOS Auto Test requires a network-isolated simulator.")
 
 
 async def forward_web_request(route: Route, origins: frozenset[str]) -> bool:
@@ -303,7 +308,9 @@ async def _web_recording(
 
 
 @asynccontextmanager
-async def _ios_recording(build: IosBuild, path: Path) -> AsyncGenerator[Recording]:
+async def _ios_recording(
+    build: IosBuild, path: Path, setup: tuple[TargetSetup, ...], credentials: Mapping[str, str]
+) -> AsyncGenerator[Recording]:
     capabilities = {
         "platformName": "iOS",
         "appium:automationName": "XCUITest",
@@ -327,7 +334,7 @@ async def _ios_recording(build: IosBuild, path: Path) -> AsyncGenerator[Recordin
         raise PreflightError("Appium did not return a valid iOS session.")
     screen = IosScreen(build.appium, session, build.profile.bundle_id)
     try:
-        await screen.setup(build.profile.setup)
+        await screen.setup(setup, credentials=credentials)
         await screen.require_target()
         async with owned_process(
             (
@@ -361,7 +368,7 @@ async def _simulator(profile: IosTarget) -> AsyncGenerator[str]:
         read=True,
     )
     try:
-        udid = str(UUID(raw.decode().strip()))
+        udid = str(UUID(raw.decode().strip())).upper()
     except ValueError as exc:
         raise PreflightError("Xcode did not return the Auto Test simulator ID.") from exc
     try:

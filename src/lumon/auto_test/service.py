@@ -426,7 +426,7 @@ async def _test_case(
     observations: list[Observation] = []
     artifacts: list[Artifact] = []
     try:
-        await runtime.verify_backends(case.backend_repositories)
+        await runtime.verify_backends(case.backend_repositories, platforms=case.platforms)
         first = await _attempt(runtime, codex, run, case, case_id, evidence, 1, artifacts)
         observations.extend(first)
         if not first or not _has_anchors(case, first):
@@ -434,7 +434,7 @@ async def _test_case(
         elif all(item.matched for item in first):
             status, detail = "passed", _observed(first)
         else:
-            await runtime.verify_backends(case.backend_repositories)
+            await runtime.verify_backends(case.backend_repositories, platforms=case.platforms)
             second = await _attempt(runtime, codex, run, case, case_id, evidence, 2, artifacts)
             observations.extend(second)
             if _has_anchors(case, second) and _mismatches(first).intersection(_mismatches(second)):
@@ -489,7 +489,9 @@ async def _attempt(
                     runtime.record(
                         platform,
                         evidence / name,
-                        login_account=case.web_login_account if platform == "web" else None,
+                        login_account=(
+                            case.web_login_account if platform == "web" else case.ios_login_account
+                        ),
                     )
                 )
             for index, step in enumerate(case.steps, 1):

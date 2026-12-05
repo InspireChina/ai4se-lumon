@@ -48,6 +48,7 @@ class Case(Record):
     preconditions: Text
     test_data: str = Field(default="", max_length=1200)
     web_login_account: LoginAccountRef | Literal["unavailable"] | None = None
+    ios_login_account: LoginAccountRef | Literal["unavailable"] | None = None
     steps: tuple[Step, ...] = Field(min_length=1, max_length=12)
     expected: Text
     checks: tuple[Check, ...] = Field(max_length=12)

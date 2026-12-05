@@ -1,4 +1,4 @@
-import { ChevronDown, KeyRound, Monitor, Plus, Trash2, X } from "lucide-react";
+import { KeyRound, Monitor, Plus, Trash2, X } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { useI18n } from "../../shared/i18n";
 import type { TestLoginProfile, TestPlatformEnvironment as Environment, TestPlatformProfile as Profile } from "../../shared/types";
@@ -186,48 +186,6 @@ export function PlatformEditor({ initial, mode, labels: l, names, repositories, 
             </div>
             {mode === "add" && <StartupCommandField environment={profile.environments[0]} label={l.launch}
               onChange={patch => editEnvironment(0, patch)} />}
-            {mode === "edit" && <div className="at-environments">
-              <div className="at-environment-heading">
-                <h3>{l.envs}</h3>
-                <button type="button" className="button button-secondary" disabled={profile.environments.length >= 32}
-                  onClick={() => change({ environments: [...profile.environments, newEnvironment("", "test")] })}>
-                  <Plus size={15} aria-hidden="true" />{l.addEnv}
-                </button>
-              </div>
-              {profile.environments.map((env, index) => <details key={index} className="at-environment"
-                open={index >= initial.environments.length || undefined}
-                onInvalidCapture={event => { event.currentTarget.open = true; }}>
-                <summary>
-                  <strong>{env.name || l.envName}</strong>
-                  {index === 0 && <span>{l.default}</span>}
-                  <ChevronDown size={16} aria-hidden="true" />
-                </summary>
-                <div className="at-environment-fields">
-                  <div className="at-pair">
-                    <label><span>{l.envName}</span>
-                      <input className="text-input" required maxLength={80} value={env.name}
-                        onChange={e => editEnvironment(index, { name: e.target.value })} />
-                    </label>
-                    <label><span>{l.kind}</span>
-                      <select className="text-input" value={env.kind}
-                        onChange={e => editEnvironment(index, { kind: e.target.value as Environment["kind"] })}>
-                        {(["development", "test", "staging", "uat"] as const).map(kind => <option key={kind} value={kind}>{l[kind]}</option>)}
-                      </select>
-                    </label>
-                  </div>
-                  <label><span>{l.description}</span>
-                    <input className="text-input" maxLength={240} value={env.description}
-                      onChange={e => editEnvironment(index, { description: e.target.value })} />
-                  </label>
-                  <StartupCommandField environment={env} label={l.launch} onChange={patch => editEnvironment(index, patch)} />
-                  <LoginAccountFields environment={env} labels={l} onChange={patch => editEnvironment(index, patch)} />
-                  {index > 0 && <button type="button" className="button button-secondary at-fit"
-                    onClick={() => change({ environments: [env, ...profile.environments.filter((_, i) => i !== index)] })}>
-                    {l.makeDefault}
-                  </button>}
-                </div>
-              </details>)}
-            </div>}
           </>}
         </fieldset>
       </div>

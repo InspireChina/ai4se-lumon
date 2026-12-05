@@ -24,7 +24,9 @@ from lumon.errors import PreflightError
 
 _BUILD_SCRIPT = re.compile(r"build(?:[:.-][A-Za-z0-9_-]+)*")
 _PUBLISH = re.compile(r"[:.-](?:deploy|publish|release)(?=$|[:.-])", re.IGNORECASE)
-_QA_VARIANT = re.compile(r"\.(uat|qa|staging|local)(?=\.[^.]+$)", re.IGNORECASE)
+_QA_VARIANT = re.compile(
+    r"\.(uat|qa|staging|local|dev|development|test)(?=\.[^.]+$)", re.IGNORECASE
+)
 _IOS_NAME = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,119}$")]
 _RUNTIME = re.compile(r"com\.apple\.CoreSimulator\.SimRuntime\.iOS-[0-9-]+")
 _NODE_VERSION = re.compile(r"v?([0-9]+(?:\.[0-9]+){0,2})")
@@ -156,7 +158,9 @@ async def ios_target(choice: IosChoice, source: Path) -> IosTarget:
         steps.append(install)
     if choice.qa_config_file:
         steps.append(_qa_config_step(source, choice.qa_config_file))
-    elif not re.search(r"uat|staging|qa$|local$", choice.scheme, re.IGNORECASE):
+    elif not re.search(
+        r"uat|staging|qa$|local$|dev$|development$|test$", choice.scheme, re.IGNORECASE
+    ):
         raise PreflightError("Select a local or QA iOS scheme or a checked-in QA configuration.")
     podfile = _source_path(source, project.parent.relative_to(source).as_posix(), "Podfile")
     if podfile.is_file():
