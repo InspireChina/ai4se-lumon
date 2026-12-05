@@ -5,11 +5,12 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from pathlib import PurePosixPath
-from typing import Annotated, Literal, Self
+from typing import Annotated, Literal, Self, cast
 from urllib.parse import urlsplit
 from uuid import UUID
 
 from pydantic import (
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
@@ -138,6 +139,8 @@ JIRA_PROJECT_KEY_PATTERN = r"[A-Z][A-Z0-9_]{1,63}"
 
 ProfileName = Annotated[str, Field(min_length=1, max_length=80)]
 CredentialReference = Annotated[str, Field(pattern=r"^LUMON_QA_[A-Z0-9_]{1,70}$")]
+QA_USERNAME_VARIABLE = "LUMON_QA_USERNAME"
+QA_PASSWORD_VARIABLE = "LUMON_QA_PASSWORD"
 
 
 def _unique_names(names: Iterable[str]) -> None:
@@ -149,7 +152,7 @@ def _unique_names(names: Iterable[str]) -> None:
 
 
 class LoginProfile(SettingsModel):
-    name: ProfileName
+    note: str = Field(default="", max_length=240, validation_alias=AliasChoices("note", "name"))
     username_variable: CredentialReference
     password_variable: CredentialReference
 
@@ -164,8 +167,8 @@ class SavedLoginProfile(LoginProfile):
     model_config = ConfigDict(str_strip_whitespace=False)
 
     username: str = Field(min_length=1, max_length=512)
-    username_variable: CredentialReference = "LUMON_QA_USERNAME"
-    password_variable: CredentialReference = "LUMON_QA_PASSWORD"
+    username_variable: CredentialReference = QA_USERNAME_VARIABLE
+    password_variable: CredentialReference = QA_PASSWORD_VARIABLE
     credential_id: UUID | None = None
     password: SecretStr | None = Field(default=None, repr=False, min_length=1, max_length=4096)
 
@@ -176,7 +179,7 @@ class SavedLoginProfile(LoginProfile):
             raise ValueError("Enter a username.")
         return value
 
-    @field_validator("name", "username_variable", "password_variable", mode="before")
+    @field_validator("note", "username_variable", "password_variable", mode="before")
     @classmethod
     def strip_profile_metadata(cls, value: object) -> object:
         return value.strip() if isinstance(value, str) else value
@@ -196,15 +199,14 @@ class PlatformEnvironment(SettingsModel):
     description: str = Field(default="", max_length=240)
     startup_command: str = Field(default="", max_length=1024)
     accounts: tuple[SavedLoginProfile | LoginProfile, ...] = Field(default=(), max_length=32)
-    selected_account: str = ""
 
-    @model_validator(mode="after")
-    def validate_accounts(self) -> Self:
-        names = [account.name for account in self.accounts]
-        _unique_names(names)
-        if self.selected_account and self.selected_account not in names:
-            raise ValueError("Select a login profile registered for this environment.")
-        return self
+    @model_validator(mode="before")
+    @classmethod
+    def read_legacy_accounts(cls, fields: object) -> object:
+        if isinstance(fields, dict):
+            environment = cast(dict[str, object], fields)
+            return {key: value for key, value in environment.items() if key != "selected_account"}
+        return fields
 
 
 class PlatformProfile(SettingsModel):

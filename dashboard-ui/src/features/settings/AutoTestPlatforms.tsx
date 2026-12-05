@@ -2,7 +2,7 @@ import { Monitor, Pencil, Plus, Settings2, Smartphone } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { useI18n } from "../../shared/i18n";
 import type { TestPlatformProfile as Profile, TestPlatformEnvironment } from "../../shared/types";
-import { AccountSelect, newEnvironment, PlatformEditor, type PlatformEditorMode } from "./PlatformEditor";
+import { newEnvironment, PlatformEditor, type PlatformEditorMode } from "./PlatformEditor";
 import { platformLabels } from "./platformLabels";
 import "./autoTestPlatforms.css";
 
@@ -65,16 +65,20 @@ export function AutoTestPlatforms({ profiles, version, repositories, onSave, onD
           <input className="text-input mono" value={environment.startup_command} disabled={saving} maxLength={1024}
             spellCheck={false} onChange={e => updateDefault(index, { startup_command: e.target.value })} />
         </label>
-        <div className="at-card-account">
-          <label className="at-card-field">
-            <span className="at-field-title">{l.account}</span>
-            <AccountSelect environment={environment} guest={l.guest} label={`${profile.name} · ${l.account}`} disabled={saving}
-              onChange={selected_account => updateDefault(index, { selected_account })} />
-          </label>
-          <button className="button button-secondary at-icon-button at-manage" type="button" disabled={saving}
-            aria-label={`${l.manage} · ${profile.name}`} title={l.manage} onClick={() => edit(index, "accounts")}>
-            <Settings2 size={15} aria-hidden="true" />
-          </button>
+        <div className="at-card-account at-card-field">
+          <span className="at-field-title">{l.loginAccounts}</span>
+          <div className="at-account-list-row">
+            {environment.accounts.length > 0 ? (
+              <ul className="at-account-list" aria-label={`${profile.name} · ${l.loginAccounts}`}>
+                {environment.accounts.map((account, accountIndex) =>
+                  <li key={accountIndex}>{account.username ?? (account.note || l.legacyAccount)}</li>)}
+              </ul>
+            ) : <p className="at-no-accounts">{l.noAccounts}</p>}
+            <button className="button button-secondary at-icon-button at-manage" type="button" disabled={saving}
+              aria-label={`${l.manage} · ${profile.name}`} title={l.manage} onClick={() => edit(index, "accounts")}>
+              <Settings2 size={15} aria-hidden="true" />
+            </button>
+          </div>
         </div>
         <button type="button" className="button at-icon-button at-card-edit" disabled={saving}
           aria-label={`${l.edit} · ${profile.name}`} title={l.edit} onClick={() => edit(index, "edit")}>

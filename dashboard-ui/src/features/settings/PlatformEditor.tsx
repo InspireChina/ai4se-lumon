@@ -5,7 +5,7 @@ import type { TestLoginProfile, TestPlatformEnvironment as Environment, TestPlat
 import type { PlatformLabels } from "./platformLabels";
 
 export function newEnvironment(name: string, kind: Environment["kind"]): Environment {
-  return { name, kind, description: "", startup_command: "", accounts: [], selected_account: "" };
+  return { name, kind, description: "", startup_command: "", accounts: [] };
 }
 
 export type PlatformEditorMode = "add" | "edit" | "accounts";
@@ -20,74 +20,46 @@ function duplicates(items: { name: string }[]): boolean {
   return new Set(items.map(item => item.name.trim().toLowerCase())).size !== items.length;
 }
 
-export function AccountSelect({ environment, guest, label, disabled, onChange }: {
-  environment: Environment; guest: string; label: string; disabled?: boolean; onChange: (name: string) => void;
+function LoginAccountFields({ environment, labels: l, onChange }: {
+  environment: Environment; labels: PlatformLabels; onChange: (patch: Partial<Environment>) => void;
 }): React.JSX.Element {
-  return <select className="text-input" aria-label={label} value={environment.selected_account}
-    disabled={disabled} onChange={event => onChange(event.target.value)}>
-    <option value="">{guest}</option>
-    {environment.accounts.filter(account => account.name).map((account, i) =>
-      <option key={i} value={account.name}>{account.name}</option>)}
-  </select>;
-}
-
-function LoginProfileFields({ environment, labels: l, compact = false, onChange }: {
-  environment: Environment; labels: PlatformLabels; compact?: boolean; onChange: (patch: Partial<Environment>) => void;
-}): React.JSX.Element {
-  const { accounts, selected_account } = environment;
-  const lastName = useRef<HTMLInputElement>(null);
+  const { accounts } = environment;
+  const lastUsername = useRef<HTMLInputElement>(null);
   const addButton = useRef<HTMLButtonElement>(null);
-  const pendingFocus = useRef<"name" | "add" | null>(null);
-  const accountLabel = compact ? l.defaultLogin : l.account;
+  const pendingFocus = useRef<"username" | "add" | null>(null);
 
   useEffect(() => {
-    if (pendingFocus.current === "name") lastName.current?.focus();
+    if (pendingFocus.current === "username") lastUsername.current?.focus();
     if (pendingFocus.current === "add") addButton.current?.focus();
     pendingFocus.current = null;
   }, [accounts.length]);
 
   function editAccount(index: number, account: TestLoginProfile): void {
-    const previous = accounts[index];
-    onChange({
-      accounts: replaceAt(accounts, index, account),
-      selected_account: previous.name && selected_account === previous.name ? account.name : selected_account,
-    });
+    onChange({ accounts: replaceAt(accounts, index, account) });
   }
 
   function addAccount(): void {
-    if (compact) pendingFocus.current = "name";
-    onChange({ accounts: [...accounts, { name: "", ...defaultVariables, username: "" }] });
+    pendingFocus.current = "username";
+    onChange({ accounts: [...accounts, { note: "", ...defaultVariables, username: "" }] });
   }
 
   function removeAccount(index: number): void {
-    if (compact) pendingFocus.current = "add";
-    onChange({
-      accounts: accounts.filter((_, i) => i !== index),
-      selected_account: selected_account === accounts[index].name ? "" : selected_account,
-    });
+    pendingFocus.current = "add";
+    onChange({ accounts: accounts.filter((_, i) => i !== index) });
   }
 
   return <div className="at-login-fields">
     <div className="at-login-toolbar">
-      <label>
-        <span>{accountLabel}</span>
-        <AccountSelect environment={environment} guest={l.guest} label={accountLabel}
-          onChange={selected_account => onChange({ selected_account })} />
-      </label>
+      {accounts.length === 0 && <p className="at-no-accounts">{l.noAccounts}</p>}
       <button ref={addButton} type="button" className="button button-secondary" disabled={accounts.length >= 32} onClick={addAccount}>
-        <Plus size={15} aria-hidden="true" />{compact ? l.addProfile : l.addAccount}
+        <Plus size={15} aria-hidden="true" />{l.addAccount}
       </button>
     </div>
-    {compact && accounts.length === 0 && <p className="at-no-profiles">{l.noProfiles}</p>}
     {accounts.map((account, index) => <div className="at-login-profile" key={index}>
-      <label className="at-profile-name"><span>{l.profileName}</span>
-        <input ref={index === accounts.length - 1 ? lastName : undefined}
-          className="text-input" required maxLength={80} value={account.name}
-          onChange={e => editAccount(index, { ...account, name: e.target.value })} />
-      </label>
       <div className="at-pair">
         <label><span>{l.username}</span>
-          <input className="text-input" required={account.username !== undefined} maxLength={512}
+          <input ref={index === accounts.length - 1 ? lastUsername : undefined}
+            className="text-input" required={account.username !== undefined} maxLength={512}
             autoComplete="off" spellCheck={false} value={account.username ?? ""}
             onChange={e => editAccount(index, { ...account, username: e.target.value })} />
         </label>
@@ -99,6 +71,10 @@ function LoginProfileFields({ environment, labels: l, compact = false, onChange 
             })} />
         </label>
       </div>
+      <label className="at-account-note"><span>{l.note}</span>
+        <input className="text-input" maxLength={240} value={account.note}
+          onChange={e => editAccount(index, { ...account, note: e.target.value })} />
+      </label>
       <button type="button" className="button at-icon-button at-remove" aria-label={l.remove} title={l.remove}
         onClick={() => removeAccount(index)}>
         <Trash2 size={16} aria-hidden="true" />
@@ -129,7 +105,7 @@ export function PlatformEditor({ initial, mode, labels: l, names, repositories, 
   const titleId = useId();
   const descriptionId = useId();
   const accountsOnly = mode === "accounts";
-  const title = accountsOnly ? l.loginProfiles : mode === "add" ? l.add : l.edit;
+  const title = accountsOnly ? l.loginAccounts : mode === "add" ? l.add : l.edit;
   const Icon = accountsOnly ? KeyRound : Monitor;
 
   useEffect(() => {
@@ -158,14 +134,12 @@ export function PlatformEditor({ initial, mode, labels: l, names, repositories, 
 
   function save(): void {
     const environments = profile.environments;
-    const incompleteAccount = (account: TestLoginProfile) => !account.name.trim()
-      || (account.username !== undefined && !account.username.trim());
+    const incompleteAccount = (account: TestLoginProfile) => account.username !== undefined && !account.username.trim();
     if (!profile.name.trim() || environments.some(env => !env.name.trim() || env.accounts.some(incompleteAccount))) {
       setError(l.required);
       return;
     }
-    if (duplicates([...names.map(name => ({ name })), profile]) || duplicates(environments)
-      || environments.some(env => duplicates(env.accounts))) {
+    if (duplicates([...names.map(name => ({ name })), profile]) || duplicates(environments)) {
       setError(l.duplicate);
       return;
     }
@@ -189,7 +163,7 @@ export function PlatformEditor({ initial, mode, labels: l, names, repositories, 
       <div className="at-dialog-body">
         <fieldset disabled={saving} className="at-fields">
           {accountsOnly ? (
-            <LoginProfileFields compact environment={profile.environments[0]} labels={l}
+            <LoginAccountFields environment={profile.environments[0]} labels={l}
               onChange={patch => editEnvironment(0, patch)} />
           ) : <>
             <label><span>{l.app}</span>
@@ -246,7 +220,7 @@ export function PlatformEditor({ initial, mode, labels: l, names, repositories, 
                       onChange={e => editEnvironment(index, { description: e.target.value })} />
                   </label>
                   <StartupCommandField environment={env} label={l.launch} onChange={patch => editEnvironment(index, patch)} />
-                  <LoginProfileFields environment={env} labels={l} onChange={patch => editEnvironment(index, patch)} />
+                  <LoginAccountFields environment={env} labels={l} onChange={patch => editEnvironment(index, patch)} />
                   {index > 0 && <button type="button" className="button button-secondary at-fit"
                     onClick={() => change({ environments: [env, ...profile.environments.filter((_, i) => i !== index)] })}>
                     {l.makeDefault}

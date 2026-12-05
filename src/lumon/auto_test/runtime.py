@@ -10,7 +10,7 @@ import socket
 import time
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -27,13 +27,14 @@ from lumon.auto_test.config import (
     AutoTestSettings,
     IosTarget,
     Platform,
+    TargetSetup,
     TestEnvironment,
     WebTarget,
     https_origin,
 )
 from lumon.auto_test.drivers import IosScreen, Screen, WebScreen, origin
 from lumon.auto_test.isolation import isolated_chromium, offline_build
-from lumon.auto_test.platforms import saved_web_login_values
+from lumon.auto_test.platforms import web_login_setup
 from lumon.auto_test.process import build_environment, command, owned_process
 from lumon.auto_test.sources import Sources
 from lumon.auto_test.targets import IosChoice, WebChoice, ios_target, web_environment, web_target
@@ -53,7 +54,6 @@ class WebBuild:
     browser: Browser
     origin: str
     approved_origins: tuple[str, ...]
-    credentials: Mapping[str, str] = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,12 +134,7 @@ class TestRuntime:
             isolated_chromium(playwright.chromium, self.directory)
         )
         approved = self.settings.qa_environments.get(environment, ())
-        credentials = (
-            saved_web_login_values(self.settings, target.repository, environment)
-            if target.setup
-            else {}
-        )
-        self.web = WebBuild(target, browser, address, approved, credentials=credentials)
+        self.web = WebBuild(target, browser, address, approved)
         return f"{target.repository}@{sha} · {environment} · Chromium {browser.version}"
 
     async def _build_ios(self, target: IosTarget, checkout: Path, sha: str) -> str:
@@ -211,10 +206,13 @@ class TestRuntime:
                     )
 
     @asynccontextmanager
-    async def record(self, platform: Platform, path: Path) -> AsyncGenerator[Recording]:
+    async def record(
+        self, platform: Platform, path: Path, *, login_account: str | None = None
+    ) -> AsyncGenerator[Recording]:
         _require_isolated_platform(platform)
         if platform == "web" and self.web is not None:
-            async with _web_recording(self.web, path) as recording:
+            setup, credentials = web_login_setup(self.settings, self.web.profile, login_account)
+            async with _web_recording(self.web, path, setup, credentials) as recording:
                 yield recording
         elif platform == "ios" and self.ios is not None:
             async with _ios_recording(self.ios, path) as recording:
@@ -249,7 +247,9 @@ async def forward_web_request(route: Route, origins: frozenset[str]) -> bool:
 
 
 @asynccontextmanager
-async def _web_recording(build: WebBuild, path: Path) -> AsyncGenerator[Recording]:
+async def _web_recording(
+    build: WebBuild, path: Path, setup: tuple[TargetSetup, ...], credentials: Mapping[str, str]
+) -> AsyncGenerator[Recording]:
     origins = frozenset((build.origin, *build.approved_origins))
     context = await build.browser.new_context(
         viewport={"width": 1280, "height": 800},
@@ -290,7 +290,7 @@ async def _web_recording(build: WebBuild, path: Path) -> AsyncGenerator[Recordin
                 raise PreflightError(screen.network_error) from exc
             raise
         await screen.require_target()
-        await screen.setup(build.profile.setup, credentials=build.credentials)
+        await screen.setup(setup, credentials=credentials)
         await screen.require_target()
         await page.screencast.start(path=path, size={"width": 1280, "height": 800})
         try:

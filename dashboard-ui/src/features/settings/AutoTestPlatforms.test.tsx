@@ -7,15 +7,14 @@ import { newEnvironment } from "./PlatformEditor";
 
 afterEach(() => vi.unstubAllGlobals());
 
-it("preserves existing environments when saving a login with only a username", async () => {
+it("lists usernames and saves several accounts with notes while preserving other environments", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const node = document.createElement("div");
   document.body.append(node);
   const root = createRoot(node);
-  const dev = {
-    ...newEnvironment("DEV", "development"),
-    accounts: [{ name: "QA", username_variable: "LUMON_QA_DEV_USER", password_variable: "LUMON_QA_DEV_PASSWORD" }],
-  };
+  const legacy = { note: "Test manager", username_variable: "LUMON_QA_DEV_USER", password_variable: "LUMON_QA_DEV_PASSWORD" };
+  const viewer = { ...legacy, note: "Read-only access", username: "qa.viewer" };
+  const dev = { ...newEnvironment("DEV", "development"), accounts: [legacy, viewer] };
   const environments = [dev, newEnvironment("UAT", "uat")];
   const mobileEnvironments = [newEnvironment("DEV", "development")];
   const onSave = vi.fn(async () => true);
@@ -33,11 +32,11 @@ it("preserves existing environments when saving a login with only a username", a
     ]} repositories={["admin","mobile"]} onSave={onSave} onDirtyChange={vi.fn()}/></I18nProvider>));
     const cards = node.querySelectorAll("article");
     expect(cards).toHaveLength(2);
-    for (const [index, card] of cards.entries()) {
-      expect(card.querySelectorAll("select")).toHaveLength(1);
-      expect(card.querySelector("select")?.getAttribute("aria-label")).toBe(`${["Portal", "App"][index]} · Login profile`);
+    for (const card of cards) {
+      expect(card.querySelectorAll("select")).toHaveLength(0);
       expect(card.textContent).not.toMatch(/DEV|UAT|Default/);
     }
+    expect(Array.from(cards[0].querySelectorAll("li"), item => item.textContent)).toEqual(["Test manager", "qa.viewer"]);
     const dialog = () => node.querySelector<HTMLDialogElement>("dialog")!;
     const button = (scope: ParentNode, label: string) =>
       Array.from(scope.querySelectorAll("button")).find(item => (item.getAttribute("aria-label") ?? item.textContent) === label)!;
@@ -53,48 +52,46 @@ it("preserves existing environments when saving a login with only a username", a
     expect(dialog().querySelector('button[aria-pressed]')).toBeNull();
     await act(async () => button(dialog(), "Cancel").click());
 
-    await act(async () => button(cards[1], "Manage profiles · App").click());
-    expect(dialog().textContent).toContain("No login profiles");
-    await act(async () => button(dialog(), "Add profile").click());
-    expect(dialog().querySelectorAll("select")).toHaveLength(1);
+    await act(async () => button(cards[1], "Manage accounts · App").click());
+    expect(dialog().textContent).toContain("No accounts");
+    await act(async () => button(dialog(), "Add account").click());
+    expect(dialog().querySelectorAll("select")).toHaveLength(0);
     const password = dialog().querySelector<HTMLInputElement>('input[type="password"]')!;
     expect(password.required).toBe(false);
     expect(password.labels?.[0]?.textContent).toBe("Password (optional)");
-    const newProfileName = dialog().querySelector<HTMLInputElement>("input[maxlength='80']");
-    expect(newProfileName).toBe(document.activeElement);
+    const newUsername = dialog().querySelector<HTMLInputElement>("input[maxlength='512']");
+    expect(newUsername).toBe(document.activeElement);
+    expect(dialog().querySelector("form")?.checkValidity()).toBe(false);
     await act(async () => button(dialog(), "Cancel").click());
     expect(onSave).not.toHaveBeenCalled();
 
-    await act(async () => button(cards[0], "Manage profiles · Portal").click());
-    expect(dialog().querySelector("h2")?.textContent).toBe("Login profiles");
+    await act(async () => button(cards[0], "Manage accounts · Portal").click());
+    expect(dialog().querySelector("h2")?.textContent).toBe("Login accounts");
     expect(dialog().querySelector("h2")).toBe(document.activeElement);
     expect(dialog().textContent).not.toMatch(/Application name|Environments|UAT/);
-    await act(async () => {
-      const account = dialog().querySelector<HTMLSelectElement>('select[aria-label="Default login"]')!;
-      account.value = "QA";
-      account.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    await act(async () => dialog().querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
-    expect(onSave).toHaveBeenCalledWith([
-      { name: "Portal", platform: "web", repository: "admin", environments: [{ ...dev, selected_account: "QA" }, environments[1]] },
-      { name: "App", platform: "ios", repository: "mobile", environments: mobileEnvironments },
-    ], undefined);
-
-    await act(async () => button(cards[0], "Manage profiles · Portal").click());
     const edit = (input: HTMLInputElement, value: string) => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
       input.dispatchEvent(new Event("input", { bubbles: true }));
     };
-    expect(dialog().querySelectorAll("select")).toHaveLength(1);
+    expect(dialog().querySelectorAll("select")).toHaveLength(0);
     const username = dialog().querySelector<HTMLInputElement>('input[autocomplete="off"]')!;
     await act(async () => edit(username, "qa.tester"));
-    expect(username.checkValidity()).toBe(true);
+    await act(async () => button(dialog(), "Add account").click());
+    const addedUsername = Array.from(dialog().querySelectorAll<HTMLInputElement>("input[maxlength='512']")).at(-1)!;
+    const addedNote = Array.from(dialog().querySelectorAll<HTMLInputElement>("input[maxlength='240']")).at(-1)!;
+    expect(addedUsername).toBe(document.activeElement);
+    await act(async () => {
+      edit(addedUsername, "qa.editor");
+      edit(addedNote, "Can edit drafts");
+    });
     expect(dialog().querySelector("form")?.checkValidity()).toBe(true);
     await act(async () => button(dialog(), "Save").click());
     expect(onSave).toHaveBeenLastCalledWith([
       { name: "Portal", platform: "web", repository: "admin", environments: [
-        { ...dev, accounts: [{ name: "QA", username: "qa.tester",
-          username_variable: "LUMON_QA_DEV_USER", password_variable: "LUMON_QA_DEV_PASSWORD" }] },
+        { ...dev, accounts: [{ ...legacy, username: "qa.tester" }, viewer, {
+          note: "Can edit drafts", username: "qa.editor",
+          username_variable: "LUMON_QA_USERNAME", password_variable: "LUMON_QA_PASSWORD",
+        }] },
         environments[1],
       ] },
       { name: "App", platform: "ios", repository: "mobile", environments: mobileEnvironments },

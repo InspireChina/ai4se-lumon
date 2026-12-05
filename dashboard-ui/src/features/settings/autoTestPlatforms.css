@@ -182,12 +182,25 @@
 
 .at-card-command { grid-area: command; }
 
-.at-card-account {
-  grid-area: account;
+.at-card-account { grid-area: account; }
+
+.at-account-list-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
-  align-items: end;
-  gap: 5px;
+  align-items: center;
+  gap: 8px;
+}
+
+.at-account-list {
+  display: grid;
+  gap: 3px;
+  max-block-size: 108px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  margin: 0;
+  padding: 0 4px 0 0;
+  list-style: none;
+  font-size: 13px;
 }
 
 .at-card .at-manage {
@@ -331,15 +344,18 @@
 }
 
 .at-login-toolbar {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: end;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
   gap: 8px;
 }
 
+.at-login-toolbar .at-no-accounts { margin-inline-end: auto; }
+
 .at-login-profile {
   grid-template-columns: minmax(0, 1fr) auto;
-  grid-template-areas: "name remove" "credentials credentials";
+  grid-template-areas: "credentials credentials" "note remove";
   align-items: end;
   padding: 12px;
   border: 1px solid var(--line);
@@ -347,7 +363,7 @@
   background: #fafaf8;
 }
 
-.at-profile-name { grid-area: name; }
+.at-account-note { grid-area: note; }
 .at-login-profile .at-pair { grid-area: credentials; }
 .at-login-profile .at-remove { grid-area: remove; min-height: 37px; }
 
@@ -365,24 +381,9 @@ body:has(.at-dialog-accounts[open]) { overflow: hidden; }
 .at-dialog-accounts .at-dialog-footer { padding-block: 11px; background: var(--at-wash); }
 .at-dialog-accounts .at-login-fields { gap: 10px; }
 
-.at-dialog-accounts .at-login-toolbar {
-  padding: 9px 10px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--at-wash);
-}
-
-.at-dialog-accounts .at-login-toolbar label {
-  align-items: center;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 10px;
-  max-width: 350px;
-  font-size: 13px;
-}
-
 .at-dialog-accounts .at-login-profile {
-  grid-template-columns: minmax(0, .7fr) minmax(0, 1.95fr) auto;
-  grid-template-areas: "name credentials remove";
+  grid-template-columns: minmax(0, 1.85fr) minmax(0, 1fr) auto;
+  grid-template-areas: "credentials note remove";
   gap: 10px;
   padding: 3px 0 7px;
   border: 0;
@@ -397,9 +398,8 @@ body:has(.at-dialog-accounts[open]) { overflow: hidden; }
 
 .at-dialog-accounts .at-login-profile .at-pair { gap: 9px; }
 
-.at-no-profiles {
+.at-no-accounts {
   margin: 0;
-  padding: 12px 3px;
   color: var(--muted);
   font-size: 13px;
 }
@@ -491,14 +491,11 @@ body:has(.at-dialog-accounts[open]) { overflow: hidden; }
 @media (max-width: 650px) {
   .at-dialog-accounts .at-login-profile {
     grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-areas: "name remove" "credentials credentials";
+    grid-template-areas: "credentials credentials" "note remove";
   }
 }
 
 @media (max-width: 500px) {
-  .at-pair, .at-login-toolbar { grid-template-columns: minmax(0, 1fr); }
-  .at-login-toolbar .button { justify-self: start; }
-  .at-dialog-accounts .at-login-toolbar { grid-template-columns: minmax(0, 1fr) auto; }
-  .at-dialog-accounts .at-login-toolbar label { grid-template-columns: minmax(0, 1fr); gap: 5px; }
+  .at-pair { grid-template-columns: minmax(0, 1fr); }
   .at-dialog-heading, .at-dialog-body, .at-dialog-footer { padding-inline: 14px; }
 }

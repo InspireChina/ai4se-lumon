@@ -15,6 +15,7 @@ ISSUE_PATTERN = r"^[A-Z][A-Z0-9_]*-[1-9][0-9]*$"
 CaseStatus = Literal["passed", "failed", "review", "blocked", "not_run"]
 RunStatus = Literal["running", "completed", "blocked", "stopped", "interrupted"]
 Text = Annotated[str, Field(min_length=1, max_length=1200)]
+LoginAccountRef = Annotated[str, Field(pattern=r"^QA-[1-9][0-9]?-[1-9][0-9]?-[1-9][0-9]?$")]
 
 
 class Record(BaseModel):
@@ -46,6 +47,7 @@ class Case(Record):
     path: Literal["Happy", "Alternative", "Sad", "Sad(Edge)"]
     preconditions: Text
     test_data: str = Field(default="", max_length=1200)
+    web_login_account: LoginAccountRef | Literal["unavailable"] | None = None
     steps: tuple[Step, ...] = Field(min_length=1, max_length=12)
     expected: Text
     checks: tuple[Check, ...] = Field(max_length=12)

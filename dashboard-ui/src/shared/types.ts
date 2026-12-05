@@ -3,7 +3,7 @@ export type WorkspaceHealth = "ready" | "missing" | "invalid";
 export type View = "overview" | "settings" | "repositories" | "agent" | "auto-delivery" | "auto-scan" | "auto-test" | "flows" | "capabilities" | "skills";
 
 export type TestLoginProfile = {
-  name: string;
+  note: string;
   username_variable: string;
   password_variable: string;
 } & ({ username?: undefined; password?: undefined; credential_id?: undefined } | {
@@ -18,7 +18,6 @@ export interface TestPlatformEnvironment {
   description: string;
   startup_command: string;
   accounts: TestLoginProfile[];
-  selected_account: string;
 }
 
 export interface TestPlatformProfile {

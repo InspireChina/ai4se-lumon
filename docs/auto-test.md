@@ -41,13 +41,17 @@ Agent 根据 Jira 验收条件、评论及可读取的 HTML 和 Excel 参考附�
 staging = ["https://staging.example.test"]
 ```
 
-本机配置可通过 `[auto_test.web]` 指定构建，使用 `environment` 明确指定非生产环境。`setup` 可引用 `LUMON_QA_` 开头的变量，在录屏前登录测试账号。所选环境的登录配置可为这些步骤提供直接保存的凭据。新配置使用 `LUMON_QA_USERNAME` 和 `LUMON_QA_PASSWORD`，从环境变量转换的配置保留原变量名称。需要核对后端提交的用例通过 `backends` 查询部署版本。版本查询必须在所选环境核准的 HTTPS origin 内，并返回与固定提交一致的完整 Git SHA。
+在 Dashboard 中为同一测试环境保存多个登录账号。用备注记录各账号的角色、权限或关联测试数据。Agent 根据备注为每个需要登录的 Web 用例选择账号。
+
+本机配置可通过 `[auto_test.web]` 指定构建，使用 `environment` 明确指定非生产环境。要使用保存的 Web 账号，请配置 `setup` 登录步骤。Lumon 在录屏前填入所选账号的凭据。新配置使用 `LUMON_QA_USERNAME` 和 `LUMON_QA_PASSWORD`，从环境变量转换的配置保留原变量名称。
+
+需要核对后端提交的用例通过 `backends` 查询部署版本。版本查询必须在所选环境核准的 HTTPS origin 内，并返回与固定提交一致的完整 Git SHA。
 
 ## 用例生成流程
 
 在 **自动化 → 自动测试 → 流程** 编辑 PlantUML 时序图。预览在 Dashboard 中随输入刷新。选择 **展开时序图** 可使用整个对话框查看细节。按 Esc 返回编辑器。保存后，下次 Auto Test 会读取当前工作区的 `lumon/flows/auto-test-case-generation.puml`。
 
-内置时序图包含六个阶段：接收需求与认领 QA、提取验收标准、验证源码并设计用例、选择构建与 QA 环境、校验并修正计划、隔离执行和发布结果。规划时提供平台仓库、默认环境和登录角色名称，不提供凭据或启动命令。
+内置时序图包含六个阶段：接收需求与认领 QA、提取验收标准、验证源码并设计用例、选择构建与 QA 环境、校验并修正计划、隔离执行和发布结果。规划器收到平台仓库、默认环境、账号编号和备注。凭据留在本机。
 
 时序图支持参与者、消息、单行和多行备注，以及 `alt`、`opt`、`loop`、`par`、`group`、`critical` 和 `break` 分组，也支持 `activate`、`deactivate` 和 `return`。选择 **恢复默认** 可恢复内置流程。Lumon 仍负责环境隔离、测试执行和 Jira 发布。
 

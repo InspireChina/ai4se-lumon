@@ -486,7 +486,11 @@ async def _attempt(
                 extension = "webm" if platform == "web" else "mp4"
                 name = f"{run.issue_key}-{run.run_id}-{case_id}-{platform}-{attempt}.{extension}"
                 targets[platform] = await stack.enter_async_context(
-                    runtime.record(platform, evidence / name)
+                    runtime.record(
+                        platform,
+                        evidence / name,
+                        login_account=case.web_login_account if platform == "web" else None,
+                    )
                 )
             for index, step in enumerate(case.steps, 1):
                 await _operate(codex, targets[step.platform], step.action, case, index)

@@ -10,7 +10,7 @@ import struct
 import subprocess
 import sys
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -26,17 +26,23 @@ from zipfile import ZipFile
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from playwright.async_api import APIResponse, Route
-from pydantic import ValidationError
+from playwright.async_api import APIResponse, Browser, Route
+from pydantic import SecretStr, ValidationError
 
 from lumon.agents.agent.config import AgentConfig, AgentConfigStore
 from lumon.auto_test import service as auto_test
 from lumon.auto_test.codex_runner import AutoTestTool, CodexTestRunner
 from lumon.auto_test.config import (
+    QA_PASSWORD_VARIABLE,
+    QA_USERNAME_VARIABLE,
+    AutoTestPlatformSettings,
     AutoTestSettings,
     IosTarget,
     Platform,
+    PlatformEnvironment,
+    PlatformProfile,
     QABackend,
+    SavedLoginProfile,
     TargetSetup,
     WebTarget,
 )
@@ -54,9 +60,9 @@ from lumon.auto_test.model import (
 )
 from lumon.auto_test.model import TestRun as RunReceipt
 from lumon.auto_test.planning import CasePlanner, PlannedTest, validate_plan
-from lumon.auto_test.platforms import planner_platform_context, saved_web_login_values
+from lumon.auto_test.platforms import planner_platform_context, web_login_setup
 from lumon.auto_test.process import owned_process
-from lumon.auto_test.runtime import Recording, forward_web_request
+from lumon.auto_test.runtime import Recording, WebBuild, forward_web_request
 from lumon.auto_test.runtime import TestRuntime as Runtime
 from lumon.auto_test.sources import Sources
 from lumon.auto_test.targets import IosChoice, WebChoice, ios_target, web_target
@@ -777,7 +783,9 @@ def test_web_request_mediation_checks_the_origin_and_every_redirect(
 
 
 @asynccontextmanager
-async def _record(self: Runtime, platform: Platform, path: Path) -> AsyncGenerator[Recording]:
+async def _record(
+    self: Runtime, platform: Platform, path: Path, *, login_account: str | None = None
+) -> AsyncGenerator[Recording]:
     try:
         yield Recording(FixtureScreen(), path, time.monotonic())
     finally:
@@ -1835,7 +1843,9 @@ def test_stop_finalizes_the_current_recording_and_cleans_owned_processes(
     children: list[asyncio.subprocess.Process] = []
 
     @asynccontextmanager
-    async def record(self: Runtime, platform: Platform, path: Path) -> AsyncGenerator[Recording]:
+    async def record(
+        self: Runtime, platform: Platform, path: Path, *, login_account: str | None = None
+    ) -> AsyncGenerator[Recording]:
         async with _record(self, platform, path) as recording:
             async with owned_process((sys.executable, "-c", "import time; time.sleep(60)")) as proc:
                 children.append(proc)
@@ -2205,8 +2215,7 @@ def test_login_profile_without_password_round_trips_and_supplies_qa_username(
                 {
                     "name": "DEV",
                     "kind": "development",
-                    "selected_account": "QA",
-                    "accounts": [{"name": "QA", "username": username}],
+                    "accounts": [{"username": username}],
                 }
             ],
         }
@@ -2217,19 +2226,21 @@ def test_login_profile_without_password_round_trips_and_supplies_qa_username(
     assert reopened == saved.json()
     account = reopened["platforms"][0]["environments"][0]["accounts"][0]
     assert account["username"] == username
+    assert account["note"] == ""
     assert account["credential_id"] is None and account["password"] is None
 
     settings = AutoTestSettings(
         platforms=dashboard.settings_store.load_test_platforms(workspace_id).platforms
     )
-    credentials = saved_web_login_values(settings, "app", "development")
     screen = FixtureScreen()
     fill = AsyncMock()
     monkeypatch.setattr(screen, "setup_step", fill)
     username_step = TargetSetup(
         action="fill", selector="#user", environment_variable=account["username_variable"]
     )
-    asyncio.run(screen.setup((username_step,), credentials=credentials))
+    target = WebTarget(repository="app", output="dist", setup=(username_step,))
+    steps, credentials = web_login_setup(settings, target, "QA-1-1-1")
+    asyncio.run(screen.setup(steps, credentials=credentials))
     fill.assert_awaited_once_with(username_step, username)
 
     password_variable = account["password_variable"]
@@ -2237,8 +2248,10 @@ def test_login_profile_without_password_round_trips_and_supplies_qa_username(
     password_step = TargetSetup(
         action="fill", selector="#password", environment_variable=password_variable
     )
+    target = target.model_copy(update={"setup": (password_step,)})
+    steps, credentials = web_login_setup(settings, target, "QA-1-1-1")
     with pytest.raises(PreflightError, match="A configured QA account value is unavailable"):
-        asyncio.run(screen.setup((password_step,), credentials=credentials))
+        asyncio.run(screen.setup(steps, credentials=credentials))
     fill.assert_awaited_once()
 
 
@@ -2253,7 +2266,7 @@ def test_saved_login_password_is_write_only_and_reused_for_qa_setup(
     path = f"/api/workspaces/{workspace_id}/auto-test/settings"
     password = "  fixture-passphrase %  "
     username = "fixture.admin"
-    account = {"name": "QA", "username": "", "password": password}
+    account = {"note": "Manage drafts", "username": "", "password": password}
     platforms = [
         {
             "name": "Portal",
@@ -2263,7 +2276,6 @@ def test_saved_login_password_is_write_only_and_reused_for_qa_setup(
                 {
                     "name": "DEV",
                     "kind": "development",
-                    "selected_account": "QA",
                     "accounts": [account],
                 }
             ],
@@ -2275,14 +2287,23 @@ def test_saved_login_password_is_write_only_and_reused_for_qa_setup(
     account["username"] = username
     saved = client.put(path, json={"platforms": platforms})
     assert saved.status_code == 200 and password not in saved.text
+    sidecar = store.path_for(workspace_id).with_name("auto-test-platforms.json")
+    legacy = json.loads(sidecar.read_text())
+    legacy_env = legacy["platforms"][0]["environments"][0]
+    legacy_account = legacy_env["accounts"][0]
+    legacy_account["name"] = legacy_account.pop("note")
+    legacy_env["selected_account"] = legacy_account["name"]
+    sidecar.write_text(json.dumps(legacy))
+
     public = client.get(path)
     assert public.json() == saved.json() and password not in public.text
     public_profiles = public.json()["platforms"]
-    public_account = public_profiles[0]["environments"][0]["accounts"][0]
+    public_env = public_profiles[0]["environments"][0]
+    public_account = public_env["accounts"][0]
     assert public_account["username"] == username and public_account["password"] is None
-    assert "source" not in public_account
+    assert public_account["note"] == "Manage drafts" and "name" not in public_account
+    assert "selected_account" not in public_env and "source" not in public_account
     assert public_account["credential_id"]
-    sidecar = store.path_for(workspace_id).with_name("auto-test-platforms.json")
     assert sidecar.stat().st_mode & 0o777 == 0o600
     assert store.raw_snapshot(workspace_id) is None
 
@@ -2293,9 +2314,6 @@ def test_saved_login_password_is_write_only_and_reused_for_qa_setup(
     )
     assert renamed.status_code == 200 and password not in renamed.text
     settings = AutoTestSettings(platforms=store.load_test_platforms(workspace_id).platforms)
-    credentials = saved_web_login_values(settings, "app", "development")
-    assert saved_web_login_values(settings, "app", "uat") == {}
-    assert saved_web_login_values(settings, "other", "development") == {}
     planner_metadata = json.dumps(planner_platform_context(settings))
     assert username not in planner_metadata and password not in planner_metadata
 
@@ -2309,8 +2327,11 @@ def test_saved_login_password_is_write_only_and_reused_for_qa_setup(
         TargetSetup(action="fill", selector="#user", environment_variable=username_variable),
         TargetSetup(action="fill", selector="#password", environment_variable=password_variable),
     )
+    target = WebTarget(repository="app", output="dist", setup=steps)
+    steps, credentials = web_login_setup(settings, target, "QA-1-1-1")
     asyncio.run(screen.setup(steps, credentials=credentials))
     assert [invocation.args[1] for invocation in fill.await_args_list] == [username, password]
+    assert "selected_account" not in sidecar.read_text()
 
     renamed_version = renamed.json()["platforms_version"]
     public_account["password"] = "fixture-replacement"
@@ -2320,6 +2341,91 @@ def test_saved_login_password_is_write_only_and_reused_for_qa_setup(
     assert rotated.status_code == 200 and rotated.json()["platforms_version"] != renamed_version
     assert public_account["password"] not in rotated.text
     assert password not in sidecar.read_text()
+
+
+def test_web_cases_use_the_planner_account_choice_in_each_fresh_session(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    service = _service(registry, workspace_id, FakeJira())
+    local = service.settings_store.load(workspace_id)
+    steps = (
+        TargetSetup(action="fill", selector="#user", environment_variable=QA_USERNAME_VARIABLE),
+        TargetSetup(action="fill", selector="#password", environment_variable=QA_PASSWORD_VARIABLE),
+    )
+    target = WebTarget(repository="app", output="dist", environment="development", setup=steps)
+    settings = local.auto_test.model_copy(update={"web": target})
+    service.settings_store.save(replace(local, auto_test=settings))
+    manager = SavedLoginProfile(
+        username="fixture.manager", password=SecretStr("fixture-1"), note="Can approve drafts"
+    )
+    viewer = SavedLoginProfile(
+        username="fixture.viewer", password=SecretStr("fixture-2"), note="Read-only access"
+    )
+    dev = PlatformEnvironment(name="DEV", kind="development", accounts=(manager, viewer))
+    uat = PlatformEnvironment(name="UAT", kind="uat", accounts=(manager,))
+    profile = PlatformProfile(
+        name="Portal", platform="web", repository="app", environments=(dev, uat)
+    )
+    service.settings_store.save_test_platforms(
+        workspace_id, AutoTestPlatformSettings(platforms=(profile,))
+    )
+    cases = tuple(
+        _case(title).model_copy(update={"web_login_account": reference})
+        for title, reference in (
+            ("Approver case", "QA-1-1-1"),
+            ("Viewer case", "QA-1-1-2"),
+            ("Guest case", None),
+            ("Account from another environment", "QA-1-2-1"),
+            ("Required role unavailable", "unavailable"),
+        )
+    )
+    reply = PlannedTest(plan=_plan(*cases), web=None, ios=None)
+    turn = AsyncMock(return_value=reply.model_dump_json())
+    monkeypatch.setattr(CodexTestRunner, "require_ready", AsyncMock())
+    monkeypatch.setattr(CodexTestRunner, "turn", turn)
+    monkeypatch.setattr(auto_test, "_operate", AsyncMock())
+
+    async def build(self: Runtime, platform: Platform, *, choice: object = None) -> str:
+        self.web = WebBuild(target, cast(Browser, Mock(spec=Browser)), "http://127.0.0.1", ())
+        return "fixture build"
+
+    logins: list[tuple[str, ...]] = []
+
+    @asynccontextmanager
+    async def recording(
+        build: WebBuild,
+        path: Path,
+        setup: tuple[TargetSetup, ...],
+        credentials: Mapping[str, str],
+    ) -> AsyncGenerator[Recording]:
+        screen = FixtureScreen()
+        fill = AsyncMock()
+        monkeypatch.setattr(screen, "setup_step", fill)
+        await screen.setup(setup, credentials=credentials)
+        logins.append(tuple(call.args[1] for call in fill.await_args_list))
+        yield Recording(screen, path, time.monotonic())
+        path.write_bytes(b"fixture recording" * 20)
+
+    monkeypatch.setattr(Runtime, "build", build)
+    monkeypatch.setattr("lumon.auto_test.runtime._web_recording", recording)
+    receipt = asyncio.run(service.poll(workspace_id))
+    assert receipt.run_id is not None
+    run = service.store(workspace_id).load(receipt.run_id)
+    assert [result.status for result in run.results] == [
+        "passed",
+        "passed",
+        "passed",
+        "blocked",
+        "blocked",
+    ]
+    assert logins == [("fixture.manager", "fixture-1"), ("fixture.viewer", "fixture-2"), ()]
+    assert turn.await_count == 1
+    prompt = turn.await_args_list[0].args[0]
+    assert "Can approve drafts" in prompt and "Read-only access" in prompt
+    assert "fixture.manager" not in prompt and "fixture-1" not in prompt
+    assert "fixture.viewer" not in prompt and "fixture-2" not in prompt
 
 
 def test_sequence_grammar_and_diagnostics() -> None:
@@ -2416,18 +2522,18 @@ def test_planner_platform_context_omits_credentials_and_commands() -> None:
         startup_command="do not run",
         accounts=(
             LoginProfile(
-                name="Tester",
+                note="Tester",
                 username_variable="LUMON_QA_USERNAME",
                 password_variable="LUMON_QA_PASSWORD",
             ),
         ),
-        selected_account="Tester",
     )
     profile = PlatformProfile(name="Web", platform="web", repository="app", environments=(env,))
     settings = AutoTestSettings(platforms=(profile,))
     context = planner_platform_context(settings)
-    assert context[0]["default_login_profile"] == "Tester"
-    assert context[0]["login_profiles"] == ["Tester"]
+    assert context[0]["environments"] == [
+        {"name": "Test", "kind": "test", "login_accounts": [{"id": "QA-1-1-1", "note": "Tester"}]}
+    ]
     assert "LUMON_QA_" not in str(context)
     assert "do not run" not in str(context)
 

@@ -184,7 +184,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
   vi.spyOn(dashboardApi, "listScans").mockResolvedValue([]);
   const adminPortal: TestPlatformProfile = {
     name: "Admin Portal", platform: "web", repository: "admin",
-    environments: [{ name: "DEV", kind: "development", description: "", startup_command: "yarn start", accounts: [], selected_account: "" }],
+    environments: [{ name: "DEV", kind: "development", description: "", startup_command: "yarn start", accounts: [] }],
   };
   let savedTestSettings: AutoTestSettings = {
     ...testSettings, platforms: [adminPortal], platforms_version: "saved-platforms",
