@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import plistlib
-import shutil
 import signal
-import socket
 import time
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -32,7 +30,8 @@ from lumon.auto_test.config import (
     WebTarget,
     https_origin,
 )
-from lumon.auto_test.drivers import IosScreen, Screen, WebScreen, origin
+from lumon.auto_test.drivers import Screen, WebScreen, origin
+from lumon.auto_test.ios_computer import IosComputerUse, IosScreen, prepare_ios_computer_use
 from lumon.auto_test.isolation import isolated_chromium, offline_build
 from lumon.auto_test.platforms import ios_environment, ios_login_setup, web_login_setup
 from lumon.auto_test.process import build_environment, command, owned_process
@@ -61,7 +60,7 @@ class IosBuild:
     profile: IosTarget
     app: Path
     udid: str
-    appium: httpx.AsyncClient
+    computer: IosComputerUse
 
 
 class TestRuntime:
@@ -140,12 +139,11 @@ class TestRuntime:
         return f"{target.repository}@{sha} · {environment} · Chromium {browser.version}"
 
     async def _build_ios(self, target: IosTarget, checkout: Path, sha: str) -> str:
-        if shutil.which("appium") is None:
-            raise PreflightError("Install Appium and its XCUITest driver on the Auto Test worker.")
         project = _inside(checkout, target.project)
         if not project.is_dir():
             raise PreflightError("The configured Xcode project is unavailable after preparation.")
         udid = await self.stack.enter_async_context(_simulator(target))
+        computer = await prepare_ios_computer_use(udid)
         products = self.directory / "derived-data"
         project_flag = "-workspace" if project.suffix == ".xcworkspace" else "-project"
         await command(
@@ -174,8 +172,7 @@ class TestRuntime:
             products, f"Build/Products/{target.configuration}-iphonesimulator/{target.app}"
         )
         version = _verify_app(app, target.bundle_id)
-        appium = await self.stack.enter_async_context(_appium())
-        self.ios = IosBuild(target, app, udid, appium)
+        self.ios = IosBuild(target, app, udid, computer)
         return f"{target.repository}@{sha} · {target.bundle_id} {version} · {target.runtime}"
 
     async def verify_backends(
@@ -311,53 +308,53 @@ async def _web_recording(
 async def _ios_recording(
     build: IosBuild, path: Path, setup: tuple[TargetSetup, ...], credentials: Mapping[str, str]
 ) -> AsyncGenerator[Recording]:
-    capabilities = {
-        "platformName": "iOS",
-        "appium:automationName": "XCUITest",
-        "appium:udid": build.udid,
-        "appium:app": str(build.app),
-        "appium:bundleId": build.profile.bundle_id,
-        "appium:fullReset": True,
-        "appium:wdaLocalPort": _local_port(),
-        "appium:newCommandTimeout": 180,
-        "appium:showXcodeLog": False,
-    }
-    response = await build.appium.post(
-        "/session", json={"capabilities": {"alwaysMatch": capabilities}}, timeout=240
+    app_pid = await _start_ios_app(build)
+    screen = IosScreen(build.computer, app_pid, path.parent)
+    await screen.setup(setup, credentials=credentials)
+    await screen.require_target()
+    async with owned_process(
+        (
+            "xcrun",
+            "simctl",
+            "io",
+            build.udid,
+            "recordVideo",
+            "--codec=h264",
+            str(path),
+        ),
+        stop_signal=signal.SIGINT,
+        environment=build_environment(),
+    ) as recorder:
+        await asyncio.sleep(1)
+        if recorder.returncode is not None:
+            raise PreflightError("The iOS screen recorder could not start.")
+        yield Recording(screen, path, time.monotonic())
+
+
+async def _start_ios_app(build: IosBuild) -> int:
+    for action in ("shutdown", "erase"):
+        await command(("xcrun", "simctl", action, build.udid), label="Reset the iOS test simulator")
+    await command(
+        ("xcrun", "simctl", "bootstatus", build.udid, "-b"),
+        label="Boot the iOS test simulator",
+        timeout=240,
     )
-    if response.is_error:
-        raise PreflightError("Appium could not start the configured iOS test app.")
-    value: object = response.json()
-    data = cast(dict[str, object], value).get("value") if isinstance(value, dict) else None
-    session = cast(dict[str, object], data).get("sessionId") if isinstance(data, dict) else None
-    if not isinstance(session, str) or not session or not session.replace("-", "").isalnum():
-        raise PreflightError("Appium did not return a valid iOS session.")
-    screen = IosScreen(build.appium, session, build.profile.bundle_id)
-    try:
-        await screen.setup(setup, credentials=credentials)
-        await screen.require_target()
-        async with owned_process(
-            (
-                "xcrun",
-                "simctl",
-                "io",
-                build.udid,
-                "recordVideo",
-                "--codec=h264",
-                str(path),
-            ),
-            stop_signal=signal.SIGINT,
-            environment=build_environment(),
-        ) as recorder:
-            await asyncio.sleep(1)
-            if recorder.returncode is not None:
-                raise PreflightError("The iOS screen recorder could not start.")
-            yield Recording(screen, path, time.monotonic())
-    finally:
-        try:
-            await build.appium.delete(f"/session/{session}", timeout=15)
-        except httpx.HTTPError:
-            pass
+    await command(
+        ("xcrun", "simctl", "install", build.udid, str(build.app)),
+        label="Install the iOS test app",
+        timeout=120,
+    )
+    output = await command(
+        ("xcrun", "simctl", "launch", build.udid, build.profile.bundle_id),
+        label="Launch the iOS test app",
+        read=True,
+        timeout=120,
+    )
+    prefix = f"{build.profile.bundle_id}: "
+    text = output.decode().strip()
+    if not text.startswith(prefix) or not text[len(prefix) :].isdigit():
+        raise PreflightError("The simulator did not return the iOS test app process.")
+    return int(text[len(prefix) :])
 
 
 @asynccontextmanager
@@ -386,33 +383,6 @@ async def _simulator(profile: IosTarget) -> AsyncGenerator[str]:
                 )
             except PreflightError:
                 continue
-
-
-@asynccontextmanager
-async def _appium() -> AsyncGenerator[httpx.AsyncClient]:
-    port = _local_port()
-    async with owned_process(
-        ("appium", "--address", "127.0.0.1", "--port", str(port), "--log-level", "error"),
-        environment=build_environment(),
-    ) as process:
-        async with httpx.AsyncClient(
-            base_url=f"http://127.0.0.1:{port}", timeout=25, trust_env=False
-        ) as client:
-            await _wait_for_appium(client, process)
-            yield client
-
-
-async def _wait_for_appium(client: httpx.AsyncClient, process: asyncio.subprocess.Process) -> None:
-    for _ in range(60):
-        if process.returncode is not None:
-            break
-        try:
-            response = await client.get("/status", timeout=0.5)
-            response.raise_for_status()
-            return
-        except httpx.HTTPError:
-            await asyncio.sleep(0.25)
-    raise PreflightError("Appium did not become ready on its local port.")
 
 
 class _WebHandler(SimpleHTTPRequestHandler):
@@ -476,9 +446,3 @@ def _verify_app(app: Path, bundle_id: str) -> str:
     ):
         raise PreflightError("The built app does not match the configured simulator bundle.")
     return f"{info.get('CFBundleShortVersionString', '?')} ({info.get('CFBundleVersion', '?')})"
-
-
-def _local_port() -> int:
-    with socket.socket() as server:
-        server.bind(("127.0.0.1", 0))
-        return int(server.getsockname()[1])

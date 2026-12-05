@@ -25,7 +25,7 @@ Dashboard 将平台设置保存到当前 Workspace 的本机配置。执行器�
 1. 在运行 Lumon 的账号下登录 TWG，确认可以查询 Jira、读取卡片与评论、添加附件及创建和编辑自己的评论。
 2. 启动 Docker，提前拉取与 Lumon 的 Playwright 主版本和次版本匹配的 `mcr.microsoft.com/playwright:v<主版本>.<次版本>.0-noble` 镜像。测试启动时读取本机镜像。
 3. 安装 Codex CLI。Auto Test 使用 Agent 已登录的 Codex 配置。如需登录，在本机运行 `lumon agent codex-login`。
-4. 测试 iOS 时，准备 Xcode、可用的 iPhone 模拟器、Appium 和 XCUITest 驱动。
+4. 测试 iOS 时，准备 Xcode、可用的 iPhone 模拟器、Node.js 和 npx。Lumon 使用 XcodeBuildMCP 的 iOS 电脑操作工具，首次运行可能需要通过 npx 下载固定版本。
 
 ## 确认环境后运行
 
@@ -33,7 +33,7 @@ Agent 根据 Jira 验收条件、评论及可读取的 HTML 和 Excel 参考附�
 
 - Web 在临时副本中离线构建，需要预先缓存工具链和依赖。macOS 使用系统沙盒，Linux 需要支持独立网络命名空间。现有静态页面可以作为本机测试或开发目标。
 - Chromium 在禁用网络的容器中运行。Lumon 只转发到本轮静态页面和所选环境已核准 origin 的 HTTP 请求。请求或重定向超出范围时会阻塞该用例。需要 WebSocket 的用例也会阻塞。
-- iOS 使用 Xcode 构建应用，并使用 Appium 驱动新建的 iPhone 模拟器。iOS 构建步骤和模拟器使用本机网络。
+- iOS 使用 Xcode 构建应用。Agent 使用 iOS 电脑操作工具控制新建的 iPhone 模拟器。iOS 构建步骤和模拟器使用本机网络。
 
 维护者在本机配置的 `[auto_test.qa_environments]` 下按环境核准外部服务的 HTTPS origin。填写前须确认服务属于该非生产环境。同一 origin 只属于一个环境。旧版 `qa_origins` 需移到对应环境后才会生效。缺少核准地址时，`staging` 和 `uat` 会阻塞，`test` 和 `development` 可运行纯本机用例。
 
@@ -45,6 +45,8 @@ staging = ["https://staging.example.test"]
 在 Dashboard 中为同一测试环境保存多个登录账号。用备注记录各账号的角色、权限或关联测试数据。Agent 根据备注为每个需要登录的 Web 或 iOS 用例选择账号。
 
 本机配置可通过 `[auto_test.web]` 指定构建，使用 `environment` 明确指定非生产环境。要使用保存的账号，请在对应的 Web 或 iOS 目标中配置 `setup` 登录步骤。Lumon 在录屏前填入所选账号的凭据。新配置使用 `LUMON_QA_USERNAME` 和 `LUMON_QA_PASSWORD`，从环境变量转换的配置保留原变量名称。
+
+iOS 登录步骤通过模拟器键盘输入账号，当前支持美式键盘字符。凭据通过标准输入传给输入工具，不使用系统剪贴板。
 
 需要核对后端提交的用例通过 `backends` 查询部署版本。版本查询必须在所选环境核准的 HTTPS origin 内，并返回与固定提交一致的完整 Git SHA。
 

@@ -55,12 +55,13 @@ class CodexTestRunner:
     async def turn(
         self,
         prompt: str,
-        tool: AutoTestTool,
+        tool: AutoTestTool | None,
         output_schema: dict[str, object],
         *,
         instructions: str,
         timeout: float,
         screenshot: bytes | None = None,
+        computer_use: dict[str, object] | None = None,
     ) -> str:
         rpc = CodexRpc(allow_tool_calls=True)
         with TemporaryDirectory(prefix="lumon-auto-test-codex-") as directory:
@@ -73,7 +74,9 @@ class CodexTestRunner:
             try:
                 async with asyncio.timeout(timeout):
                     await rpc.start(self.cli.binary, scratch, self.cli.environment, config=_CONFIG)
-                    thread_id = await self._start_thread(rpc, scratch, tool, instructions)
+                    thread_id = await self._start_thread(
+                        rpc, scratch, tool, instructions, computer_use
+                    )
                     started = await rpc.request(
                         "turn/start",
                         {
@@ -97,7 +100,12 @@ class CodexTestRunner:
                 await rpc.close()
 
     async def _start_thread(
-        self, rpc: CodexRpc, scratch: Path, tool: AutoTestTool, instructions: str
+        self,
+        rpc: CodexRpc,
+        scratch: Path,
+        tool: AutoTestTool | None,
+        instructions: str,
+        computer_use: dict[str, object] | None,
     ) -> str:
         await rpc.request(
             "initialize",
@@ -113,6 +121,21 @@ class CodexTestRunner:
             raise CodexRpcError()
         # Codex merges config tables, so each inherited server must be disabled by name.
         servers = _fields(config.get("mcp_servers"))
+        selected_servers: dict[str, object] = {name: {"enabled": False} for name in servers}
+        if computer_use is not None:
+            selected_servers["lumon_ios_computer_use"] = computer_use
+        dynamic_tools = (
+            [
+                {
+                    "type": "function",
+                    "name": tool.name,
+                    "description": tool.description,
+                    "inputSchema": tool.input_schema,
+                }
+            ]
+            if tool is not None
+            else []
+        )
         started = await rpc.request(
             "thread/start",
             {
@@ -121,17 +144,10 @@ class CodexTestRunner:
                 "approvalPolicy": "never",
                 "sandbox": "read-only",
                 "developerInstructions": instructions,
-                "config": {"mcp_servers": {name: {"enabled": False} for name in servers}},
+                "config": {"mcp_servers": selected_servers},
                 "environments": [],
                 "ephemeral": True,
-                "dynamicTools": [
-                    {
-                        "type": "function",
-                        "name": tool.name,
-                        "description": tool.description,
-                        "inputSchema": tool.input_schema,
-                    }
-                ],
+                "dynamicTools": dynamic_tools,
             },
         )
         return _id(started.get("thread"))
@@ -151,7 +167,9 @@ def agent_test_runner(config: AgentConfig, codex_home: Path) -> CodexTestRunner:
     )
 
 
-async def _finish_turn(rpc: CodexRpc, thread_id: str, turn_id: str, tool: AutoTestTool) -> str:
+async def _finish_turn(
+    rpc: CodexRpc, thread_id: str, turn_id: str, tool: AutoTestTool | None
+) -> str:
     calls: set[str] = set()
     final_text = ""
     while True:
@@ -161,6 +179,8 @@ async def _finish_turn(rpc: CodexRpc, thread_id: str, turn_id: str, tool: AutoTe
             raise CodexRpcError()
         params = _fields(message.get("params"))
         if method == "item/tool/call":
+            if tool is None:
+                raise PreflightError("Codex sent an unexpected Auto Test tool request.")
             await _handle_call(rpc, message.get("id"), params, thread_id, turn_id, tool, calls)
             continue
         if params.get("threadId") != thread_id:

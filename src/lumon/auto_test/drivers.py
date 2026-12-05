@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import os
 import struct
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from typing import Literal, cast
+from typing import Literal
 from urllib.parse import urlsplit
 
-import httpx
 from playwright.async_api import Page
 from pydantic import Field, StrictInt
 
@@ -39,7 +37,6 @@ _KEYS = {
     "LEFT": "ArrowLeft",
     "RIGHT": "ArrowRight",
 }
-_ELEMENT = "element-6066-11e4-a52e-4f735466cecf"
 
 
 class ScreenPoint(Record):
@@ -239,155 +236,6 @@ class WebScreen(Screen):
             await locator.click(timeout=15000)
         else:
             await locator.wait_for(state="visible", timeout=15000)
-
-
-class IosScreen(Screen):
-    def __init__(self, client: httpx.AsyncClient, session: str, bundle_id: str) -> None:
-        super().__init__()
-        self.client = client
-        self.session = session
-        self.bundle_id = bundle_id
-
-    async def request(self, method: str, path: str, body: object = None) -> object:
-        response = await self.client.request(method, f"/session/{self.session}{path}", json=body)
-        if response.is_error:
-            raise PreflightError("Appium could not complete the iOS UI operation.")
-        return _mapping(response.json()).get("value")
-
-    async def require_target(self) -> None:
-        app = await self.request(
-            "POST", "/execute/sync", {"script": "mobile: activeAppInfo", "args": []}
-        )
-        if _mapping(app).get("bundleId") != self.bundle_id:
-            raise PreflightError("The configured iOS QA app is no longer in the foreground.")
-
-    async def capture(self) -> bytes:
-        image = await self.request("GET", "/screenshot")
-        if not isinstance(image, str):
-            raise PreflightError("Appium returned an invalid screenshot.")
-        return base64.b64decode(image, validate=True)
-
-    async def apply(self, action: UiAction) -> None:
-        if action.type in {"click", "double_click", "drag", "scroll"}:
-            await self._touch(action)
-        elif action.type == "type":
-            active = _element_id(await self.request("GET", "/element/active"))
-            await self._send_keys(active, _typed_value(action.text))
-        elif action.type == "keypress":
-            key = _key(action.keys)
-            escaped = {"Enter": "\ue007", "Backspace": "\ue003", "Tab": "\ue004"}.get(key)
-            if escaped is None:
-                raise PreflightError("This key is unavailable on the iOS test keyboard.")
-            active = _element_id(await self.request("GET", "/element/active"))
-            await self._send_keys(active, escaped)
-        elif action.type == "move":
-            raise PreflightError("Hover input is unavailable on the iOS simulator.")
-        else:
-            await _wait()
-
-    async def _touch(self, action: UiAction) -> None:
-        rect = _mapping(await self.request("GET", "/window/rect"))
-        width, height = rect.get("width"), rect.get("height")
-        if not isinstance(width, int) or not isinstance(height, int) or min(width, height) <= 0:
-            raise PreflightError("Appium returned an invalid viewport.")
-        bounds = width, height
-        if action.type == "drag":
-            points = [self.point(point.x, point.y, bounds) for point in action.path]
-        elif action.type == "click" or action.type == "double_click" or action.type == "scroll":
-            points = [self.point(action.x, action.y, bounds)]
-            if action.type == "scroll":
-                x, y = points[0]
-                points.append(
-                    (
-                        max(0, min(width - 1, x - action.scroll_x)),
-                        max(0, min(height - 1, y - action.scroll_y)),
-                    )
-                )
-        else:
-            raise PreflightError("The iOS driver received an unsupported touch action.")
-        x, y = points[0]
-        actions: list[dict[str, object]] = [
-            {"type": "pointerMove", "duration": 0, "x": x, "y": y},
-            {"type": "pointerDown", "button": 0},
-            {"type": "pause", "duration": 70},
-        ]
-        actions.extend(
-            {"type": "pointerMove", "duration": 140, "x": x, "y": y} for x, y in points[1:]
-        )
-        actions.append({"type": "pointerUp", "button": 0})
-        if action.type == "double_click":
-            actions.extend(
-                (
-                    {"type": "pause", "duration": 70},
-                    {"type": "pointerDown", "button": 0},
-                    {"type": "pointerUp", "button": 0},
-                )
-            )
-        await self.request(
-            "POST",
-            "/actions",
-            {
-                "actions": [
-                    {
-                        "type": "pointer",
-                        "id": "finger",
-                        "parameters": {"pointerType": "touch"},
-                        "actions": actions,
-                    }
-                ]
-            },
-        )
-
-    async def element(self, selector: str, *, read_text: bool) -> tuple[bool, str]:
-        element = await self._find(selector)
-        if element is None:
-            return False, ""
-        visible = await self.request("GET", f"/element/{element}/displayed") is True
-        value = (
-            await self.request("GET", f"/element/{element}/text") if read_text and visible else ""
-        )
-        return visible, value.strip() if isinstance(value, str) else ""
-
-    async def _find(self, selector: str) -> str | None:
-        found = await self.request(
-            "POST", "/elements", {"using": "accessibility id", "value": selector}
-        )
-        if not isinstance(found, list):
-            raise PreflightError("Appium did not return a valid element list.")
-        elements = cast(list[object], found)
-        if len(elements) > 1:
-            raise PreflightError("The iOS assertion selector matches more than one element.")
-        return _element_id(elements[0]) if elements else None
-
-    async def setup_step(self, step: TargetSetup, value: str) -> None:
-        async with asyncio.timeout(15):
-            element = await self._find(step.selector)
-            while element is None:
-                await asyncio.sleep(0.25)
-                element = await self._find(step.selector)
-        if step.action == "click":
-            await self.request("POST", f"/element/{element}/click", {})
-        elif step.action == "fill":
-            await self.request("POST", f"/element/{element}/clear", {})
-            await self._send_keys(element, value)
-
-    async def _send_keys(self, element: str, value: str) -> None:
-        await self.request(
-            "POST", f"/element/{element}/value", {"text": value, "value": list(value)}
-        )
-
-
-def _mapping(value: object) -> dict[str, object]:
-    if not isinstance(value, dict):
-        raise PreflightError("The iOS driver returned invalid Appium data.")
-    return cast(dict[str, object], value)
-
-
-def _element_id(value: object) -> str:
-    element = _mapping(value).get(_ELEMENT)
-    if not isinstance(element, str) or not element or not element.replace("-", "").isalnum():
-        raise PreflightError("The iOS driver returned an invalid element identifier.")
-    return element
 
 
 def _typed_value(text: str) -> str:

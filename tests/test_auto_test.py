@@ -6,7 +6,6 @@ import asyncio
 import base64
 import json
 import re
-import struct
 import subprocess
 import sys
 import time
@@ -46,7 +45,8 @@ from lumon.auto_test.config import (
     TargetSetup,
     WebTarget,
 )
-from lumon.auto_test.drivers import IosScreen, PointerAction, Screen, UiAction
+from lumon.auto_test.drivers import PointerAction, Screen, UiAction
+from lumon.auto_test.ios_computer import IosComputerUse, IosScreen, prepare_ios_computer_use
 from lumon.auto_test.jira import JiraError, JiraIssue, allow_status_retest
 from lumon.auto_test.jira import TestJira as Jira
 from lumon.auto_test.model import (
@@ -72,6 +72,7 @@ from lumon.auto_test.runtime import (
     Recording,
     WebBuild,
     _simulator,  # pyright: ignore[reportPrivateUsage]
+    _start_ios_app,  # pyright: ignore[reportPrivateUsage]
     forward_web_request,
 )
 from lumon.auto_test.runtime import TestRuntime as Runtime
@@ -690,7 +691,7 @@ def test_ios_build_and_record_use_the_configured_simulator(
     asyncio.run(run())
 
 
-def test_ios_simulator_passes_uppercase_udid_to_appium_and_cleans_up(
+def test_ios_simulator_passes_uppercase_udid_to_computer_use_and_cleans_up(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     target = _settings().ios
@@ -1020,6 +1021,7 @@ def test_business_gap_does_not_stop_a_supported_case_or_publish_a_question(
         instructions: str,
         timeout: float,
         screenshot: bytes | None = None,
+        computer_use: dict[str, object] | None = None,
     ) -> str:
         if tool.name == "source_context":
             assert jira.status == "IN QA"
@@ -2158,41 +2160,171 @@ def test_dashboard_workflow_saves_a_sequence_and_uses_it_for_planning(
     assert "Legacy guidance for case planning." in legacy.read_text(encoding="utf-8")
 
 
-def test_ios_assertion_and_pixel_mapping_use_the_appium_session() -> None:
-    command_log: list[tuple[str, object]] = []
-    png = b"\x89PNG\r\n\x1a\n" + bytes(8) + struct.pack(">II", 900, 1800)
-    response_values: dict[str, object] = {
-        "/execute/sync": {"bundleId": "com.example.fixture"},
-        "/screenshot": base64.b64encode(png).decode(),
-        "/window/rect": {"width": 300, "height": 600},
-        "/elements": [{"element-6066-11e4-a52e-4f735466cecf": "status-id"}],
-        "/element/status-id/displayed": True,
-        "/element/status-id/text": "Saved",
+def test_ios_computer_use_checks_the_owned_app_and_exact_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root: dict[str, object] = {
+        "pid": 123,
+        "frame": {"x": 0, "y": 0, "width": 400, "height": 800},
+        "children": [
+            {
+                "AXUniqueId": "draft-status",
+                "AXLabel": "Saved",
+                "frame": {"width": 100, "height": 40},
+            }
+        ],
     }
+    commands: list[tuple[str, ...]] = []
 
-    def respond(request: httpx.Request) -> httpx.Response:
-        path = request.url.path.removeprefix("/session/fixture")
-        payload: object = json.loads(request.content) if request.content else None
-        command_log.append((path, payload))
-        return httpx.Response(200, json={"value": response_values.get(path)})
+    async def fake_command(arguments: tuple[str, ...], **options: object) -> bytes:
+        commands.append(arguments)
+        if "describe-ui" in arguments:
+            return json.dumps([root]).encode()
+        if "screenshot" in arguments:
+            Path(arguments[-1]).write_bytes(_PNG)
+        return b""
+
+    monkeypatch.setattr("lumon.auto_test.ios_computer.command", fake_command)
+    computer = IosComputerUse(tmp_path / "xcodebuildmcp", tmp_path / "axe", "fixture-device")
+    screen = IosScreen(computer, 123, tmp_path)
+    check = _case("Save draft", "ios", selector="draft-status").checks[0]
 
     async def run() -> None:
-        async with httpx.AsyncClient(
-            base_url="http://127.0.0.1:11000", transport=httpx.MockTransport(respond)
-        ) as client:
-            screen = IosScreen(client, "fixture", "com.example.fixture")
-            await screen.screenshot()
-            await screen.perform(PointerAction(type="click", x=450, y=1200))
-            check = _case("Save draft", "ios", selector="draft-status").checks[0]
-            assert await screen.observe(check) == (True, True, "Saved")
-            response_values["/execute/sync"] = {"bundleId": "other.app"}
-            with pytest.raises(PreflightError, match="foreground"):
-                await screen.perform(PointerAction(type="click", x=450, y=1200))
+        assert await screen.observe(check) == (True, True, "Saved")
+        label_check = check.model_copy(update={"selector": "Saved"})
+        assert await screen.observe(label_check) == (True, True, "Saved")
+        await screen.setup((TargetSetup(action="click", selector="Saved"),))
+        assert any("--label" in argv for argv in commands)
+        assert await screen.screenshot() == _PNG
+        children = cast(list[object], root["children"])
+        children.append(children[0])
+        with pytest.raises(PreflightError, match="more than one element"):
+            await screen.observe(check)
+        children.pop()
+        root["frame"] = {}
+        with pytest.raises(PreflightError, match="invalid bounds"):
+            await screen.observe(check)
+        root["frame"] = {"x": 0, "y": 0, "width": 400, "height": 800}
+        root["pid"] = 456
+        with pytest.raises(PreflightError, match="foreground"):
+            await screen.observe(check)
 
     asyncio.run(run())
-    actions = [payload for path, payload in command_log if path == "/actions"]
-    assert len(actions) == 1
-    assert '"x": 150, "y": 400' in json.dumps(actions[0])
+
+
+def test_ios_computer_use_prepares_a_pinned_tool_and_scopes_the_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    package = tmp_path / "xcodebuildmcp"
+    (package / "build").mkdir(parents=True)
+    (package / "bundled").mkdir()
+    executable = package / "build" / "cli.js"
+    executable.touch()
+    (package / "bundled" / "axe").touch()
+    (package / "package.json").write_text('{"name":"xcodebuildmcp","version":"2.7.0"}')
+    call = AsyncMock(return_value=str(executable).encode())
+
+    def find_npx(name: str) -> str:
+        assert name == "npx"
+        return "/usr/bin/npx"
+
+    monkeypatch.setattr("lumon.auto_test.ios_computer.shutil.which", find_npx)
+    monkeypatch.setattr("lumon.auto_test.ios_computer.command", call)
+
+    computer = asyncio.run(prepare_ios_computer_use("fixture-device"))
+    assert computer.axe == package / "bundled" / "axe"
+    assert call.await_args is not None
+    assert "--package=xcodebuildmcp@2.7.0" in call.await_args.args[0]
+    server = computer.server_config()
+    assert server["env"] == {
+        "XCODEBUILDMCP_SIMULATOR_ID": "fixture-device",
+        "XCODEBUILDMCP_ENABLED_WORKFLOWS": "ui-automation",
+        "XCODEBUILDMCP_SENTRY_DISABLED": "true",
+    }
+    assert "session_set_defaults" not in cast(list[str], server["enabled_tools"])
+
+
+def test_ios_account_setup_sends_values_only_through_stdin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    received = tmp_path / "input"
+    arguments = tmp_path / "arguments"
+    axe = tmp_path / "fake-axe"
+    axe.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        f"Path({str(received)!r}).write_bytes(sys.stdin.buffer.read())\n"
+        f"Path({str(arguments)!r}).write_text(repr(sys.argv))\n"
+    )
+    axe.chmod(0o700)
+    commands: list[tuple[str, ...]] = []
+    root = {
+        "pid": 123,
+        "frame": {"x": 0, "y": 0, "width": 400, "height": 800},
+        "children": [
+            {"AXUniqueId": "username", "frame": {"x": 0, "y": 0, "width": 100, "height": 40}}
+        ],
+    }
+
+    async def fake_command(argv: tuple[str, ...], **options: object) -> bytes:
+        commands.append(argv)
+        return json.dumps([root]).encode() if "describe-ui" in argv else b""
+
+    monkeypatch.setattr("lumon.auto_test.ios_computer.command", fake_command)
+    screen = IosScreen(IosComputerUse(tmp_path / "mcp", axe, "fixture-device"), 123, tmp_path)
+    step = TargetSetup(action="fill", selector="username", environment_variable="LUMON_QA_USERNAME")
+    fake_account = "fixture-account"
+    asyncio.run(screen.setup((step,), credentials={"LUMON_QA_USERNAME": fake_account}))
+    assert received.read_text() == fake_account
+    assert fake_account not in arguments.read_text()
+    assert all(fake_account not in arg for argv in commands for arg in argv)
+    assert "--stdin" in arguments.read_text()
+    with pytest.raises(PreflightError, match="US keyboard"):
+        asyncio.run(screen.setup((step,), credentials={"LUMON_QA_USERNAME": "测试"}))
+
+
+def test_ios_test_app_starts_on_a_fresh_owned_simulator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = _settings().ios
+    assert target is not None
+    computer = IosComputerUse(tmp_path / "mcp", tmp_path / "axe", "fixture-device")
+    build = IosBuild(target, tmp_path / "Fixture.app", "fixture-device", computer)
+    commands: list[tuple[str, ...]] = []
+
+    async def fake_command(argv: tuple[str, ...], **options: object) -> bytes:
+        commands.append(argv)
+        return f"{target.bundle_id}: 123".encode() if "launch" in argv else b""
+
+    monkeypatch.setattr("lumon.auto_test.runtime.command", fake_command)
+    assert asyncio.run(_start_ios_app(build)) == 123
+    assert [argv[2] for argv in commands] == [
+        "shutdown",
+        "erase",
+        "bootstatus",
+        "install",
+        "launch",
+    ]
+    assert all("fixture-device" in argv for argv in commands)
+
+
+def test_ios_step_uses_the_scoped_computer_use_skill(tmp_path: Path) -> None:
+    computer = IosComputerUse(tmp_path / "xcodebuildmcp", tmp_path / "axe", "fixture-device")
+    screen = IosScreen(computer, 123, tmp_path)
+    screen.screenshot = AsyncMock(return_value=_PNG)
+    recording = Recording(screen, tmp_path / "fixture.mp4", time.monotonic())
+    runner = Mock(spec=CodexTestRunner)
+    runner.turn = AsyncMock(return_value='{"status":"performed"}')
+
+    asyncio.run(auto_test._operate(runner, recording, "Tap the button"))  # pyright: ignore[reportPrivateUsage]
+    arguments = runner.turn.await_args
+    assert arguments.args[1] is None
+    server = arguments.kwargs["computer_use"]
+    assert server["env"]["XCODEBUILDMCP_SIMULATOR_ID"] == "fixture-device"
+    assert "touch" in server["enabled_tools"]
+    assert "session_set_defaults" not in server["enabled_tools"]
+    assert "computer-use skill" in arguments.kwargs["instructions"]
 
 
 def test_dashboard_groups_jira_issues_before_limiting_history(

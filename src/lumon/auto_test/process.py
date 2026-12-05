@@ -52,6 +52,7 @@ async def owned_process(
     *,
     cwd: Path | None = None,
     read: bool = False,
+    write: bool = False,
     stop_signal: signal.Signals = signal.SIGTERM,
     environment: Mapping[str, str] | None = None,
 ) -> AsyncGenerator[asyncio.subprocess.Process]:
@@ -61,7 +62,7 @@ async def owned_process(
             cwd=cwd,
             env=environment,
             start_new_session=True,
-            stdin=asyncio.subprocess.DEVNULL,
+            stdin=asyncio.subprocess.PIPE if write else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE if read else asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
