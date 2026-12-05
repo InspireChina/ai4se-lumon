@@ -92,7 +92,7 @@ function LoginProfileFields({ environment, labels: l, compact = false, onChange 
             onChange={e => editAccount(index, { ...account, username: e.target.value })} />
         </label>
         <label><span>{l.loginPassword}</span>
-          <input className="text-input" type="password" required={account.username !== undefined && !account.credential_id} maxLength={4096}
+          <input className="text-input" type="password" maxLength={4096}
             autoComplete="new-password" placeholder={account.credential_id ? l.savedPassword : undefined}
             value={account.password ?? ""} onChange={e => editAccount(index, {
               ...account, username: account.username ?? "", password: e.target.value || null,
@@ -159,7 +159,7 @@ export function PlatformEditor({ initial, mode, labels: l, names, repositories, 
   function save(): void {
     const environments = profile.environments;
     const incompleteAccount = (account: TestLoginProfile) => !account.name.trim()
-      || (account.username !== undefined && (!account.username.trim() || (!account.password && !account.credential_id)));
+      || (account.username !== undefined && !account.username.trim());
     if (!profile.name.trim() || environments.some(env => !env.name.trim() || env.accounts.some(incompleteAccount))) {
       setError(l.required);
       return;

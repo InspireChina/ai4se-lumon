@@ -113,9 +113,9 @@ def saved_web_login_values(
         return {}
     if len(selected) > 1:
         raise PreflightError("More than one login profile is selected for this Web environment.")
-    if saved.password is None:
-        raise PreflightError("The selected login profile requires a saved password.")
+    # An empty value prevents falling back to an environment password for this profile.
+    password = saved.password.get_secret_value() if saved.password is not None else ""
     return {
         saved.username_variable: saved.username,
-        saved.password_variable: saved.password.get_secret_value(),
+        saved.password_variable: password,
     }

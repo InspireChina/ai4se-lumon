@@ -7,7 +7,7 @@ import { newEnvironment } from "./PlatformEditor";
 
 afterEach(() => vi.unstubAllGlobals());
 
-it("opens task-specific dialogs and preserves existing environments when saving login profiles", async () => {
+it("preserves existing environments when saving a login with only a username", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const node = document.createElement("div");
   document.body.append(node);
@@ -57,7 +57,9 @@ it("opens task-specific dialogs and preserves existing environments when saving 
     expect(dialog().textContent).toContain("No login profiles");
     await act(async () => button(dialog(), "Add profile").click());
     expect(dialog().querySelectorAll("select")).toHaveLength(1);
-    expect(dialog().querySelector<HTMLInputElement>('input[type="password"]')?.required).toBe(true);
+    const password = dialog().querySelector<HTMLInputElement>('input[type="password"]')!;
+    expect(password.required).toBe(false);
+    expect(password.labels?.[0]?.textContent).toBe("Password (optional)");
     const newProfileName = dialog().querySelector<HTMLInputElement>("input[maxlength='80']");
     expect(newProfileName).toBe(document.activeElement);
     await act(async () => button(dialog(), "Cancel").click());
@@ -87,13 +89,11 @@ it("opens task-specific dialogs and preserves existing environments when saving 
     const username = dialog().querySelector<HTMLInputElement>('input[autocomplete="off"]')!;
     await act(async () => edit(username, "qa.tester"));
     expect(username.checkValidity()).toBe(true);
-    expect(dialog().querySelector("form")?.checkValidity()).toBe(false);
-    await act(async () => edit(dialog().querySelector<HTMLInputElement>('input[type="password"]')!, "example-password"));
     expect(dialog().querySelector("form")?.checkValidity()).toBe(true);
-    await act(async () => dialog().querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    await act(async () => button(dialog(), "Save").click());
     expect(onSave).toHaveBeenLastCalledWith([
       { name: "Portal", platform: "web", repository: "admin", environments: [
-        { ...dev, accounts: [{ name: "QA", username: "qa.tester", password: "example-password",
+        { ...dev, accounts: [{ name: "QA", username: "qa.tester",
           username_variable: "LUMON_QA_DEV_USER", password_variable: "LUMON_QA_DEV_PASSWORD" }] },
         environments[1],
       ] },

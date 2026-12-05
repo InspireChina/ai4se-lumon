@@ -2187,6 +2187,61 @@ def test_jira_status_settings_round_trip_and_reject_overlapping_targets(
     assert client.get(path).json() == saved.json()
 
 
+def test_login_profile_without_password_round_trips_and_supplies_qa_username(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    dashboard = DashboardService(registry=registry, state_root=registry.layout.root)
+    client = TestClient(create_app(dashboard))
+    path = f"/api/workspaces/{workspace_id}/auto-test/settings"
+    username = "fixture.admin"
+    platforms = [
+        {
+            "name": "Portal",
+            "platform": "web",
+            "repository": "app",
+            "environments": [
+                {
+                    "name": "DEV",
+                    "kind": "development",
+                    "selected_account": "QA",
+                    "accounts": [{"name": "QA", "username": username}],
+                }
+            ],
+        }
+    ]
+    saved = client.put(path, json={"platforms": platforms})
+    assert saved.status_code == 200
+    reopened = client.get(path).json()
+    assert reopened == saved.json()
+    account = reopened["platforms"][0]["environments"][0]["accounts"][0]
+    assert account["username"] == username
+    assert account["credential_id"] is None and account["password"] is None
+
+    settings = AutoTestSettings(
+        platforms=dashboard.settings_store.load_test_platforms(workspace_id).platforms
+    )
+    credentials = saved_web_login_values(settings, "app", "development")
+    screen = FixtureScreen()
+    fill = AsyncMock()
+    monkeypatch.setattr(screen, "setup_step", fill)
+    username_step = TargetSetup(
+        action="fill", selector="#user", environment_variable=account["username_variable"]
+    )
+    asyncio.run(screen.setup((username_step,), credentials=credentials))
+    fill.assert_awaited_once_with(username_step, username)
+
+    password_variable = account["password_variable"]
+    monkeypatch.setenv(password_variable, "fixture-environment-value")
+    password_step = TargetSetup(
+        action="fill", selector="#password", environment_variable=password_variable
+    )
+    with pytest.raises(PreflightError, match="A configured QA account value is unavailable"):
+        asyncio.run(screen.setup((password_step,), credentials=credentials))
+    fill.assert_awaited_once()
+
+
 def test_saved_login_password_is_write_only_and_reused_for_qa_setup(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
     monkeypatch: pytest.MonkeyPatch,

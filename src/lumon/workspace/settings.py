@@ -294,9 +294,11 @@ def _with_saved_password(account: LoginProfile, saved: Mapping[UUID, SecretStr])
         return account
     if account.password is not None:
         return account.model_copy(update={"credential_id": uuid4()})
-    password = saved.get(account.credential_id) if account.credential_id is not None else None
+    if account.credential_id is None:
+        return account
+    password = saved.get(account.credential_id)
     if password is None:
-        raise InvalidInputError("Enter a password for the login profile.")
+        raise InvalidInputError("The saved password is unavailable. Enter it again.")
     return account.model_copy(update={"password": password})
 
 
