@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -27,7 +27,6 @@ from lumon.agents.agent.model import (
     ProgressPhase,
     RecalledMessage,
 )
-from lumon.agents.agent.reference_context import ReferenceContext
 from lumon.agents.agent.runner import (
     AgentEventCallback,
     AgentRunner,
@@ -36,6 +35,7 @@ from lumon.agents.agent.runner import (
 )
 from lumon.agents.agent.service import AgentService
 from lumon.agents.agent.session_store import AgentSessionStore
+from lumon.capabilities.catalog import CapabilityCatalog
 from lumon.errors import AgentRuntimeError
 from lumon.observability import (
     AgentTrace,
@@ -58,9 +58,9 @@ class FakeRunner:
         self.agent_session_ids: list[str | None] = []
         self.images: list[tuple[Path, ...]] = []
         self.next_flow_id: str | None = None
-        self.next_result: AgentResult | None = None
         self.next_final_text = "Workspace 已检查"
         self.next_events: tuple[AgentEvent, ...] = ()
+        self.next_result: AgentResult | None = None
         self.provider = "test-agent"
         self.display_name = "Test Agent"
         self.executable = "test-agent"
@@ -96,7 +96,9 @@ class FakeRunner:
                     message="Test Agent 正在检查 Workspace 文件…",
                 )
             )
-        return self.next_result or AgentResult(
+        if self.next_result is not None:
+            return self.next_result
+        return AgentResult(
             status="succeeded",
             final_text=self.next_final_text,
             agent_session_id="provider-session-1",
@@ -371,6 +373,13 @@ class RecordingTelemetry:
         self.shutdown_calls += 1
 
 
+def _create_test_capability(workspace: Path) -> None:
+    CapabilityCatalog(workspace).create(
+        '---\nid = "test-capability"\nname = "Test capability"\nenabled = true\n'
+        'brief = "Read the test capability."\n---\n\n# Full capability instructions\n'
+    )
+
+
 def test_service_persists_and_deduplicates_message(tmp_path: Path) -> None:
     state_root = tmp_path / "state"
     workspace = tmp_path / "workspace"
@@ -388,6 +397,7 @@ def test_service_persists_and_deduplicates_message(tmp_path: Path) -> None:
         "# Test case generation\n",
         encoding="utf-8",
     )
+    _create_test_capability(workspace)
     workspace_id = WorkspaceRegistry(state_root).list()[0].workspace_id
     config = AgentConfig(
         enabled=True,
@@ -497,9 +507,15 @@ def test_service_persists_and_deduplicates_message(tmp_path: Path) -> None:
     assert runner.agent_session_ids == [None, "provider-session-1"]
     assert runner.images[0][0].name == "img-1.png"
     assert not runner.images[0][0].exists()
-    assert "<lumon-flow-context>" not in runner.prompts[1]
-    assert "<lumon-capability-context>" not in runner.prompts[1]
-    assert "test-case-generation" in runner.prompts[0]
+    assert "<conversation-history>" not in runner.prompts[0]
+    assert runner.prompts[0].count("<feishu-card-context>") == 1
+    assert "id: test-case-generation" in runner.prompts[0]
+    assert "id: test-case-generation" in runner.prompts[1]
+    assert "id: test-capability" in runner.prompts[1]
+    assert "<lumon-flow>" in runner.prompts[1]
+    assert "请重新读取 AGENTS.md" in runner.prompts[1]
+    assert "`lark-cli mail +thread`" in runner.prompts[0]
+    assert "`lark-cli mail +thread`" not in runner.prompts[1]
     assert "<lumon-channel-context>" in runner.prompts[0]
     assert "chat_id: oc-1" in runner.prompts[0]
     assert "source_message_id: om-1" in runner.prompts[0]
@@ -1205,10 +1221,8 @@ def test_startup_history_deduplicates_live_delivery_and_recovers_pending_work(
     assert channel.fetched == ([missed.event_id] if history_succeeds else [])
     expected = [pending.message_id]
     if history_outcome != "timeout":
-        assert store.event_status(missed.event_id) == "succeeded"
         expected.append(missed.message_id)
-    # Concurrent follow-ups can be requeued while the pending request is running.
-    assert sorted(channel.typing_added) == sorted([*expected, live.message_id])
+    assert channel.typing_added == [*expected, live.message_id]
 
 
 @pytest.mark.parametrize(
@@ -1347,26 +1361,43 @@ def test_non_execution_setting_save_does_not_replace_runtime(reload_runtime: Rel
     assert runtime.channel.config.feishu_app_secret == runtime.config.feishu_app_secret
 
 
-def test_source_evidence_reaches_new_and_resumed_turns_without_entering_prompt_audit(
-    reload_runtime: ReloadRuntime, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("signed_in_user", [True, False])
+def test_group_reference_lookup_checks_sender_and_keeps_sources_out_of_prompt_audit(
+    reload_runtime: ReloadRuntime, monkeypatch: pytest.MonkeyPatch, signed_in_user: bool
 ) -> None:
     runtime = reload_runtime
+    doc_url = "https://example.feishu.cn/wiki/GroupReference"
     source_text = "Full source body for this test"
-    resolved: list[str] = []
+    lookup_denied = (
+        "Full-source lookup is only available for messages from the signed-in Feishu user."
+    )
+    calls: list[tuple[str, ...]] = []
 
-    async def lookup(message: InboundMessage, *, image_directory: Path) -> ReferenceContext:
-        resolved.append(message.event_id)
-        image = image_directory / "attachment.png"
-        image.write_bytes(b"image fixture")
-        return ReferenceContext(
-            f"<feishu-reference-context>\n{source_text}\n</feishu-reference-context>", (image,)
-        )
+    def read(*args: str) -> Mapping[str, object]:
+        calls.append(args)
+        if args == ("contact", "+get-user"):
+            return {"user": {"open_id": "ou_owner"}}
+        assert args == ("docs", "+fetch", "--doc", doc_url, "--doc-format", "markdown")
+        return {"document": {"content": source_text}}
 
-    monkeypatch.setattr("lumon.agents.agent.service.read_reference_context", lookup)
-    requests = [reload_message("first"), reload_message("second")]
+    monkeypatch.setattr("lumon.agents.agent.reference_context._read_cli", read)
+    group_message = replace(
+        reload_message("first"),
+        chat_type="group",
+        thread_id="omt-reference",
+        mentioned_agent=True,
+        sender_id="ou_owner" if signed_in_user else "ou_other",
+        text=f"Check {doc_url}",
+    )
+    followup = replace(
+        group_message,
+        event_id="second",
+        message_id="om-second",
+        text=f"<feishu-quoted-message>\n{doc_url}\n</feishu-quoted-message>\n\nSummarize it",
+    )
 
     async def run() -> None:
-        for message in requests:
+        for message in (group_message, followup):
             await runtime.service.handle_message(message)
             await runtime.service.wait_for_idle()
         await runtime.service.stop()
@@ -1374,15 +1405,18 @@ def test_source_evidence_reaches_new_and_resumed_turns_without_entering_prompt_a
     asyncio.run(run())
 
     runner = runtime.runners[0][1]
-    assert resolved == [message.event_id for message in requests]
+    expected_calls: list[tuple[str, ...]] = [("contact", "+get-user")]
+    if signed_in_user:
+        expected_calls.append(("docs", "+fetch", "--doc", doc_url, "--doc-format", "markdown"))
+    assert calls == expected_calls * 2
     assert runner.agent_session_ids == [None, "provider-session-1"]
-    assert all(source_text in prompt for prompt in runner.prompts)
-    assert all("review the entire email thread" in prompt for prompt in runner.prompts)
-    assert [[path.name for path in images] for images in runner.images] == [
-        ["attachment.png"],
-        ["attachment.png"],
-    ]
-    assert all(not path.exists() for images in runner.images for path in images)
+    assert runner.images == [(), ()]
+    for prompt in runner.prompts:
+        assert prompt.count("`lark-cli mail +thread`") == 1
+        assert "Email attachments are listed by metadata and are not preloaded." in prompt
+        assert (source_text in prompt) is signed_in_user
+        assert (lookup_denied in prompt) is not signed_in_user
+    assert runtime.channel.replies.count("Workspace 已检查") == 2
     with sqlite3.connect(runtime.service.session_store.path) as connection:
         stored = connection.execute("SELECT prompt_text FROM runs").fetchall()
     assert len(stored) == 2
@@ -1457,7 +1491,6 @@ class SteeringRunner(FakeRunner):
         self.received = asyncio.Event()
         self.release = asyncio.Event()
         self.steered: list[str] = []
-        self.steered_images: tuple[bytes, ...] = ()
         self.policies: list[str | None] = []
         self.accept_steering = accept_steering
 
@@ -1480,7 +1513,6 @@ class SteeringRunner(FakeRunner):
             self.started.set()
             request = await control.receive()
             self.steered.append(request.input.text)
-            self.steered_images = tuple(path.read_bytes() for path in request.input.images)
             request.accepted.set_result(self.accept_steering)
             self.received.set()
             await self.release.wait()
@@ -1493,26 +1525,12 @@ class SteeringRunner(FakeRunner):
 def test_followup_steers_running_turn_once_and_persists_hold(
     reload_runtime: ReloadRuntime,
     followup: str,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runtime = reload_runtime
+    _create_test_capability(runtime.service.registry.list()[0].path)
     runner = SteeringRunner()
     runtime.service.agent_runner = runner
     message = replace(reload_message("followup"), text=followup)
-    source = "Source body for the follow-up"
-    lookups: list[str] = []
-
-    async def read_references(
-        inbound: InboundMessage, *, image_directory: Path
-    ) -> ReferenceContext:
-        lookups.append(inbound.event_id)
-        if inbound.event_id != message.event_id:
-            return ReferenceContext()
-        image = image_directory / "attachment.png"
-        image.write_bytes(b"follow-up image")
-        return ReferenceContext(source, (image,))
-
-    monkeypatch.setattr("lumon.agents.agent.service.read_reference_context", read_references)
 
     async def run() -> None:
         try:
@@ -1538,11 +1556,14 @@ def test_followup_steers_running_turn_once_and_persists_hold(
 
     asyncio.run(run())
     assert len(runner.steered) == 1 and followup in runner.steered[0]
-    assert (source in runner.steered[0]) == (followup == "please add tests")
-    assert (message.event_id in lookups) == (followup == "please add tests")
-    assert runner.steered_images == (
-        (b"follow-up image",) if followup == "please add tests" else ()
-    )
+    steer_prompt = runner.steered[0]
+    assert "请重新读取 AGENTS.md" in steer_prompt
+    assert "<available-capabilities>\n- id: test-capability" in steer_prompt
+    assert "<available-flows>" not in steer_prompt
+    assert "<workspace-sync>" not in steer_prompt
+    assert "<repository-freshness>" not in steer_prompt
+    assert "<visual-environment>" not in steer_prompt
+    assert "`lark-cli mail +thread`" not in steer_prompt
     session = runtime.service.session_store.get_or_create_session(message)
     assert runtime.service.session_store.writes_paused(session.session_id) == ("commit" in followup)
     reopened = AgentSessionStore(db_path=runtime.service.session_store.path)
@@ -1725,3 +1746,49 @@ def test_recalling_steered_input_stops_the_active_parent(reload_runtime: ReloadR
             await runtime.service.stop()
 
     asyncio.run(run())
+
+
+def test_resumed_turns_skip_unchanged_repositories_and_refresh_on_change(
+    reload_runtime: ReloadRuntime,
+) -> None:
+    from lumon.workspace.config import WorkspaceConfig
+    from lumon.workspace.model import RepositoryRecord
+
+    runtime = reload_runtime
+    workspace_root = runtime.service.registry.list()[0].path
+
+    async def run() -> None:
+        try:
+            await runtime.service.handle_message(reload_message("first"))
+            await runtime.service.wait_for_idle()
+            await runtime.service.handle_message(reload_message("second"))
+            await runtime.service.wait_for_idle()
+            WorkspaceConfig(
+                "model-reload-test",
+                (
+                    RepositoryRecord(
+                        "added-repo",
+                        "https://example.test/added-repo",
+                        "repos/added-repo",
+                        "main",
+                    ),
+                ),
+            ).write(workspace_root / "lumon" / "workspace.toml")
+            await runtime.service.handle_message(reload_message("third"))
+            await runtime.service.wait_for_idle()
+        finally:
+            await runtime.service.stop()
+
+    asyncio.run(run())
+
+    runner = runtime.runners[0][1]
+    assert len(runner.prompts) == 3
+    assert "<workspace-sync>" in runner.prompts[1]
+    assert "<repository-freshness>" not in runner.prompts[1]
+    assert "Current registered repositories:" not in runner.prompts[1]
+    assert "<workspace-sync>" not in runner.prompts[2]
+    assert (
+        "Current registered repositories:\n- added-repo (repos/added-repo, branch main)"
+        in (runner.prompts[2])
+    )
+    assert "<repository-freshness>" in runner.prompts[2]

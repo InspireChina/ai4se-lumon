@@ -11,10 +11,10 @@ from lumon.agents.agent.model import AgentChannelContext, Message, WorkspaceCont
 from lumon.agents.agent.prompt import PromptRenderer
 from lumon.agents.agent.soul import SoulLoader
 from lumon.capabilities.catalog import CapabilityCatalog
+from lumon.capabilities.model import CapabilityBrief
 from lumon.errors import AgentRuntimeError, WorkspaceNotFoundError
 from lumon.flows.catalog import FlowCatalog
-from lumon.flows.model import FlowDefinition
-from lumon.visual import environment
+from lumon.flows.model import FlowBrief, FlowDefinition
 from lumon.workspace.config import load_workspace_config
 from lumon.workspace.layout import WorkspaceLayout
 from lumon.workspace.manifest import load_manifest
@@ -95,6 +95,7 @@ class WorkspaceContextBuilder:
         *,
         channel_context: AgentChannelContext | None = None,
         scheduled_flow: FlowDefinition | None = None,
+        include_source_rules: bool | None = None,
     ) -> str:
         """Build a self-contained Agent prompt from identity, rules, and history."""
 
@@ -105,7 +106,7 @@ class WorkspaceContextBuilder:
             user_message=user_message,
             channel_context=channel_context,
             scheduled_flow=scheduled_flow,
-            visual_environment=environment.get_environment().prompt_text(),
+            include_source_rules=include_source_rules,
         )
 
     def build_resume_prompt(
@@ -113,20 +114,24 @@ class WorkspaceContextBuilder:
         user_message: str,
         *,
         channel_context: AgentChannelContext | None = None,
-        inspect_environment: bool = True,
         repositories: tuple[str, ...] | None = None,
+        include_repository_guidance: bool = True,
+        repositories_unchanged: bool = False,
+        include_source_rules: bool | None = None,
+        capability_briefs: tuple[CapabilityBrief, ...] = (),
+        flow_briefs: tuple[FlowBrief, ...] = (),
     ) -> str:
         """Build a small prompt for a resumed Session."""
 
-        snapshot = (
-            environment.get_environment() if inspect_environment else environment.peek_environment()
-        )
         return self.prompt_renderer.render_resume(
             user_message=user_message,
             channel_context=channel_context,
-            visual_environment=snapshot.prompt_text() if snapshot else "(not checked)",
-            include_repository_guidance=inspect_environment,
+            include_repository_guidance=include_repository_guidance,
             repositories=repositories,
+            repositories_unchanged=repositories_unchanged,
+            include_source_rules=include_source_rules,
+            capability_briefs=capability_briefs,
+            flow_briefs=flow_briefs,
         )
 
     def _select_registration(self) -> WorkspaceRegistration:

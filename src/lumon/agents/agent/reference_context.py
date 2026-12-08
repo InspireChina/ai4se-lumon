@@ -14,12 +14,6 @@ from html import unescape
 from pathlib import Path
 from typing import cast
 
-from lumon.agents.agent.mail_attachment import (
-    AttachmentKind,
-    attachment_evidence,
-    attachment_kind,
-    download_mail_attachment,
-)
 from lumon.agents.agent.model import InboundMessage
 
 _DOC_URL = re.compile(
@@ -57,11 +51,9 @@ _PARTIAL_MAIL_DATE = re.compile(
     rf"({'|'.join(_ENGLISH_MONTHS)})\s*,\s*((?:[01]\d|2[0-3]):[0-5]\d)(?=\s|$)",
     re.IGNORECASE,
 )
-_MAX_SOURCE_LENGTH = 160_000
-_MAX_ATTACHMENT_COUNT = 32
-_MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
-_MAX_ATTACHMENT_TOTAL_BYTES = 24 * 1024 * 1024
+_MAX_SOURCE_LENGTH = 40_000
 _READ_TIMEOUT = 12
+_LOOKUP_DENIED = "Full-source lookup is only available for messages from the signed-in Feishu user."
 
 CliRead = Callable[..., Mapping[str, object]]
 AsyncCliRead = Callable[..., Awaitable[Mapping[str, object]]]
@@ -80,15 +72,6 @@ class MailPreview:
     sender: str
     date: datetime | None
     partial_date: tuple[str, str, str] | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class _MailAttachment:
-    message_id: str
-    attachment_id: str
-    kind: AttachmentKind
-    media_type: str
-    source: dict[str, object]
 
 
 def document_links(text: str) -> tuple[str, ...]:
@@ -116,37 +99,30 @@ async def read_reference_context(
     *,
     image_directory: Path,
     read: CliRead | None = None,
-    download: AttachmentDownload = download_mail_attachment,
+    download: AttachmentDownload | None = None,
 ) -> ReferenceContext:
     """Fetch the original sources without altering the stored inbound message."""
 
+    del image_directory, download  # Kept for callers of the former attachment prefetch.
     previews, documents = _references(message.text)
     if not previews and not documents:
         return ReferenceContext()
-    if message.is_group or message.sender_type != "user":
-        return _render(
-            [],
-            image_directory,
-            "Full-source lookup is available in the matching user's direct chat.",
-        )
+    if message.sender_type != "user":
+        return _render([], _LOOKUP_DENIED)
 
     async def read_source(*args: str) -> Mapping[str, object]:
         return await asyncio.to_thread(read or _read_cli, *args)
 
     sources: list[dict[str, object]] = []
-    attachments: list[_MailAttachment] = []
-    issue = ""
     try:
         async with asyncio.timeout(30):
             profile = await read_source("contact", "+get-user")
-            if _same_user(message, _object(profile.get("user"))):
-                await _read_sources(previews, documents, read_source, sources, attachments)
-                await _read_attachments(attachments, read_source, download, image_directory)
-            else:
-                issue = "The local Feishu login could not be matched to the requester."
+            if not _same_user(message, _object(profile.get("user"))):
+                return _render([], _LOOKUP_DENIED)
+            await _read_sources(previews, documents, read_source, sources)
     except TimeoutError:
-        issue = "Full-source lookup timed out. Some sources may be missing."
-    return _render(sources, image_directory, issue)
+        return _render(sources, "Full-source lookup timed out. Some sources may be missing.")
+    return _render(sources)
 
 
 async def _read_sources(
@@ -154,7 +130,6 @@ async def _read_sources(
     documents: tuple[str, ...],
     read: AsyncCliRead,
     sources: list[dict[str, object]],
-    attachments: list[_MailAttachment],
 ) -> None:
     seen_threads: set[str] = set()
     for preview in previews:
@@ -164,10 +139,7 @@ async def _read_sources(
             continue
         if thread[0] not in seen_threads:
             seen_threads.add(thread[0])
-            source, messages = await _read_thread(preview.subject, *thread, read)
-            sources.append(source)
-            for index, item in enumerate(messages, start=1):
-                attachments.extend(_mail_attachments(preview.subject, index, item, sources))
+            sources.append(await _read_thread(preview.subject, *thread, read))
     for url in documents:
         result = await read("docs", "+fetch", "--doc", url, "--doc-format", "markdown")
         document = _object(result.get("document"))
@@ -279,7 +251,7 @@ async def _resolve_thread(preview: MailPreview, read: AsyncCliRead) -> tuple[str
 
 async def _read_thread(
     subject: str, thread_id: str, message_id: str, read: AsyncCliRead
-) -> tuple[dict[str, object], list[Mapping[str, object]]]:
+) -> dict[str, object]:
     thread = await read("mail", "+thread", "--thread-id=" + thread_id, "--html=false")
     messages = _objects(thread.get("messages"))
     if (
@@ -288,14 +260,14 @@ async def _read_thread(
         or thread.get("has_more") is True
         or not any(item.get("message_id") == message_id for item in messages)
     ):
-        return _unavailable("email_thread", subject), []
+        return _unavailable("email_thread", subject)
     delivered = [
         item
         for item in messages
         if item.get("message_state_text") != "draft" and item.get("message_state") not in (3, "3")
     ]
     if not delivered:
-        return _unavailable("email_thread", subject), []
+        return _unavailable("email_thread", subject)
     message_bodies = _mail_bodies(delivered)
     complete = all("body_plain_text" in body for body in message_bodies)
     source: dict[str, object] = {
@@ -306,92 +278,26 @@ async def _read_thread(
     }
     if not complete:
         source["reason"] = "One or more messages did not include a readable body."
-    return source, delivered
+    return source
 
 
-def _mail_attachments(
-    subject: str, index: int, message: Mapping[str, object], sources: list[dict[str, object]]
-) -> list[_MailAttachment]:
+def _mail_attachments(message: Mapping[str, object]) -> list[dict[str, object]]:
     message_id = _string(message.get("message_id"))
-    attachments: list[_MailAttachment] = []
+    attachments: list[dict[str, object]] = []
     for item in _objects(message.get("attachments")):
-        filename = _string(item.get("filename")) or "Unnamed attachment"
-        media_type = _string(item.get("content_type"))
-        attachment_id = _string(item.get("id"))
-        source = {
-            **_unavailable("email_attachment", filename),
-            "thread": subject,
-            "message_number": index,
-            "inline": item.get("is_inline") is True,
-        }
-        sources.append(source)
-        kind = attachment_kind(filename, media_type)
-        if kind is None:
-            source["reason"] = "Unsupported attachment format."
-        elif not message_id or not attachment_id:
-            source["reason"] = "Feishu did not provide an attachment identifier."
-        else:
-            source["reason"] = "Attachment lookup did not finish."
-            attachments.append(_MailAttachment(message_id, attachment_id, kind, media_type, source))
+        size = item.get("size")
+        attachments.append(
+            {
+                "message_id": message_id,
+                "attachment_id": _string(item.get("id")),
+                "filename": _string(item.get("filename")) or "Unnamed attachment",
+                "content_type": _string(item.get("content_type")),
+                "size": size if type(size) is int else None,
+                "inline": item.get("is_inline") is True,
+                "status": "not_preloaded",
+            }
+        )
     return attachments
-
-
-async def _read_attachments(
-    attachments: list[_MailAttachment],
-    read: AsyncCliRead,
-    download: AttachmentDownload,
-    directory: Path,
-) -> None:
-    by_message: dict[str, list[_MailAttachment]] = {}
-    for index, item in enumerate(attachments):
-        if index >= _MAX_ATTACHMENT_COUNT:
-            item.source["reason"] = "Attachment count exceeds the limit for this turn."
-        else:
-            by_message.setdefault(item.message_id, []).append(item)
-
-    remaining = _MAX_ATTACHMENT_TOTAL_BYTES
-    for message_id, items in by_message.items():
-        urls = await _attachment_urls(message_id, items, read)
-        for item in items:
-            url = urls.get(item.attachment_id)
-            if not url:
-                item.source["reason"] = "Feishu did not return a download link."
-                continue
-            if remaining <= 0:
-                item.source["reason"] = "Attachments exceed the size limit for this turn."
-                continue
-            limit = min(remaining, _MAX_ATTACHMENT_BYTES)
-            content = await asyncio.to_thread(download, url, limit)
-            if content is None or len(content) > limit:
-                item.source["reason"] = "Download failed or exceeded the size limit."
-                continue
-            remaining -= len(content)
-            evidence = attachment_evidence(
-                content, kind=item.kind, media_type=item.media_type, directory=directory
-            )
-            if "reason" not in evidence:
-                del item.source["reason"]
-                item.source["status"] = "complete"
-            item.source.update(evidence)
-
-
-async def _attachment_urls(
-    message_id: str, items: list[_MailAttachment], read: AsyncCliRead
-) -> dict[str, str]:
-    params = json.dumps(
-        {
-            "user_mailbox_id": "me",
-            "message_id": message_id,
-            "attachment_ids": list(dict.fromkeys(item.attachment_id for item in items)),
-        }
-    )
-    result = await read(
-        "mail", "user_mailbox.message.attachments", "download_url", "--params", params
-    )
-    return {
-        _string(item.get("attachment_id")): _string(item.get("download_url"))
-        for item in _objects(result.get("download_urls"))
-    }
 
 
 def _mail_bodies(messages: list[Mapping[str, object]]) -> list[dict[str, object]]:
@@ -424,6 +330,9 @@ def _mail_body(message: Mapping[str, object]) -> dict[str, object]:
         evidence["body_plain_text"] = body
     else:
         evidence["body_status"] = "unavailable"
+    attachments = _mail_attachments(message)
+    if attachments:
+        evidence["attachments"] = attachments
     return evidence
 
 
@@ -448,24 +357,18 @@ def _read_cli(*args: str) -> Mapping[str, object]:
     return {}
 
 
-def _render(sources: list[dict[str, object]], directory: Path, issue: str = "") -> ReferenceContext:
+def _render(sources: list[dict[str, object]], issue: str = "") -> ReferenceContext:
     records: list[dict[str, object]] = []
-    images: dict[str, int] = {}
     used = 0
     for source in sources:
         size = len(json.dumps(source, ensure_ascii=False).replace("<", "\\u003c"))
         if used + size > _MAX_SOURCE_LENGTH:
             record = {
-                key: value
-                for key, value in source.items()
-                if key not in {"content", "messages", "image"}
+                key: value for key, value in source.items() if key not in {"content", "messages"}
             }
             record.update(status="unavailable", reason="Source exceeds the context limit.")
             records.append(record)
             continue
-        image = _string(source.get("image"))
-        if image:
-            source["image_number"] = images.setdefault(image, len(images) + 1)
         records.append(source)
         used += size
     content = json.dumps({"sources": records, "issue": issue}, ensure_ascii=False)
@@ -474,7 +377,7 @@ def _render(sources: list[dict[str, object]], directory: Path, issue: str = "") 
         + content.replace("<", "\\u003c")
         + "\n</feishu-reference-context>"
     )
-    return ReferenceContext(text, tuple(directory / image for image in images))
+    return ReferenceContext(text=text)
 
 
 def _unavailable(kind: str, reference: str) -> dict[str, object]:

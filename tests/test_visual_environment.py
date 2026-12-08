@@ -208,7 +208,7 @@ def test_timed_out_command_reports_error_without_raw_diagnostic(
     assert "secret" not in report.prompt_text()
 
 
-def test_snapshot_shared_by_http_cli_and_new_and_resumed_agent_prompts(
+def test_snapshot_shared_by_dashboard_and_doctor(
     tmp_path: Path,
     initializer: WorkspaceInitializer,
     monkeypatch: pytest.MonkeyPatch,
@@ -242,26 +242,28 @@ def test_snapshot_shared_by_http_cli_and_new_and_resumed_agent_prompts(
     result = CliRunner().invoke(app, ["doctor", "--visual", "--json"])
     assert result.exit_code == 0
     assert json.loads(result.stdout) == response.json()
-    builder = WorkspaceContextBuilder(AgentConfig(), registry=initializer.registry)
-    assert snapshot.prompt_text() in builder.build_prompt(
-        builder.resolve_workspace(), (), "check UI"
-    )
-    assert snapshot.prompt_text() in builder.build_resume_prompt("check again")
-    assert refresh_calls == [True, True, False, False]
+    assert refresh_calls == [True, True]
 
 
-def test_steering_prompt_does_not_wait_for_environment_probe(
+def test_agent_prompts_do_not_probe_or_include_the_visual_environment(
+    tmp_path: Path,
+    initializer: WorkspaceInitializer,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def unexpected_probe(*, refresh: bool = False) -> environment.EnvironmentSnapshot:
-        del refresh
-        raise AssertionError("Steering must not wait on a tool probe")
+    def unexpected_probe(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Agent prompts must not inspect the visual environment")
 
+    initializer.initialize(InitRequest(tmp_path / "workspace", name="test"))
     monkeypatch.setattr(environment, "get_environment", unexpected_probe)
-    monkeypatch.setattr(environment, "_snapshot", None)
-    prompt = WorkspaceContextBuilder(AgentConfig()).build_resume_prompt(
-        "先不要 commit / push",
-        inspect_environment=False,
+    monkeypatch.setattr(environment, "peek_environment", unexpected_probe)
+    builder = WorkspaceContextBuilder(AgentConfig(), registry=initializer.registry)
+    initial = builder.build_prompt(builder.resolve_workspace(), (), "check UI")
+    resumed = builder.build_resume_prompt("check again")
+    steering = builder.build_resume_prompt(
+        "先不要 commit / push", include_repository_guidance=False
     )
-    assert "先不要 commit / push" in prompt
-    assert "(not checked)" in prompt
+
+    assert initial.count("lumon doctor --visual --json") == 1
+    for prompt in (initial, resumed, steering):
+        assert "<visual-environment>" not in prompt
+        assert "(not checked)" not in prompt

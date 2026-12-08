@@ -38,7 +38,7 @@ class CapabilityCatalog:
         directory = self.layout.capabilities_dir
         if not directory.exists():
             return CapabilityCatalogSnapshot()
-        if not directory.is_dir() or directory.is_symlink():
+        if not directory.is_dir() or directory.is_symlink() or self.layout.control_dir.is_symlink():
             return CapabilityCatalogSnapshot(
                 diagnostics=(
                     CapabilityDiagnostic(
@@ -196,11 +196,14 @@ class CapabilityCatalog:
             ) from exc
 
     def _read(self, path: Path) -> CapabilityDefinition:
+        if self.layout.control_dir.is_symlink() or self.layout.capabilities_dir.is_symlink():
+            raise CapabilityValidationError("Capability path must stay inside the Workspace.")
+        display_path = self._display_path(path)
         try:
             content = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             raise CapabilityValidationError(f"Unable to read capability: {path.name}") from exc
-        return _parse_capability(content, self._display_path(path))
+        return _parse_capability(content, display_path)
 
     def _display_path(self, path: Path) -> Path:
         try:

@@ -11,12 +11,19 @@ from lumon.agents.agent.config import AgentConfig
 from lumon.agents.agent.model import InboundMessage, Message
 from lumon.agents.agent.prompt import PromptRenderer
 from lumon.agents.agent.workspace_context import WorkspaceContextBuilder
+from lumon.capabilities.catalog import CapabilityCatalog
 from lumon.errors import AgentRuntimeError, WorkspaceNotFoundError
 from lumon.flows.catalog import FlowCatalog
 from lumon.skills.installer import SkillInstaller
 from lumon.workspace.initializer import WorkspaceInitializer
 from lumon.workspace.model import InitRequest
 from lumon.workspace.registry import WorkspaceRegistry
+
+_REMINDER = (
+    "若在长对话中遗忘工作区规则，请重新读取 AGENTS.md；"
+    "使用 Flow 或 Capability 前先读对应完整 Markdown。"
+)
+_FLOW_MARKER = '<lumon-flow>{"flow_id":"<id>","status":"selected"}</lumon-flow>'
 
 
 def _workspace(tmp_path: Path, state_root: Path, name: str) -> Path:
@@ -82,7 +89,7 @@ def test_unique_workspace_is_resolved_and_prompt_contains_local_rules(
             Message(
                 conversation_key="chat",
                 direction="inbound",
-                text="What is here?",
+                text="<feishu-card-context>What is here?</feishu-card-context>",
                 created_at="now",
             ),
         ),
@@ -104,12 +111,24 @@ def test_unique_workspace_is_resolved_and_prompt_contains_local_rules(
     assert context.workspace_id == registration.workspace_id
     assert "Inspect the README" in prompt
     assert "AGENTS.md" in prompt
-    assert "不要读取、复制或在回复中暴露凭据" in prompt
-    assert "<agent-soul>" in prompt
-    assert "lumon workspace prepare-repository" in prompt
-    assert "<conversation-history>" in prompt
+    assert prompt.count("禁止读取、复制或泄露凭证") == 1
+    assert "<agent-soul>" not in prompt
+    assert "<capability-routing>" not in prompt
+    assert "<lumon-webhook>" not in prompt
+    assert "lumon webhook send" in prompt
+    assert "<lumon-progress>" in prompt
+    assert "Scope `search_code` to `repo:owner/name`." in prompt
+    assert "--task <task-key> --mode read|work --json" in prompt
+    assert "--history-days" not in prompt and "history_covered" not in prompt
+    assert (
+        "<conversation-history>\n"
+        "[user] <feishu-card-context>What is here?</feishu-card-context>\n"
+        "</conversation-history>" in prompt
+    )
     assert context.flow_briefs[0].flow_id == "test-case-generation"
-    assert "<available-flows>" in prompt
+    assert "<available-flows>\nSelect at most one Flow by intent" in prompt
+    assert _FLOW_MARKER in prompt
+    assert "<flow-routing>" not in prompt
     assert "id: test-case-generation; brief:" in prompt
     assert "full detail: lumon/flows/test-case-generation.md" in prompt
     assert context.capability_briefs[0].capability_id == "aws-cli"
@@ -117,8 +136,8 @@ def test_unique_workspace_is_resolved_and_prompt_contains_local_rules(
     assert "id: aws-cli; brief: Inspect AWS resources." in prompt
     assert "full detail: lumon/capabilities/aws-cli.md" in prompt
     assert "<lumon-channel-context>" in prompt
-    assert "`lark-cli mail +thread`" in prompt
-    assert "`lark-cli docs +fetch`" in prompt
+    assert "`lark-cli mail +thread`" not in prompt
+    assert "<scheduled-flow>" not in prompt
     assert "chat_id: oc-current" in prompt
     assert "source_message_id: om-source" in prompt
     assert "delivery_mode: group_thread" in prompt
@@ -157,20 +176,45 @@ def test_automation_context_uses_the_configured_repository_scope(tmp_path: Path)
     assert builder.resolve_workspace(automation="delivery").repositories[0].startswith("delivery ")
 
 
-def test_resumed_prompt_keeps_only_current_message_context(tmp_path: Path) -> None:
+def test_resumed_and_steered_prompts_include_current_capabilities(tmp_path: Path) -> None:
     state_root = tmp_path / "state"
-    _workspace(tmp_path, state_root, "flow-refresh-lab")
+    workspace = _workspace(tmp_path, state_root, "flow-refresh-lab")
+    FlowCatalog(workspace).create(_flow_content())
+    CapabilityCatalog(workspace).create(_capability_content())
     builder = WorkspaceContextBuilder(_config(), WorkspaceRegistry(state_root))
+    context = builder.resolve_workspace()
 
-    prompt = builder.build_resume_prompt("generate test cases")
+    prompt = builder.build_resume_prompt(
+        "generate test cases",
+        capability_briefs=context.capability_briefs,
+        flow_briefs=context.flow_briefs,
+        repositories_unchanged=True,
+    )
+    steering = builder.build_resume_prompt(
+        "先不要 push",
+        capability_briefs=context.capability_briefs,
+        include_repository_guidance=False,
+    )
 
-    assert "<lumon-flow-context>" not in prompt
-    assert "<lumon-capability-context>" not in prompt
-    assert "<lumon-channel-context>" in prompt
-    assert "lumon workspace prepare-repository" in prompt
+    for text in (prompt, steering):
+        assert _REMINDER in text
+        assert "<pinned-rules>" not in text
+        assert "<lumon-channel-context>" in text
+        assert "<available-capabilities>\n- id: aws-cli; brief: Inspect AWS resources." in text
+        assert "Use the local AWS CLI guidance." not in text
+        assert "`lark-cli mail +thread`" not in text
+    assert "<available-flows>\nSelect at most one Flow by intent" in prompt
+    assert _FLOW_MARKER in prompt
+    assert "full detail: lumon/flows/test-case-generation.md" in prompt
+    sync_block = (
+        "<workspace-sync>\nrepositories: unchanged (see lumon/workspace.toml)\n</workspace-sync>"
+    )
+    assert sync_block in prompt
+    assert "<repository-freshness>" not in prompt
     assert "<user-message>\ngenerate test cases\n</user-message>" in prompt
-    steering = builder.build_resume_prompt("先不要 push", inspect_environment=False)
-    assert "prepare-repository" not in steering
+    assert "<available-flows>" not in steering
+    assert "<workspace-sync>" not in steering
+    assert "<repository-freshness>" not in steering
     assert "先不要 push" in steering
 
 
@@ -178,10 +222,15 @@ def test_resume_prompt_refreshes_the_repository_list() -> None:
     renderer = PromptRenderer()
     prompt = renderer.render_resume(user_message="check", repositories=("app (branch main)",))
     assert "Current registered repositories:\n- app (branch main)" in prompt
+    assert "lumon workspace prepare-repository" in prompt
     steering = renderer.render_resume(
-        user_message="stop", include_repository_guidance=False, repositories=("app",)
+        user_message="stop",
+        include_repository_guidance=False,
+        repositories=("app",),
+        visual_environment="old environment snapshot",
     )
     assert "Current registered repositories" not in steering
+    assert "old environment snapshot" not in steering
 
 
 def test_channel_context_uses_direct_delivery_for_private_messages() -> None:
@@ -255,8 +304,75 @@ def test_scheduled_flow_prompt_contains_only_the_explicitly_selected_flow(
         scheduled_flow=selected,
     )
 
-    assert f"Selected Flow ID: {selected.flow_id}" in prompt
-    assert selected.content in prompt
-    assert "Follow the Workspace flow." in prompt
+    scheduled = prompt.split("<scheduled-flow>\n")[1].split("\n</scheduled-flow>")[0]
+    assert f"Selected Flow ID: {selected.flow_id}" in scheduled
+    assert selected.content in scheduled
+    assert "Run the selected Flow only." in scheduled
     assert f"Selected Flow ID: {other.flow_id}" not in prompt
-    assert "do not semantically select another Flow" in prompt
+    assert _FLOW_MARKER not in prompt
+    assert "Select at most one Flow by intent" not in prompt
+
+
+def test_source_rules_and_grouped_repositories_render_only_when_needed(tmp_path: Path) -> None:
+    from lumon.workspace.config import WorkspaceConfig
+    from lumon.workspace.model import RepositoryRecord
+
+    state_root = tmp_path / "state"
+    target = _workspace(tmp_path, state_root, "grouped-lab")
+    registration = WorkspaceRegistry(state_root).list()[0]
+    WorkspaceConfig(
+        "grouped-lab",
+        (
+            RepositoryRecord(
+                "alpha",
+                "https://github.com/org/alpha.git",
+                "repos/alpha",
+                "master",
+                mcp_server="lumon_github_1234567890ab",
+            ),
+            RepositoryRecord(
+                "beta",
+                "https://github.com/org/beta.git",
+                "repos/beta",
+                "main",
+                mcp_server="lumon_github_1234567890ab",
+            ),
+        ),
+    ).write(target / "lumon" / "workspace.toml")
+    builder = WorkspaceContextBuilder(
+        _config(registration.workspace_id), WorkspaceRegistry(state_root)
+    )
+    channel_context = InboundMessage(
+        event_id="event-2",
+        message_id="om-2",
+        chat_id="oc-2",
+        chat_type="p2p",
+        text="<feishu-quoted-message>\nThread\n</feishu-quoted-message>\n\ncheck",
+        sender_id="ou-user",
+        sender_type="user",
+    ).channel_context
+
+    initial = builder.build_prompt(
+        builder.resolve_workspace(),
+        (),
+        "<feishu-quoted-message>\nThread\n</feishu-quoted-message>\n\ncheck",
+        channel_context=channel_context,
+    )
+    assert "(path: repos/<name>; shared MCP: lumon_github_1234567890ab; org: org)" in initial
+    assert "- branch master: alpha" in initial
+    assert "- branch main: beta" in initial
+    assert "`lark-cli mail +thread`" in initial
+    assert "`lark-cli docs +fetch`" in initial
+    assert "<conversation-history>" not in initial
+    assert "<available-flows>" not in initial
+
+    unchanged_resume = builder.build_resume_prompt(
+        "follow up",
+        channel_context=channel_context,
+        include_repository_guidance=False,
+        repositories_unchanged=True,
+    )
+    assert "<workspace-sync>" in unchanged_resume
+    assert "repositories: unchanged" in unchanged_resume
+    assert "<repository-freshness>" not in unchanged_resume
+    assert "`lark-cli mail +thread`" not in unchanged_resume

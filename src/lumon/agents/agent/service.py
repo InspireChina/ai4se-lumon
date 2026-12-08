@@ -30,6 +30,7 @@ from lumon.agents.agent.model import (
     RecalledMessage,
     WorkspaceContext,
 )
+from lumon.agents.agent.prompt import feishu_source_rules_text, has_feishu_source_markers
 from lumon.agents.agent.reference_context import read_reference_context
 from lumon.agents.agent.runner import (
     AgentEventCallback,
@@ -71,7 +72,7 @@ class _ActiveExecution:
     control: SteeringControl
     message: InboundMessage
     session_id: str
-    workspace_id: UUID
+    context: WorkspaceContext
     image_directory: Path
     followups: list[asyncio.Task[None]] = field(default_factory=lambda: list[asyncio.Task[None]]())
 
@@ -110,6 +111,7 @@ class AgentService:
         self._active_executions: dict[str, _ActiveExecution] = {}
         self._steered_parents: dict[str, InboundMessage] = {}
         self._waiting_messages: dict[str, InboundMessage] = {}
+        self._thread_repositories: dict[str, tuple[str, ...]] = {}
         self._stopping = False
 
     async def run_forever(self) -> None:
@@ -437,10 +439,15 @@ class AgentService:
                 if resume_session_id is None:
                     stage = "load_history"
                     async with trace.span("history.load") as history_span:
-                        history = self.session_store.load_history(
+                        recent_messages = self.session_store.load_history(
                             session_id,
                             conversation_key=message.conversation_key,
                             legacy_conversation_key=message.legacy_conversation_key,
+                        )
+                        history = tuple(
+                            item
+                            for item in recent_messages
+                            if item.direction != "inbound" or item.message_id != message.message_id
                         )
                         history_span.update(metadata={"message_count": len(history)})
                     stage = "build_prompt"
@@ -454,11 +461,20 @@ class AgentService:
                         )
                         prompt_span.update(metadata={"prompt_length": len(prompt)})
                 else:
+                    previous_repositories = self._thread_repositories.get(resume_session_id)
+                    repos_changed = (
+                        previous_repositories is None
+                        or previous_repositories != context.repositories
+                    )
                     prompt = await asyncio.to_thread(
                         context_builder.build_resume_prompt,
                         message.text,
                         channel_context=message.channel_context,
-                        repositories=context.repositories,
+                        repositories=context.repositories if repos_changed else None,
+                        include_repository_guidance=repos_changed,
+                        repositories_unchanged=not repos_changed,
+                        capability_briefs=context.capability_briefs,
+                        flow_briefs=context.flow_briefs,
                     )
                 trace.update(
                     input_text=prompt,
@@ -485,7 +501,11 @@ class AgentService:
                     image_paths = await self._download_images(message, image_root)
                     stage = "read_reference_context"
                     references = await read_reference_context(message, image_directory=image_root)
-                    agent_prompt = f"{prompt}\n\n{references.text}" if references.text else prompt
+                    agent_prompt = _append_reference_context(
+                        prompt,
+                        references.text,
+                        user_message=message.text,
+                    )
                     image_paths += references.images
                     stage = "run_agent"
                     async with trace.span(
@@ -562,12 +582,16 @@ class AgentService:
                         result.agent_session_id,
                         codex_home=self._codex_home,
                     )
+                    self._thread_repositories[result.agent_session_id] = context.repositories
                 elif (
                     resume_session_id is not None
                     and result.error_code == AgentErrorCode.SESSION_UNAVAILABLE
                 ):
                     stage = "clear_unavailable_agent_session"
                     self.session_store.clear_agent_session(session_id)
+                    self._thread_repositories.pop(resume_session_id, None)
+                elif resume_session_id is not None and result.status == "succeeded":
+                    self._thread_repositories[resume_session_id] = context.repositories
                 status = result.status
                 error_code = result.error_code.value if result.error_code is not None else None
                 if result.status == "succeeded" and result.final_text:
@@ -750,11 +774,9 @@ class AgentService:
         if policy != "resume" and self.session_store.writes_paused(session_id):
             policy = "pause"
         control = SteeringControl(policy)
-        active = _ActiveExecution(
-            control, message, session_id, context.workspace_id, image_directory
-        )
+        active = _ActiveExecution(control, message, session_id, context, image_directory)
         self._active_executions[message.conversation_key] = active
-        # Adopt follow-ups received during context/attachment preparation, before run().
+        # Adopt follow-ups received during context and image preparation, before run().
         for waiting in tuple(self._waiting_messages.values()):
             if waiting.conversation_key != message.conversation_key:
                 continue
@@ -800,7 +822,10 @@ class AgentService:
                 policy = "pause"
             images: tuple[Path, ...] = ()
             prompt = builder.build_resume_prompt(
-                message.text, channel_context=message.channel_context, inspect_environment=False
+                message.text,
+                channel_context=message.channel_context,
+                include_repository_guidance=False,
+                capability_briefs=active.context.capability_briefs,
             )
             # Safety commands reach interrupt before slow/failed attachment downloads.
             if policy is None:
@@ -808,8 +833,11 @@ class AgentService:
                 destination.mkdir()
                 images = await self._download_images(message, destination)
                 references = await read_reference_context(message, image_directory=destination)
-                if references.text:
-                    prompt = f"{prompt}\n\n{references.text}"
+                prompt = _append_reference_context(
+                    prompt,
+                    references.text,
+                    user_message=message.text,
+                )
                 images += references.images
             receipt = active.control.submit(SteeringInput(prompt, images, policy))
             if receipt is None and policy is not None:
@@ -825,7 +853,7 @@ class AgentService:
                     conversation_key=message.conversation_key,
                     direction="inbound",
                     message_id=message.message_id,
-                    workspace_id=active.workspace_id,
+                    workspace_id=active.context.workspace_id,
                     text=message.text,
                     created_at=_timestamp(self._now()),
                     session_id=active.session_id,
@@ -1282,6 +1310,19 @@ def _reply_metadata(delivered: bool) -> dict[str, str | bool]:
     if not delivered:
         metadata["error_code"] = "feishu_reply_failed"
     return metadata
+
+
+def _append_reference_context(
+    prompt: str,
+    reference_text: str,
+    *,
+    user_message: str,
+) -> str:
+    if not reference_text:
+        return prompt
+    if not has_feishu_source_markers(user_message):
+        return f"{prompt}\n\n{feishu_source_rules_text()}\n\n{reference_text}"
+    return f"{prompt}\n\n{reference_text}"
 
 
 def _merge_deferred_card_context(
