@@ -14,10 +14,12 @@ dependencies = [
     "httpx>=0.28,<1",
     "langfuse>=4,<5",
     "lark-channel-sdk>=1.4,<2",
+    "pillow>=12,<14",
     "playwright>=1.59,<2",
     "tomli-w>=1.2,<2",
     "typer>=0.15,<1",
     "uvicorn>=0.34,<1",
+    "websockets>=15.0.1,<16",
     "xlsxwriter>=3.2,<4",
 ]
 
@@ -40,6 +42,7 @@ packages = ["src/lumon"]
 artifacts = ["src/lumon/dashboard/static"]
 
 [tool.hatch.build.targets.wheel.force-include]
+"src/lumon/auto_test/case_generation.puml" = "lumon/auto_test/case_generation.puml"
 "src/lumon/agents/agent/templates/SOUL.md" = "lumon/agents/agent/templates/SOUL.md"
 "src/lumon/agents/agent/templates/workspace_prompt.md" = "lumon/agents/agent/templates/workspace_prompt.md"
 "src/lumon/agents/agent/templates/auto_scan.md" = "lumon/agents/agent/templates/auto_scan.md"
@@ -49,6 +52,7 @@ artifacts = ["src/lumon/dashboard/static"]
 artifacts = ["src/lumon/dashboard/static"]
 
 [tool.hatch.build.targets.sdist.force-include]
+"src/lumon/auto_test/case_generation.puml" = "src/lumon/auto_test/case_generation.puml"
 "src/lumon/agents/agent/templates/SOUL.md" = "src/lumon/agents/agent/templates/SOUL.md"
 "src/lumon/agents/agent/templates/workspace_prompt.md" = "src/lumon/agents/agent/templates/workspace_prompt.md"
 "src/lumon/agents/agent/templates/auto_scan.md" = "src/lumon/agents/agent/templates/auto_scan.md"

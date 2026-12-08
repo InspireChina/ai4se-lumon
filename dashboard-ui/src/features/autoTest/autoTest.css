@@ -536,3 +536,43 @@
 .auto-test-case .auto-test-case-meta { color: var(--muted); }
 .auto-test-case ol { padding-inline-start: 20px; }
 .auto-test-case .button { margin: 8px 8px 0 0; min-height: 32px; font-size: 12px; }
+
+.auto-test-pilot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+}
+
+.auto-test-pilot label {
+  display: grid;
+  gap: 5px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.auto-test-pilot input { max-width: 180px; }
+
+.auto-test-diagnostics h2 { margin: 0 0 8px; font-size: 15px; }
+.auto-test-diagnostics ul { margin: 0; overflow-wrap: anywhere; }
+.auto-test-checks {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 8px 18px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  list-style: none;
+}
+.auto-test-checks li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 13px; }
+.auto-test-checks li p { flex-basis: 100%; margin: 0; color: var(--muted); }
+.auto-test-log {
+  max-height: 340px;
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--line-soft);
+}

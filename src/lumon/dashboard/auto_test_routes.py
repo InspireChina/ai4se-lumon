@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import sys
 from collections.abc import Callable
@@ -15,16 +16,20 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import Field, ValidationError
 
 from lumon.auto_test.config import (
+    ApprovedOrigins,
     AutoTestControls,
     AutoTestPlatformSettings,
     AutoTestSettings,
     Platform,
+    TestEnvironment,
 )
+from lumon.auto_test.diagnostics import TestRedactor
 from lumon.auto_test.model import (
+    ISSUE_PATTERN,
     AcceptanceCriterion,
     Artifact,
     CaseResult,
@@ -32,6 +37,7 @@ from lumon.auto_test.model import (
     JiraReceipt,
     Observation,
     PollResult,
+    PreflightReport,
     Record,
     Revision,
     RunStatus,
@@ -56,12 +62,14 @@ from lumon.workspace.settings import WorkspaceSettings, validate_auto_test_setti
 
 
 class PlatformControls(AutoTestControls):
+    qa_environments: dict[TestEnvironment, ApprovedOrigins]
     registered_repositories: tuple[str, ...]
     platforms_version: str
 
 
 class AutoTestLaunch(Record):
     retest: UUID | None = None
+    issue_key: str | None = Field(default=None, pattern=ISSUE_PATTERN)
 
 
 class WorkflowSource(Record):
@@ -96,6 +104,10 @@ class RunSummary(Record):
     stopping: bool
     publishable: bool
     attempt_count: int = 1
+    current_case_id: str | None = None
+    current_step: int | None = None
+    total_steps: int | None = None
+    has_log: bool = False
 
 
 class RunCaseDetail(Record):
@@ -104,11 +116,13 @@ class RunCaseDetail(Record):
     path: Literal["Happy", "Alternative", "Sad", "Sad(Edge)"]
     primary_platform: Platform
     platforms: tuple[Platform, ...]
+    targets: tuple[tuple[Platform, str | None], ...]
     ac_refs: tuple[str, ...]
     preconditions: str
     test_data: str
     steps: tuple[Step, ...]
     expected: str
+    capability_checks: tuple[str, ...]
     status: CaseStatus
     detail: str
     observations: tuple[Observation, ...]
@@ -123,6 +137,7 @@ class RunDetailResponse(RunSummary):
     gaps: tuple[str, ...]
     criteria: tuple[AcceptanceCriterion, ...]
     cases: tuple[RunCaseDetail, ...]
+    blocked_origins: tuple[str, ...] = ()
 
 
 class AutoTestHistory(Record):
@@ -188,7 +203,9 @@ def add_auto_test_routes(
         fingerprint = hashlib.sha256()
         for profile in profiles:
             fingerprint.update(profile.model_dump_json().encode())
+        fingerprint.update(json.dumps(settings.qa_environments, sort_keys=True).encode())
         return PlatformControls(
+            qa_environments=settings.qa_environments,
             registered_repositories=tuple(
                 repo.name for repo in Sources(workspace, "settings").registered()
             ),
@@ -200,6 +217,8 @@ def add_auto_test_routes(
             trigger_jql=settings.trigger_jql,
             qa_status=settings.qa_status,
             blocked_status=settings.blocked_status,
+            use_capabilities=settings.use_capabilities,
+            allowed_mcp_servers=settings.allowed_mcp_servers,
             platforms=profiles,
         )
 
@@ -238,16 +257,19 @@ def add_auto_test_routes(
             raise
 
     @router.get(path + "/settings", response_model=PlatformControls)
-    def settings(workspace_id: UUID) -> PlatformControls:
+    def settings(workspace_id: UUID, response: Response) -> PlatformControls:
         registration = service.registry.find(workspace_id)
         if registration is None:
             raise WorkspaceNotFoundError("The Auto Test Workspace is not registered.")
+        response.headers["Cache-Control"] = "no-store"
         return controls(
             service.settings_store.load(workspace_id).auto_test, workspace_id, registration.path
         )
 
     @router.put(path + "/settings", response_model=PlatformControls)
-    async def update_settings(request: Request, workspace_id: UUID) -> PlatformControls:
+    async def update_settings(
+        request: Request, response: Response, workspace_id: UUID
+    ) -> PlatformControls:
         check_origin(request)
         try:
             payload = AutoTestSettings.model_validate_json(await request.body())
@@ -269,21 +291,31 @@ def add_auto_test_routes(
         ):
             raise InvalidInputError("Change the shared Jira site and project in the Jira panel.")
         validate_auto_test_settings(effective)
-        if effective.enabled and any(
+        added_servers = set(effective.allowed_mcp_servers) - set(
+            current.auto_test.allowed_mcp_servers
+        )
+        if added_servers and not added_servers.issubset(
+            await service.available_mcp_servers(workspace_id)
+        ):
+            raise InvalidInputError("Select an available QA MCP server.")
+        check_jira = effective.enabled and any(
             getattr(current.auto_test, field) != getattr(effective, field)
             for field in ("enabled", "jira_site", "jira_project", "trigger_jql")
-        ):
+        )
+        if check_jira:
             await service.jira(effective.jira_site).candidate(effective, frozenset())
+        if check_jira or added_servers:
             latest = service.settings_store.load(workspace_id)
             if latest.auto_test != current.auto_test:
                 raise PreflightError("Auto Test settings changed. Reload before saving again.")
             current = latest
         platform_update = None
         before = controls(current.auto_test, workspace_id, registration.path)
-        if "platforms" in payload.model_fields_set:
+        if payload.model_fields_set.intersection({"platforms", "qa_environments"}):
             expected = request.headers.get("If-Match")
             if expected and expected != f'"{before.platforms_version}"':
                 raise PreflightError("Platform settings changed. Reload before saving.")
+        if "platforms" in payload.model_fields_set:
             if any(
                 profile.repository not in before.registered_repositories
                 for profile in (payload.platforms or ())
@@ -293,7 +325,18 @@ def add_auto_test_routes(
                 workspace_id, payload.platforms
             )
         save_controls(registration.path, current, effective, platform_update)
+        response.headers["Cache-Control"] = "no-store"
         return controls(effective, workspace_id, registration.path)
+
+    @router.get(path + "/mcp", response_model=tuple[str, ...])
+    async def mcp_servers(workspace_id: UUID, response: Response) -> tuple[str, ...]:
+        response.headers["Cache-Control"] = "no-store"
+        return await service.available_mcp_servers(workspace_id)
+
+    @router.get(path + "/preflight", response_model=PreflightReport)
+    async def preflight(workspace_id: UUID, response: Response) -> PreflightReport:
+        response.headers["Cache-Control"] = "no-store"
+        return await service.preflight(workspace_id)
 
     @router.get(path + "/runs")
     def history(
@@ -328,6 +371,8 @@ def add_auto_test_routes(
     def run_detail(workspace_id: UUID, run_id: UUID) -> RunDetailResponse:
         store = service.store(workspace_id)
         run = store.load(run_id)
+        if run.workspace_id != workspace_id:
+            raise PreflightError("This Auto Test run belongs to a different Workspace.")
         cases: list[RunCaseDetail] = []
         if run.plan is not None:
             results = {result.case_id: result for result in run.results}
@@ -343,11 +388,13 @@ def add_auto_test_routes(
                         path=case.path,
                         primary_platform=case.primary_platform,
                         platforms=case.platforms,
+                        targets=case.targets(),
                         ac_refs=case.ac_refs,
                         preconditions=case.preconditions,
                         test_data=case.test_data,
                         steps=case.steps,
                         expected=case.expected,
+                        capability_checks=case.capability_checks,
                         status=result.status,
                         detail=result.detail,
                         observations=result.observations,
@@ -355,7 +402,10 @@ def add_auto_test_routes(
                     )
                 )
         return RunDetailResponse(
-            **_summary(run, store.stopping(run_id)).model_dump(),
+            **_summary(
+                run.model_copy(update={"has_log": store.log(run_id).exists()}),
+                store.stopping(run_id),
+            ).model_dump(),
             model_name=run.model_name,
             pilot=run.pilot,
             revisions=run.revisions,
@@ -363,6 +413,18 @@ def add_auto_test_routes(
             gaps=run.plan.gaps if run.plan else (),
             criteria=run.plan.criteria if run.plan else (),
             cases=tuple(cases),
+            blocked_origins=run.blocked_origins,
+        )
+
+    @router.get(path + "/runs/{run_id}/log")
+    def run_log(workspace_id: UUID, run_id: UUID) -> PlainTextResponse:
+        store = service.store(workspace_id)
+        if store.load(run_id).workspace_id != workspace_id:
+            raise PreflightError("This Auto Test run belongs to a different Workspace.")
+        redact = TestRedactor.from_settings(service.effective_settings(workspace_id), os.environ)
+        return PlainTextResponse(
+            store.log(run_id, redact).read(),
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
         )
 
     @router.post(path + "/runs", status_code=202)
@@ -374,7 +436,16 @@ def add_auto_test_routes(
         if workspace_id in children:
             raise PreflightError("An Auto Test process is already running for this Workspace.")
         if payload.retest is not None:
+            if payload.issue_key is not None:
+                raise InvalidInputError("Select either a retest or a pilot issue.")
             store.load(payload.retest)
+        if payload.issue_key is not None:
+            settings = service.settings_store.load(workspace_id).auto_test
+            if (
+                not settings.jira_site
+                or payload.issue_key.rsplit("-", 1)[0] != settings.jira_project
+            ):
+                raise InvalidInputError("Select an issue in the configured Auto Test Jira project.")
         args = (
             sys.executable,
             "-m",
@@ -388,6 +459,8 @@ def add_auto_test_routes(
         )
         if payload.retest is not None:
             args = (*args, "--retest", str(payload.retest))
+        if payload.issue_key is not None:
+            args = (*args, "--issue-key", payload.issue_key)
         children.add(workspace_id)
         try:
             process = await asyncio.create_subprocess_exec(
@@ -494,4 +567,8 @@ def _summary(run: TestRun, stopping: bool, *, attempt_count: int = 1) -> RunSumm
         publishable=run.status in {"completed", "blocked"}
         and not run.awaiting_legacy_clarification,
         attempt_count=attempt_count,
+        current_case_id=run.current_case_id,
+        current_step=run.current_step,
+        total_steps=run.total_steps,
+        has_log=run.has_log,
     )

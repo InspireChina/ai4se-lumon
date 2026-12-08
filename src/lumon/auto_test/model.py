@@ -9,13 +9,15 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.json_schema import SkipJsonSchema
 
-from lumon.auto_test.config import Platform
+from lumon.auto_test.config import Identifier, Platform, ProfileName
 
 ISSUE_PATTERN = r"^[A-Z][A-Z0-9_]*-[1-9][0-9]*$"
 CaseStatus = Literal["passed", "failed", "review", "blocked", "not_run"]
+IosStatus = Literal["passed", "failed", "review"]
 RunStatus = Literal["running", "completed", "blocked", "stopped", "interrupted"]
 Text = Annotated[str, Field(min_length=1, max_length=1200)]
 LoginAccountRef = Annotated[str, Field(pattern=r"^QA-[1-9][0-9]?-[1-9][0-9]?-[1-9][0-9]?$")]
+PlatformTarget = tuple[Platform, str | None]
 
 
 class Record(BaseModel):
@@ -31,6 +33,7 @@ class AcceptanceCriterion(Record):
 class Step(Record):
     platform: Platform
     action: Text
+    target: ProfileName | None = None
 
 
 class Check(Record):
@@ -38,6 +41,7 @@ class Check(Record):
     selector: Annotated[str, Field(min_length=1, max_length=500)]
     operator: Literal["visible", "not_visible", "text_equals", "text_contains"]
     expected: str
+    target: ProfileName | None = None
 
 
 class Case(Record):
@@ -53,10 +57,16 @@ class Case(Record):
     expected: Text
     checks: tuple[Check, ...] = Field(max_length=12)
     backend_repositories: tuple[str, ...] = Field(max_length=12)
+    capability_checks: tuple[Text, ...] = Field(default=(), max_length=8)
 
     @property
     def platforms(self) -> tuple[Platform, ...]:
         return tuple(dict.fromkeys(step.platform for step in self.steps))
+
+    def targets(self) -> tuple[PlatformTarget, ...]:
+        return tuple(
+            dict.fromkeys((item.platform, item.target) for item in (*self.steps, *self.checks))
+        )
 
 
 class ClarificationQuestion(Record):
@@ -91,17 +101,31 @@ class Artifact(Record):
     case_id: str | None = None
     platform: Platform | None = None
     attempt: int | None = None
+    target: str | None = None
 
 
 class Observation(Record):
-    platform: Platform
+    platform: Platform | Literal["capability"]
     expected: str
     actual: str
     matched: bool
     visible: bool
-    video_seconds: float
+    video_seconds: float | None
     attempt: int
-    recording: str
+    recording: str | None
+    target: str | None = None
+    status: IosStatus | None = None
+
+
+class CapabilityCheckOutcome(Record):
+    number: int = Field(ge=1, le=8)
+    server: Identifier | None
+    status: Literal["matched", "mismatch", "unverified"]
+    actual: Annotated[str, Field(min_length=1, max_length=500)]
+
+
+def platform_label(platform: str | None, target: str | None) -> str:
+    return f"{platform} [{target}]" if platform and target else (platform or "")
 
 
 class CaseResult(Record):
@@ -139,6 +163,11 @@ class TestRun(Record):
     pilot: bool = False
     clarification_run_id: UUID | None = None
     detail: str = ""
+    current_case_id: str | None = None
+    current_step: int | None = None
+    total_steps: int | None = None
+    blocked_origins: tuple[str, ...] = ()
+    has_log: bool = False
     revisions: tuple[Revision, ...] = ()
     builds: dict[str, str] = Field(default_factory=dict)
     plan: CasePlan | None = None
@@ -167,3 +196,15 @@ class PollResult(Record):
     detail: str = ""
     run_id: UUID | None = None
     checked_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class PreflightCheck(Record):
+    name: str
+    status: Literal["ready", "blocked", "restricted", "skipped"]
+    detail: str
+
+
+class PreflightReport(Record):
+    ready: bool
+    checks: tuple[PreflightCheck, ...]
+    qa_variables: dict[str, bool]

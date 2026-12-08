@@ -181,6 +181,7 @@
 }
 
 .at-card-command { grid-area: command; }
+.at-card-target { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .at-card-account { grid-area: account; }
 
@@ -432,4 +433,46 @@ body:has(.at-dialog-accounts[open]) { overflow: hidden; }
 @media (max-width: 500px) {
   .at-pair { grid-template-columns: minmax(0, 1fr); }
   .at-dialog-heading, .at-dialog-body, .at-dialog-footer { padding-inline: 14px; }
+}
+
+.at-field-hint { margin: 0; color: var(--muted); font-size: 12px; font-weight: 400; }
+
+.at-capability-settings {
+  min-width: 0;
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.at-capability-settings legend { font-weight: 650; }
+.at-capability-settings label { display: flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+.at-capability-settings p { margin: 0; }
+.at-setup { display: grid; gap: 10px; }
+.at-setup-step {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 6px;
+}
+.at-setup-variable { grid-column: 2 / 4; }
+
+@container auto-test-settings (max-width: 850px) {
+  .at-card {
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, .9fr) auto;
+    grid-template-areas: "identity identity edit" "command account account";
+    gap: 10px;
+  }
+}
+
+@container auto-test-settings (max-width: 560px) {
+  .auto-test-settings-panel .panel-heading,
+  .auto-test-settings-panel .settings-actions { padding: 14px; }
+  .auto-test-settings-panel .panel-heading h2 { font-size: 21px; }
+  .auto-test-settings-content { padding: 14px; gap: 18px; }
+  .auto-test-settings-fields { grid-template-columns: minmax(0, 1fr); gap: 11px; padding: 12px; }
+  .at-card {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "identity edit" "command command" "account account";
+  }
 }

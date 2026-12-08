@@ -1,43 +1,64 @@
-"""Build and run Chromium and iOS acceptance-test targets."""
+"""Build and run local Chromium and iOS acceptance-test targets."""
 
 from __future__ import annotations
 
 import asyncio
+import os
 import plistlib
+import re
 import signal
 import time
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from tempfile import TemporaryDirectory, mkdtemp
 from threading import Thread
 from typing import cast
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
 from uuid import UUID
+from xml.parsers.expat import ExpatError
 
 import httpx
-from playwright.async_api import Browser, Page, Route, WebSocketRoute, async_playwright
-from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import Browser, ConsoleMessage
 
 from lumon.auto_test.config import (
+    IDENTIFIER_PATTERN,
     AutoTestSettings,
     IosTarget,
     Platform,
+    PlatformEnvironment,
+    PlatformProfile,
     TargetSetup,
     TestEnvironment,
     WebTarget,
-    https_origin,
 )
-from lumon.auto_test.drivers import Screen, WebScreen, origin
-from lumon.auto_test.ios_computer import IosComputerUse, IosScreen, prepare_ios_computer_use
-from lumon.auto_test.isolation import isolated_chromium, offline_build
-from lumon.auto_test.platforms import ios_environment, ios_login_setup, web_login_setup
-from lumon.auto_test.process import build_environment, command, owned_process
+from lumon.auto_test.diagnostics import RunLog, TestRedactor
+from lumon.auto_test.drivers import MAX_PNG_BYTES, Screen, WebScreen, origin, validated_png
+from lumon.auto_test.ios_computer import IosScreen, prepare_ios_computer_use
+from lumon.auto_test.isolation import local_chromium
+from lumon.auto_test.model import PlatformTarget
+from lumon.auto_test.platforms import (
+    platform_login_setup,
+    select_ios_environment,
+    select_web_environment,
+)
+from lumon.auto_test.process import ProcessOutput, build_environment, command, owned_process
 from lumon.auto_test.sources import Sources
-from lumon.auto_test.targets import IosChoice, WebChoice, ios_target, web_environment, web_target
+from lumon.auto_test.targets import (
+    IosChoice,
+    IosEnvironmentChoice,
+    WebChoice,
+    available_iphone,
+    ios_target,
+    web_environment,
+    web_target,
+)
 from lumon.errors import PreflightError
+
+SIMULATOR_NAME = "Lumon Auto Test"
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,102 +70,284 @@ class Recording:
 
 @dataclass(frozen=True, slots=True)
 class WebBuild:
-    profile: WebTarget
     browser: Browser
-    origin: str
-    approved_origins: tuple[str, ...]
+    start_url: str
+    setup: tuple[TargetSetup, ...]
+    environment: TestEnvironment
+    deployed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class IosBuild:
-    profile: IosTarget
     app: Path
+    bundle_id: str
     udid: str
-    computer: IosComputerUse
+    setup: tuple[TargetSetup, ...] = ()
+    login_selection: tuple[str, PlatformEnvironment] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class IosRecording:
+    build: IosBuild
+    path: Path
+    started: float
+    app_pid: int | None = None
+
+    async def scoped_screen(self) -> IosScreen:
+        if self.app_pid is None:
+            raise PreflightError("The simulator did not return the iOS test app process.")
+        computer = await prepare_ios_computer_use(self.build.udid)
+        return IosScreen(computer, self.app_pid, self.path.parent)
+
+    async def capture_png(self) -> bytes:
+        with TemporaryDirectory(prefix="lumon-ios-screen-", dir=self.path.parent) as directory:
+            image = Path(directory) / "screen.png"
+            await command(
+                ("xcrun", "simctl", "io", self.build.udid, "screenshot", str(image)),
+                label="Capture the Auto Test simulator",
+            )
+            with image.open("rb") as stream:
+                return validated_png(stream.read(MAX_PNG_BYTES + 1))
+
+
+@dataclass(frozen=True, slots=True)
+class _SimulatorApp:
+    path: Path
+    bundle_id: str
+    version: str
 
 
 class TestRuntime:
     def __init__(
-        self, settings: AutoTestSettings, sources: Sources, directory: Path, stack: AsyncExitStack
+        self,
+        settings: AutoTestSettings,
+        sources: Sources,
+        directory: Path,
+        stack: AsyncExitStack,
+        *,
+        log: RunLog | None = None,
+        redactor: TestRedactor | None = None,
     ) -> None:
         self.settings = settings
         self.sources = sources
         self.directory = directory
         self.stack = stack
-        self.web: WebBuild | None = None
-        self.ios: IosBuild | None = None
+        self.log = log
+        self.redactor = redactor or TestRedactor.from_settings(settings, os.environ)
+        self.webs: dict[str, WebBuild] = {}
+        self._web_choices: dict[str, tuple[PlatformEnvironment | None, WebChoice | None, str]] = {}
+        self._default_web: str | None = None
+        self._browser: Browser | None = None
+        self.ios_builds: dict[str | None, IosBuild] = {}
+        self._started_ios: set[str] = set()
+        self._ios_choices: dict[
+            str | None, tuple[str, PlatformEnvironment | None, IosChoice | None, str]
+        ] = {}
+
+    @property
+    def web(self) -> WebBuild | None:
+        return next(iter(self.webs.values()), None)
 
     async def build(
-        self, platform: Platform, *, choice: WebChoice | IosChoice | None = None
+        self,
+        platform: Platform,
+        *,
+        choice: WebChoice | IosEnvironmentChoice | None = None,
+        target_name: str | None = None,
     ) -> str:
-        target = self.settings.web if platform == "web" else self.settings.ios
-        selection = target or choice
-        if selection is None:
-            raise PreflightError(f"The Agent did not find a supported {platform} build target.")
-        if target is None and self.settings.platforms is not None:
-            profiles = [
-                profile for profile in self.settings.platforms if profile.platform == platform
-            ]
-            if profiles and selection.repository not in {
-                profile.repository for profile in profiles
-            }:
-                raise PreflightError(
-                    f"The selected {platform} repository is not configured for this platform."
-                )
-        source = await self.sources.pin(selection.repository)
-        if target is None and platform == "web" and isinstance(choice, WebChoice):
-            target = web_target(choice, source.path)
-        if target is None and platform == "ios" and isinstance(choice, IosChoice):
-            target = await ios_target(choice, source.path)
-        if target is None:
-            raise PreflightError(f"The selected build target does not match {platform}.")
-        if isinstance(target, WebTarget):
-            environment = web_environment(target)
-            approved = self.settings.qa_environments.get(environment, ())
-            if environment in {"staging", "uat"} and not approved:
-                raise PreflightError(
-                    f"No HTTPS origins are approved for the {environment} environment."
-                )
-            target = target.model_copy(update={"environment": environment})
-        checkout = await source.copy_for_build(self.directory / platform)
-        directory = (
-            _inside(checkout, target.directory) if isinstance(target, WebTarget) else checkout
-        )
-        for number, arguments in enumerate(target.build, 1):
-            build_arguments = (
-                offline_build(arguments) if isinstance(target, WebTarget) else arguments
+        if platform == "web":
+            return await self._prepare_web(
+                choice if isinstance(choice, WebChoice) else None, target_name=target_name
             )
+        return await self._prepare_ios(
+            choice if isinstance(choice, IosEnvironmentChoice) else None, target_name=target_name
+        )
+
+    async def _prepare_web(self, choice: WebChoice | None, *, target_name: str | None) -> str:
+        selection = select_web_environment(self.settings, choice, target_name=target_name)
+        profile, environment = selection or (None, None)
+        key = profile.name if profile is not None else "web"
+        deployed = bool(environment and environment.app_url)
+        local = (
+            choice.model_copy(update={"target": None, "environment_name": None})
+            if choice is not None and not deployed
+            else None
+        )
+        previous = self._web_choices.get(key)
+        if previous is not None:
+            if (environment, local) != previous[:2]:
+                raise PreflightError("A Web platform cannot use two builds in the same run.")
+            identity = previous[2]
+        else:
+            if profile is not None and environment is not None and deployed:
+                build, identity = await self._deployed_web(profile, environment)
+            else:
+                build, identity = await self._prepare_local_web(local, profile, environment)
+            self.webs[key] = build
+            self._web_choices[key] = (environment, local, identity)
+        if target_name is None:
+            self._default_web = key
+        return identity
+
+    async def _prepare_local_web(
+        self,
+        choice: WebChoice | None,
+        profile: PlatformProfile | None,
+        environment: PlatformEnvironment | None,
+    ) -> tuple[WebBuild, str]:
+        target = self.settings.web
+        if target is not None and profile is not None and target.repository != profile.repository:
+            target = None
+        if (
+            target is not None
+            and environment is not None
+            and web_environment(target) != environment.kind
+        ):
+            target = None
+        if choice is None and target is None:
+            raise PreflightError("The Agent did not find a supported web build target.")
+        configured = choice or target
+        assert configured is not None
+        source = await self.sources.pin(configured.repository)
+        if choice is not None:
+            target = web_target(
+                choice,
+                source.path,
+                configured_environment=environment.kind if environment is not None else None,
+            )
+        assert target is not None
+        if environment is not None and environment.setup:
+            target = target.model_copy(update={"setup": environment.setup})
+        web_environment(target)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        destination = Path(mkdtemp(prefix="web-", dir=self.directory)) / "source"
+        checkout = await source.copy_for_build(destination)
+        directory = _inside(checkout, target.directory)
+        await self._build_steps("web", target, directory)
+        return await self._build_web(target, directory, source.revision.sha)
+
+    async def _prepare_ios(
+        self, choice: IosEnvironmentChoice | None, *, target_name: str | None
+    ) -> str:
+        profile, environment = select_ios_environment(
+            self.settings, choice, target_name=target_name
+        ) or (None, None)
+        configured = profile or choice or self.settings.ios
+        if configured is None:
+            raise PreflightError("Select a configured iOS platform or an Xcode project.")
+        legacy = self.settings.ios
+        if legacy is not None and legacy.repository != configured.repository:
+            legacy = None
+        xcode = None
+        if not (legacy or (environment and environment.build_command)) and isinstance(
+            choice, IosChoice
+        ):
+            xcode = choice.model_copy(update={"target": None, "environment_name": None})
+        selection = (configured.repository, environment, xcode)
+        previous = self._ios_choices.get(target_name)
+        if previous is not None:
+            if selection != previous[:3]:
+                raise PreflightError("An iOS platform cannot use two builds in the same run.")
+            return previous[3]
+        build, identity = await self._build_ios(configured.repository, environment, legacy, xcode)
+        setup = environment.setup if environment is not None else ()
+        login_selection = (profile.name, environment) if profile and environment else None
+        build = replace(
+            build, setup=setup or (legacy.setup if legacy else ()), login_selection=login_selection
+        )
+        self.ios_builds[target_name] = build
+        self._ios_choices[target_name] = (*selection, identity)
+        return identity
+
+    async def _build_steps(
+        self, platform: Platform, target: WebTarget | IosTarget, directory: Path
+    ) -> None:
+        for number, arguments in enumerate(target.build, 1):
             await command(
-                build_arguments,
+                arguments,
                 label=f"{platform} build step {number}",
                 cwd=directory,
                 timeout=1800,
+                log=self.log,
             )
-        if isinstance(target, WebTarget):
-            return await self._build_web(target, directory, source.revision.sha)
-        return await self._build_ios(target, checkout, source.revision.sha)
 
-    async def _build_web(self, target: WebTarget, checkout: Path, sha: str) -> str:
-        environment: TestEnvironment = web_environment(target)
+    async def _build_web(self, target: WebTarget, checkout: Path, sha: str) -> tuple[WebBuild, str]:
+        environment = web_environment(target)
         output = _inside(checkout, target.output)
         if not (output / "index.html").is_file():
             raise PreflightError("The Web build did not produce an index.html file.")
         address = await self.stack.enter_async_context(_serve(output, target.base_path))
-        playwright = await self.stack.enter_async_context(async_playwright())
-        browser = await self.stack.enter_async_context(
-            isolated_chromium(playwright.chromium, self.directory)
-        )
-        approved = self.settings.qa_environments.get(environment, ())
-        self.web = WebBuild(target, browser, address, approved)
-        return f"{target.repository}@{sha} · {environment} · Chromium {browser.version}"
+        browser = await self._chromium()
+        build = WebBuild(browser, address + target.start_path, target.setup, environment)
+        return build, f"{target.repository}@{sha} · {environment} · Chromium {browser.version}"
 
-    async def _build_ios(self, target: IosTarget, checkout: Path, sha: str) -> str:
+    async def _deployed_web(
+        self, profile: PlatformProfile, env: PlatformEnvironment
+    ) -> tuple[WebBuild, str]:
+        app_origin = origin(env.app_url)
+        browser = await self._chromium()
+        build = WebBuild(browser, env.app_url, env.setup, env.kind, deployed=True)
+        return build, f"{profile.name} · {env.name} · {app_origin} · Chromium {browser.version}"
+
+    async def _chromium(self) -> Browser:
+        if self._browser is None:
+            self._browser = await self.stack.enter_async_context(
+                local_chromium(redact=self.redactor)
+            )
+        return self._browser
+
+    async def _build_ios(
+        self,
+        repository: str,
+        environment: PlatformEnvironment | None,
+        legacy: IosTarget | None,
+        choice: IosChoice | None,
+    ) -> tuple[IosBuild, str]:
+        custom = environment if environment and environment.build_command else None
+        if custom is None and legacy is None and choice is None:
+            raise PreflightError("Select a shared Xcode scheme or set an iOS build command.")
+        source = await self.sources.pin(repository)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        directory = Path(mkdtemp(prefix="ios-", dir=self.directory))
+        checkout = await source.copy_for_build(directory / "source")
+        if custom is not None:
+            app = await self._custom_ios(custom, checkout)
+            device_type, runtime = await available_iphone()
+        else:
+            target = legacy
+            if target is None:
+                assert choice is not None
+                target = await ios_target(choice, source.path)
+            device_type, runtime = target.device_type, target.runtime
+            await self._build_steps("ios", target, checkout)
+            app = await self._xcode_ios(target, checkout, directory / "derived-data")
+        async with AsyncExitStack() as provision:
+            udid = await provision.enter_async_context(_simulator(device_type, runtime))
+            build = IosBuild(app.path, app.bundle_id, udid)
+            await _install_ios(build, self.log)
+            self.stack.push_async_exit(provision.pop_all())
+        identity = f"{repository}@{source.revision.sha} · {app.bundle_id} {app.version} · {runtime}"
+        return build, identity
+
+    async def _custom_ios(self, environment: PlatformEnvironment, checkout: Path) -> _SimulatorApp:
+        await command(
+            ("/bin/zsh", "-fc", environment.build_command),
+            label="Custom iOS simulator build",
+            cwd=checkout,
+            timeout=1800,
+            log=self.log,
+            redact=self.redactor,
+        )
+        if environment.app_path:
+            app = _inside(checkout, environment.app_path)
+            return _verify_app(app, _app_info(app), environment.bundle_id)
+        app, info = _find_simulator_app(checkout)
+        return _verify_app(app, info, environment.bundle_id)
+
+    async def _xcode_ios(self, target: IosTarget, checkout: Path, products: Path) -> _SimulatorApp:
         project = _inside(checkout, target.project)
         if not project.is_dir():
             raise PreflightError("The configured Xcode project is unavailable after preparation.")
-        udid = await self.stack.enter_async_context(_simulator(target))
-        computer = await prepare_ios_computer_use(udid)
-        products = self.directory / "derived-data"
         project_flag = "-workspace" if project.suffix == ".xcworkspace" else "-project"
         await command(
             (
@@ -158,7 +361,7 @@ class TestRuntime:
                 "-sdk",
                 "iphonesimulator",
                 "-destination",
-                f"platform=iOS Simulator,id={udid}",
+                "generic/platform=iOS Simulator",
                 "-derivedDataPath",
                 str(products),
                 "CODE_SIGNING_ALLOWED=NO",
@@ -167,205 +370,219 @@ class TestRuntime:
             label="Xcode simulator build",
             cwd=checkout,
             timeout=1800,
+            log=self.log,
         )
         app = _inside(
             products, f"Build/Products/{target.configuration}-iphonesimulator/{target.app}"
         )
-        version = _verify_app(app, target.bundle_id)
-        self.ios = IosBuild(target, app, udid, computer)
-        return f"{target.repository}@{sha} · {target.bundle_id} {version} · {target.runtime}"
+        return _verify_app(app, _app_info(app), target.bundle_id)
+
+    def selected_webs(self, targets: tuple[PlatformTarget, ...]) -> tuple[WebBuild, ...]:
+        builds: list[WebBuild] = []
+        for platform, name in targets:
+            key = name if name is not None else self._default_web
+            if platform == "web" and key in self.webs:
+                builds.append(self.webs[key])
+        return tuple(builds)
+
+    def _web_build(self, target_name: str | None) -> WebBuild:
+        key = target_name if target_name is not None else self._default_web
+        if key is None or key not in self.webs:
+            raise PreflightError("The selected Web QA build is unavailable.")
+        return self.webs[key]
 
     async def verify_backends(
-        self, repositories: tuple[str, ...], *, platforms: tuple[Platform, ...] = ("web", "ios")
+        self, repositories: tuple[str, ...], *, targets: tuple[PlatformTarget, ...] | None = None
     ) -> None:
+        webs = tuple(self.webs.values()) if targets is None else self.selected_webs(targets)
+        if any(build.deployed for build in webs):
+            repositories = (
+                *repositories,
+                *(backend.repository for backend in self.settings.backends),
+            )
         if not repositories:
             return
-        approved: set[str] = set()
-        if "web" in platforms and self.web is not None:
-            approved.update(self.web.approved_origins)
-        if "ios" in platforms and self.ios is not None:
-            environment = ios_environment(self.ios.profile)
-            if environment is not None:
-                approved.update(self.settings.qa_environments.get(environment, ()))
-        probes = {backend.repository: backend.version_url for backend in self.settings.backends}
         async with httpx.AsyncClient(timeout=10, follow_redirects=False, trust_env=False) as client:
             for repository in dict.fromkeys(repositories):
-                url = probes.get(repository)
-                if url is None or https_origin(url) not in approved:
+                urls = tuple(
+                    backend.version_url
+                    for backend in self.settings.backends
+                    if backend.repository == repository
+                )
+                if not urls:
                     raise PreflightError(
-                        f"Use a version probe for {repository} in the selected test environment."
+                        f"Set a version probe for {repository} in the Auto Test settings."
                     )
                 source = await self.sources.pin(repository)
-                try:
-                    response = await client.get(url)
-                    response.raise_for_status()
-                    value: object = response.json()
-                except (httpx.HTTPError, ValueError) as exc:
-                    raise PreflightError(
-                        f"Unable to verify the QA deployment for {repository}."
-                    ) from exc
-                if (
-                    not isinstance(value, dict)
-                    or cast(dict[str, object], value).get("revision") != source.revision.sha
-                ):
-                    raise PreflightError(
-                        f"The QA deployment for {repository} does not match the pinned revision."
-                    )
+                for url in dict.fromkeys(urls):
+                    await _verify_backend(client, url, repository, source.revision.sha)
 
     @asynccontextmanager
     async def record(
-        self, platform: Platform, path: Path, *, login_account: str | None = None
-    ) -> AsyncGenerator[Recording]:
-        if platform == "web" and self.web is not None:
-            setup, credentials = web_login_setup(self.settings, self.web.profile, login_account)
-            async with _web_recording(self.web, path, setup, credentials) as recording:
-                yield recording
-        elif platform == "ios" and self.ios is not None:
-            setup, credentials = ios_login_setup(self.settings, self.ios.profile, login_account)
-            async with _ios_recording(self.ios, path, setup, credentials) as recording:
+        self,
+        platform: Platform,
+        path: Path,
+        *,
+        target_name: str | None = None,
+        login_account: str | None = None,
+    ) -> AsyncGenerator[Recording | IosRecording]:
+        if platform == "web":
+            web = self._web_build(target_name)
+            key = target_name or self._default_web
+            stored = self._web_choices.get(key) if key is not None else None
+            environment = stored[0] if stored else None
+            selection = (key, environment) if key is not None and environment is not None else None
+            setup, credentials = platform_login_setup(
+                self.settings, platform, selection, web.setup, login_account
+            )
+            async with _web_recording(
+                replace(web, setup=setup),
+                path,
+                redactor=self.redactor,
+                log=self.log,
+                credentials=credentials,
+            ) as recording:
                 yield recording
         else:
-            raise PreflightError(f"The {platform} QA build is unavailable.")
+            build = self.ios_builds.get(target_name)
+            if build is None:
+                raise PreflightError("The selected iOS build is unavailable.")
+            reinstall = build.udid in self._started_ios
+            self._started_ios.add(build.udid)
+            setup, credentials = platform_login_setup(
+                self.settings, platform, build.login_selection, build.setup, login_account
+            )
+            async with _ios_recording(
+                build, path, reinstall=reinstall, log=self.log, setup=setup, credentials=credentials
+            ) as recording:
+                yield recording
 
 
-async def forward_web_request(route: Route, origins: frozenset[str]) -> bool:
-    url = route.request.url
-    if origin(url) not in origins:
-        return False
-    # Forward each redirect only after checking its target against the run's scope.
-    response = await route.fetch(max_redirects=0, timeout=20000)
+async def _verify_backend(
+    client: httpx.AsyncClient, url: str, repository: str, revision: str
+) -> None:
     try:
-        location = response.headers.get("location")
-        if (
-            location
-            and 300 <= response.status < 400
-            and origin(urljoin(url, location)) not in origins
-        ):
-            return False
-        await route.fulfill(response=response)
-        return True
-    finally:
-        await response.dispose()
+        response = await client.get(url)
+        response.raise_for_status()
+        value: object = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise PreflightError(f"Unable to verify the QA deployment for {repository}.") from exc
+    if not isinstance(value, dict) or cast(dict[str, object], value).get("revision") != revision:
+        raise PreflightError(
+            f"The QA deployment for {repository} does not match the pinned revision."
+        )
 
 
 @asynccontextmanager
 async def _web_recording(
-    build: WebBuild, path: Path, setup: tuple[TargetSetup, ...], credentials: Mapping[str, str]
+    build: WebBuild,
+    path: Path,
+    *,
+    redactor: TestRedactor,
+    log: RunLog | None,
+    credentials: Mapping[str, str] | None = None,
 ) -> AsyncGenerator[Recording]:
-    origins = frozenset((build.origin, *build.approved_origins))
     context = await build.browser.new_context(
         viewport={"width": 1280, "height": 800},
         device_scale_factor=1,
-        service_workers="block",
         accept_downloads=False,
     )
-
-    async def route_request(route: Route) -> None:
-        if await forward_web_request(route, origins):
-            return
-        screen.network_error = (
-            "The Web app requested a service outside the selected test environment."
-        )
-        await route.abort()
-
-    async def route_socket(route: WebSocketRoute) -> None:
-        screen.network_error = "WebSockets are unavailable in the isolated Auto Test browser."
-        await route.close()
-
-    async def close_popup(popup: Page) -> None:
-        await popup.close()
-
     try:
         page = await context.new_page()
-        screen = WebScreen(page, origins)
-        await context.route("**/*", route_request)
-        await context.route_web_socket("**/*", route_socket)
-        page.on("popup", close_popup)
-        try:
-            await page.goto(
-                build.origin + build.profile.start_path,
-                wait_until="domcontentloaded",
-                timeout=25000,
-            )
-        except PlaywrightError as exc:
-            if screen.network_error:
-                raise PreflightError(screen.network_error) from exc
-            raise
-        await screen.require_target()
-        await screen.setup(setup, credentials=credentials)
-        await screen.require_target()
+        screen = WebScreen(page, redactor=redactor, secret_selectors=_fill_selectors(build.setup))
+        if log is not None:
+            log.append(f"Start Chromium session for {origin(build.start_url)}\n")
+            page.on("console", partial(_log_console, log=log))
+        await page.goto(build.start_url, wait_until="domcontentloaded", timeout=25000)
+        await screen.setup(build.setup, credentials=credentials)
         await page.screencast.start(path=path, size={"width": 1280, "height": 800})
         try:
             yield Recording(screen, path, time.monotonic())
         finally:
             await page.screencast.stop()
-        await screen.require_target()
     finally:
         await context.close()
 
 
+def _fill_selectors(setup: tuple[TargetSetup, ...]) -> tuple[str, ...]:
+    return tuple(step.selector for step in setup if step.action == "fill")
+
+
+def _log_console(message: ConsoleMessage, *, log: RunLog) -> None:
+    if message.type in {"warning", "error"}:
+        log.append(f"Chromium {message.type}: {message.text}\n")
+
+
 @asynccontextmanager
 async def _ios_recording(
-    build: IosBuild, path: Path, setup: tuple[TargetSetup, ...], credentials: Mapping[str, str]
-) -> AsyncGenerator[Recording]:
-    app_pid = await _start_ios_app(build)
-    screen = IosScreen(build.computer, app_pid, path.parent)
-    await screen.setup(setup, credentials=credentials)
-    await screen.require_target()
+    build: IosBuild,
+    path: Path,
+    *,
+    reinstall: bool,
+    log: RunLog | None,
+    setup: tuple[TargetSetup, ...] = (),
+    credentials: Mapping[str, str] | None = None,
+) -> AsyncGenerator[IosRecording]:
+    try:
+        await command(
+            ("xcrun", "simctl", "terminate", build.udid, build.bundle_id),
+            label="Stop the prior iOS test app",
+        )
+    except PreflightError:
+        # simctl exits with an error when the app is not running.
+        pass
+    if reinstall:
+        await command(
+            ("xcrun", "simctl", "uninstall", build.udid, build.bundle_id),
+            label="Remove prior iOS app data",
+            log=log,
+        )
+        await _install_ios(build, log)
+    launch = await command(
+        ("xcrun", "simctl", "launch", build.udid, build.bundle_id),
+        label="Launch the iOS test app",
+        read=True,
+        log=log,
+    )
+    match = re.fullmatch(rf"{re.escape(build.bundle_id)}: ([1-9][0-9]*)", launch.decode().strip())
+    app_pid = int(match[1]) if match else None
+    await command(
+        ("open", "-a", "Simulator", "--args", "-CurrentDeviceUDID", build.udid),
+        label="Open the Auto Test simulator window",
+        log=log,
+    )
+    if setup:
+        login = await IosRecording(build, path, time.monotonic(), app_pid).scoped_screen()
+        await login.setup(setup, credentials=credentials)
     async with owned_process(
-        (
-            "xcrun",
-            "simctl",
-            "io",
-            build.udid,
-            "recordVideo",
-            "--codec=h264",
-            str(path),
-        ),
+        ("xcrun", "simctl", "io", build.udid, "recordVideo", "--codec=h264", str(path)),
         stop_signal=signal.SIGINT,
         environment=build_environment(),
+        output=ProcessOutput(log) if log is not None else None,
     ) as recorder:
         await asyncio.sleep(1)
         if recorder.returncode is not None:
             raise PreflightError("The iOS screen recorder could not start.")
-        yield Recording(screen, path, time.monotonic())
+        yield IosRecording(build, path, time.monotonic(), app_pid)
 
 
-async def _start_ios_app(build: IosBuild) -> int:
-    for action in ("shutdown", "erase"):
-        await command(("xcrun", "simctl", action, build.udid), label="Reset the iOS test simulator")
-    await command(
-        ("xcrun", "simctl", "bootstatus", build.udid, "-b"),
-        label="Boot the iOS test simulator",
-        timeout=240,
-    )
+async def _install_ios(build: IosBuild, log: RunLog | None) -> None:
     await command(
         ("xcrun", "simctl", "install", build.udid, str(build.app)),
         label="Install the iOS test app",
-        timeout=120,
+        log=log,
     )
-    output = await command(
-        ("xcrun", "simctl", "launch", build.udid, build.profile.bundle_id),
-        label="Launch the iOS test app",
-        read=True,
-        timeout=120,
-    )
-    prefix = f"{build.profile.bundle_id}: "
-    text = output.decode().strip()
-    if not text.startswith(prefix) or not text[len(prefix) :].isdigit():
-        raise PreflightError("The simulator did not return the iOS test app process.")
-    return int(text[len(prefix) :])
 
 
 @asynccontextmanager
-async def _simulator(profile: IosTarget) -> AsyncGenerator[str]:
+async def _simulator(device_type: str, runtime: str) -> AsyncGenerator[str]:
     raw = await command(
-        ("xcrun", "simctl", "create", "Lumon Auto Test", profile.device_type, profile.runtime),
+        ("xcrun", "simctl", "create", SIMULATOR_NAME, device_type, runtime),
         label="Create the Auto Test simulator",
         read=True,
     )
     try:
-        udid = str(UUID(raw.decode().strip())).upper()
+        udid = str(UUID(raw.decode().strip()))
     except ValueError as exc:
         raise PreflightError("Xcode did not return the Auto Test simulator ID.") from exc
     try:
@@ -428,21 +645,62 @@ async def _serve(directory: Path, base: str = "/") -> AsyncGenerator[str]:
 
 
 def _inside(root: Path, relative: str) -> Path:
-    candidate = (root / relative).resolve()
+    try:
+        candidate = (root / relative).resolve()
+    except RuntimeError as exc:
+        raise PreflightError("An Auto Test build path contains a symlink loop.") from exc
     if not candidate.is_relative_to(root.resolve()):
         raise PreflightError("An Auto Test build path escaped the run directory.")
     return candidate
 
 
-def _verify_app(app: Path, bundle_id: str) -> str:
+def _app_info(app: Path) -> dict[str, object]:
+    if app.suffix != ".app" or not app.is_dir():
+        raise PreflightError("The iOS build did not produce the specified .app directory.")
+    info_path = _inside(app, "Info.plist")
+    if not info_path.is_file():
+        raise PreflightError("The built .app has no readable Info.plist.")
     try:
-        with (app / "Info.plist").open("rb") as stream:
-            info = cast(dict[str, object], plistlib.load(stream))
-    except (ValueError, OSError, plistlib.InvalidFileException) as exc:
-        raise PreflightError("The Xcode build did not produce the configured iOS app.") from exc
-    if (
-        info.get("CFBundleIdentifier") != bundle_id
-        or info.get("DTPlatformName") != "iphonesimulator"
-    ):
-        raise PreflightError("The built app does not match the configured simulator bundle.")
-    return f"{info.get('CFBundleShortVersionString', '?')} ({info.get('CFBundleVersion', '?')})"
+        with info_path.open("rb") as stream:
+            info: object = plistlib.load(stream)
+    except (ValueError, OSError, ExpatError) as exc:
+        raise PreflightError("The built .app has no readable Info.plist.") from exc
+    if not isinstance(info, dict):
+        raise PreflightError("The built .app has an invalid Info.plist.")
+    return cast(dict[str, object], info)
+
+
+def _find_simulator_app(checkout: Path) -> tuple[Path, dict[str, object]]:
+    ignored = {".git", "node_modules", "Pods", "vendor", "SourcePackages", "Index.noindex"}
+    match: tuple[Path, dict[str, object]] | None = None
+    for directory, names, _ in checkout.walk():
+        apps = [directory / name for name in names if name.endswith(".app")]
+        names[:] = [name for name in names if name not in ignored and not name.endswith(".app")]
+        for app in apps:
+            try:
+                info = _app_info(app)
+            except PreflightError:
+                continue
+            if info.get("DTPlatformName") != "iphonesimulator":
+                continue
+            if match is not None:
+                raise PreflightError("The build produced multiple simulator apps. Set app_path.")
+            match = (app, info)
+    if match is None:
+        raise PreflightError(
+            "No simulator .app was found in the source copy. Build for iphonesimulator "
+            "and check app_path."
+        )
+    return match
+
+
+def _verify_app(app: Path, info: dict[str, object], expected_bundle: str) -> _SimulatorApp:
+    if info.get("DTPlatformName") != "iphonesimulator":
+        raise PreflightError("The built .app must use the iphonesimulator SDK.")
+    bundle_id = info.get("CFBundleIdentifier")
+    if not isinstance(bundle_id, str) or not re.fullmatch(IDENTIFIER_PATTERN, bundle_id):
+        raise PreflightError("Set a valid CFBundleIdentifier in the built .app Info.plist.")
+    if expected_bundle and bundle_id != expected_bundle:
+        raise PreflightError("The built .app bundle ID does not match the configured bundle ID.")
+    version = f"{info.get('CFBundleShortVersionString', '?')} ({info.get('CFBundleVersion', '?')})"
+    return _SimulatorApp(app, bundle_id, version)

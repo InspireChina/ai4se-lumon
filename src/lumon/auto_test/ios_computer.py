@@ -16,7 +16,7 @@ from lumon.auto_test.process import build_environment, command, owned_process
 from lumon.errors import PreflightError
 
 _VERSION = "2.7.0"
-_TOOLS = (
+IOS_TOOLS = (
     "snapshot_ui",
     "touch",
     "type_text",
@@ -40,7 +40,7 @@ class IosComputerUse:
         return {
             "command": str(self.executable),
             "args": ["mcp"],
-            "enabled_tools": list(_TOOLS),
+            "enabled_tools": list(IOS_TOOLS),
             "env": {
                 "XCODEBUILDMCP_SIMULATOR_ID": self.simulator_id,
                 "XCODEBUILDMCP_ENABLED_WORKFLOWS": "ui-automation",
@@ -137,7 +137,10 @@ class IosScreen(Screen):
         del action
         raise PreflightError("Use the iOS computer-use skill for simulator actions.")
 
-    async def element(self, selector: str, *, read_text: bool) -> tuple[bool, str]:
+    async def element(
+        self, selector: str, *, read_text: bool, wait: bool = True
+    ) -> tuple[bool, str]:
+        del wait
         match = self._element(selector)
         if match is None:
             return False, ""

@@ -3,6 +3,7 @@ import type {
   AgentSettings,
   AgentSettingsUpdate,
   AutoTestHistory,
+  AutoTestPreflight,
   AutoTestRunDetail,
   AutoTestSettings,
   AutoTestWorkbookSheet,
@@ -53,16 +54,17 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function request<T>(path: string, init?: RequestInit, format: "json" | "text" = "json"): Promise<T> {
   const response = await fetch(path, {
     ...init,
     headers: {
-      Accept: "application/json",
+      Accept: format === "text" ? "text/plain" : "application/json",
       ...(init?.body ? { "Content-Type": "application/json" } : {}),
       ...init?.headers,
     },
   });
   const text = await response.text();
+  if (response.ok && format === "text") return text as T;
   let payload: unknown = null;
   if (text) {
     try {
@@ -86,6 +88,9 @@ export const dashboardApi = {
   autoTestSettings(workspaceId: string): Promise<AutoTestSettings> {
     return request(`/api/workspaces/${workspaceId}/auto-test/settings`, { cache: "no-store" });
   },
+  autoTestMcpServers(workspaceId: string): Promise<string[]> {
+    return request(`/api/workspaces/${workspaceId}/auto-test/mcp`, { cache: "no-store" });
+  },
   saveAutoTestSettings(workspaceId: string, settings: Partial<AutoTestSettings>): Promise<AutoTestSettings> {
     const { platforms_version: version, ...patch } = settings;
     return request(`/api/workspaces/${workspaceId}/auto-test/settings`, {
@@ -99,6 +104,12 @@ export const dashboardApi = {
   },
   autoTestRun(workspaceId: string, runId: string, signal: AbortSignal): Promise<AutoTestRunDetail> {
     return request(`/api/workspaces/${workspaceId}/auto-test/runs/${runId}`, { cache: "no-store", signal });
+  },
+  autoTestLog(workspaceId: string, runId: string, signal: AbortSignal): Promise<string> {
+    return request(`/api/workspaces/${workspaceId}/auto-test/runs/${runId}/log`, { cache: "no-store", signal }, "text");
+  },
+  autoTestPreflight(workspaceId: string): Promise<AutoTestPreflight> {
+    return request(`/api/workspaces/${workspaceId}/auto-test/preflight`, { cache: "no-store" });
   },
   resetAutoTestWorkflow(workspaceId: string, revision: string): Promise<AutoTestWorkflow> {
     return request(`/api/workspaces/${workspaceId}/auto-test/workflow?revision=${encodeURIComponent(revision)}`, { method: "DELETE" });
@@ -119,8 +130,10 @@ export const dashboardApi = {
   autoTestWorkbookPreview(fileUrl: string, signal: AbortSignal): Promise<AutoTestWorkbookSheet[]> {
     return request(`${fileUrl}/preview`, { cache: "no-store", signal });
   },
-  startAutoTest(workspaceId: string, retest?: string): Promise<{ accepted: boolean }> {
-    return request(`/api/workspaces/${workspaceId}/auto-test/runs`, { method: "POST", body: JSON.stringify({ retest }) });
+  startAutoTest(workspaceId: string, retest?: string, issueKey?: string): Promise<{ accepted: boolean }> {
+    return request(`/api/workspaces/${workspaceId}/auto-test/runs`, {
+      method: "POST", body: JSON.stringify({ retest, issue_key: issueKey }),
+    });
   },
   stopAutoTest(workspaceId: string, runId: string): Promise<{ accepted: boolean }> {
     return request(`/api/workspaces/${workspaceId}/auto-test/runs/${runId}/stop`, { method: "POST" });

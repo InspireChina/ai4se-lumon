@@ -14,7 +14,10 @@ it("lists usernames and saves several accounts with notes while preserving other
   const root = createRoot(node);
   const legacy = { note: "Test manager", username_variable: "LUMON_QA_DEV_USER", password_variable: "LUMON_QA_DEV_PASSWORD" };
   const viewer = { ...legacy, note: "Read-only access", username: "qa.viewer" };
-  const dev = { ...newEnvironment("DEV", "development"), accounts: [legacy, viewer] };
+  const dev = {
+    ...newEnvironment("DEV", "development"), accounts: [legacy, viewer],
+    app_url: "https://qa.example.test:3333/login?mode=fixture",
+  };
   const uat = {
     ...newEnvironment("UAT", "uat"),
     description: "Acceptance",
@@ -22,7 +25,9 @@ it("lists usernames and saves several accounts with notes while preserving other
     accounts: [{ ...viewer, credential_id: "00000000-0000-4000-8000-000000000001" }],
   };
   const environments = [dev, uat];
-  const mobileEnvironments = [newEnvironment("DEV", "development")];
+  const mobileEnvironments = [{
+    ...newEnvironment("DEV", "development"), build_command: "xcodebuild", app_path: "build/App.app",
+  }];
   const onSave = vi.fn(async () => true);
   // jsdom implements the element but not its native modal methods.
   const proto = HTMLDialogElement.prototype;
@@ -38,6 +43,8 @@ it("lists usernames and saves several accounts with notes while preserving other
     ]} repositories={["admin","mobile"]} onSave={onSave} onDirtyChange={vi.fn()}/></I18nProvider>));
     const cards = node.querySelectorAll("article");
     expect(cards).toHaveLength(2);
+    expect(cards[0].querySelector(".at-card-target")?.textContent).toBe("https://qa.example.test:3333");
+    expect(cards[1].querySelector(".at-card-target")?.textContent).toBe("build/App.app");
     for (const card of cards) {
       expect(card.querySelectorAll("select")).toHaveLength(0);
       expect(card.textContent).not.toMatch(/DEV|UAT|Default/);

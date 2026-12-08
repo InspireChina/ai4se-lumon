@@ -13,6 +13,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ValidationError
 
+from lumon.auto_test.diagnostics import Redact, RunLog, TestRedactor
 from lumon.auto_test.model import Artifact, PollResult, TestRun
 from lumon.errors import PreflightError
 
@@ -29,6 +30,9 @@ class RunStore:
 
     def save(self, run: TestRun) -> None:
         write_record(self.directory(run.run_id) / "run.json", run)
+
+    def log(self, run_id: UUID, redact: Redact | None = None) -> RunLog:
+        return RunLog(self.directory(run_id) / "run.log", redact or TestRedactor())
 
     def load(self, run_id: UUID) -> TestRun:
         path = self.directory(run_id) / "run.json"
@@ -102,6 +106,9 @@ class RunStore:
                             "status": "interrupted",
                             "finished_at": datetime.now(UTC),
                             "detail": "The Auto Test worker exited before completing the run.",
+                            "current_case_id": None,
+                            "current_step": None,
+                            "total_steps": None,
                         }
                     )
                 )

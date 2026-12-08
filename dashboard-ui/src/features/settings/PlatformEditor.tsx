@@ -1,7 +1,7 @@
 import { KeyRound, Monitor, Plus, Trash2, X } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { useI18n } from "../../shared/i18n";
-import type { TestLoginProfile, TestPlatformEnvironment as Environment, TestPlatformProfile as Profile } from "../../shared/types";
+import type { TestLoginProfile, TestSetupStep, TestPlatformEnvironment as Environment, TestPlatformProfile as Profile } from "../../shared/types";
 import type { PlatformLabels } from "./platformLabels";
 
 export function newEnvironment(name: string, kind: Environment["kind"]): Environment {
@@ -92,6 +92,39 @@ function StartupCommandField({ environment, label, onChange }: {
   </label>;
 }
 
+function SetupFields({ steps, labels: l, onChange }: {
+  steps: TestSetupStep[]; labels: PlatformLabels; onChange: (steps: TestSetupStep[]) => void;
+}): React.JSX.Element {
+  return <div className="at-setup">
+    <header className="at-environment-heading">
+      <strong>{l.setup}</strong>
+      <button type="button" className="button button-secondary" disabled={steps.length >= 16}
+        onClick={() => onChange([...steps, { action: "click", selector: "", environment_variable: "" }])}>
+        <Plus size={15} aria-hidden="true" />{l.addStep}
+      </button>
+    </header>
+    {steps.map((step, index) => {
+      const change = (patch: Partial<TestSetupStep>) => onChange(replaceAt(steps, index, { ...step, ...patch }));
+      return <div key={index} className="at-setup-step">
+        <select className="text-input" aria-label={`${l.setup} ${index + 1}`} value={step.action} onChange={event => {
+          const action = event.target.value as TestSetupStep["action"];
+          change({ action, environment_variable: action === "fill" ? step.environment_variable : "" });
+        }}>
+          {(["click", "fill", "wait"] as const).map(action => <option value={action} key={action}>{l[action]}</option>)}
+        </select>
+        <input className="text-input mono" required maxLength={500} value={step.selector} spellCheck={false}
+          placeholder={l.selector} aria-label={l.selector} onChange={event => change({ selector: event.target.value })} />
+        <button type="button" className="button at-icon-button at-remove" aria-label={`${l.remove} ${index + 1}`}
+          onClick={() => onChange(steps.filter((_, i) => i !== index))}><Trash2 size={16} aria-hidden="true" /></button>
+        {step.action === "fill" && <input className="text-input mono at-setup-variable" required
+          pattern="LUMON_QA_[A-Z0-9_]{1,70}" aria-label={l.variable} placeholder="LUMON_QA_"
+          value={step.environment_variable} spellCheck={false}
+          onChange={event => change({ environment_variable: event.target.value })} />}
+      </div>;
+    })}
+  </div>;
+}
+
 export function PlatformEditor({ initial, mode, labels: l, names, repositories, saving, onSave, onCancel }: {
   initial: Profile; mode: PlatformEditorMode; labels: PlatformLabels; names: string[]; repositories: string[]; saving: boolean;
   onSave: (profile: Profile) => void; onCancel: () => void;
@@ -104,6 +137,7 @@ export function PlatformEditor({ initial, mode, labels: l, names, repositories, 
   const titleHeading = useRef<HTMLHeadingElement>(null);
   const titleId = useId();
   const descriptionId = useId();
+  const environment = profile.environments[0];
   const accountsOnly = mode === "accounts";
   const title = accountsOnly ? l.loginAccounts : mode === "add" ? l.add : l.edit;
   const Icon = accountsOnly ? KeyRound : Monitor;
@@ -184,7 +218,37 @@ export function PlatformEditor({ initial, mode, labels: l, names, repositories, 
                 </select>
               </label>
             </div>
-            {mode === "add" && <StartupCommandField environment={profile.environments[0]} label={l.launch}
+            {profile.platform === "web" ? (
+              <>
+                <label><span>{l.appUrl}</span>
+                  <input className="text-input mono" type="url" maxLength={2048} spellCheck={false}
+                    placeholder="http://localhost:3000" value={environment.app_url ?? ""}
+                    onChange={event => editEnvironment(0, { app_url: event.target.value })} />
+                  <span className="at-field-hint">{l.urlHint}</span>
+                </label>
+              </>
+            ) : <>
+              <label><span>{l.buildCommand}</span>
+                <textarea className="text-input text-area mono" rows={3} maxLength={2048} spellCheck={false}
+                  value={environment.build_command ?? ""}
+                  onChange={event => editEnvironment(0, { build_command: event.target.value })} />
+              </label>
+              <div className="at-pair">
+                <label><span>{l.appPath}</span>
+                  <input className="text-input mono" maxLength={500} spellCheck={false}
+                    placeholder="build/App.app" value={environment.app_path ?? ""}
+                    onChange={event => editEnvironment(0, { app_path: event.target.value })} />
+                </label>
+                <label><span>{l.bundleId}</span>
+                  <input className="text-input mono" maxLength={128} spellCheck={false}
+                    placeholder="com.example.app" value={environment.bundle_id ?? ""}
+                    onChange={event => editEnvironment(0, { bundle_id: event.target.value })} />
+                </label>
+              </div>
+            </>}
+            <SetupFields steps={environment.setup ?? []} labels={l}
+              onChange={setup => editEnvironment(0, { setup })} />
+            {(mode === "add" || environment.app_url || environment.build_command) && <StartupCommandField environment={profile.environments[0]} label={l.launch}
               onChange={patch => editEnvironment(0, patch)} />}
           </>}
         </fieldset>

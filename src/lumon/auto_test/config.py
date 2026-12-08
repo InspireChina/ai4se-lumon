@@ -24,7 +24,8 @@ from pydantic import (
 
 Platform = Literal["web", "ios"]
 TestEnvironment = Literal["test", "staging", "development", "uat"]
-Identifier = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")]
+IDENTIFIER_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+Identifier = Annotated[str, Field(pattern=IDENTIFIER_PATTERN)]
 Command = Annotated[tuple[str, ...], Field(min_length=1, max_length=64)]
 ApprovedOrigins = Annotated[tuple[str, ...], Field(max_length=32)]
 JiraStatusName = Annotated[
@@ -198,7 +199,40 @@ class PlatformEnvironment(SettingsModel):
     kind: TestEnvironment
     description: str = Field(default="", max_length=240)
     startup_command: str = Field(default="", max_length=1024)
+    app_url: str = Field(default="", max_length=2048)
+    build_command: str = Field(default="", max_length=2048, repr=False)
+    app_path: str = Field(default="", max_length=500)
+    bundle_id: str = Field(default="", max_length=128)
+    setup: tuple[TargetSetup, ...] = Field(default=(), max_length=16)
     accounts: tuple[SavedLoginProfile | LoginProfile, ...] = Field(default=(), max_length=32)
+
+    @field_validator("app_url")
+    @classmethod
+    def validate_app_url(cls, value: str) -> str:
+        if value:
+            http_origin(value)
+        return value
+
+    @field_validator("build_command")
+    @classmethod
+    def validate_build_command(cls, value: str) -> str:
+        if "\0" in value:
+            raise ValueError("The iOS build command contains an invalid character.")
+        return value
+
+    @field_validator("app_path")
+    @classmethod
+    def validate_app_path(cls, value: str) -> str:
+        if value and not relative_path(value).endswith(".app"):
+            raise ValueError("Specify a relative path to a simulator .app.")
+        return value
+
+    @field_validator("bundle_id")
+    @classmethod
+    def validate_bundle_id(cls, value: str) -> str:
+        if value and not re.fullmatch(IDENTIFIER_PATTERN, value):
+            raise ValueError("Specify a valid iOS bundle identifier.")
+        return value
 
     @model_validator(mode="before")
     @classmethod
@@ -246,6 +280,14 @@ class AutoTestControls(AutoTestPlatformSettings):
     trigger_jql: str = Field(default="", max_length=8000)
     qa_status: JiraStatusName = DEFAULT_QA_STATUS
     blocked_status: JiraStatusName = DEFAULT_BLOCKED_STATUS
+    use_capabilities: StrictBool = True
+    allowed_mcp_servers: tuple[Identifier, ...] = Field(default=(), max_length=64)
+
+    @field_validator("allowed_mcp_servers")
+    @classmethod
+    def distinct_mcp_servers(cls, servers: tuple[str, ...]) -> tuple[str, ...]:
+        _unique_names(servers)
+        return servers
 
 
 class AutoTestSettings(AutoTestControls):
@@ -312,11 +354,30 @@ def relative_path(value: str) -> str:
     return value
 
 
-def https_origin(value: str) -> str:
+def http_origin(value: str) -> str:
+    message = "Specify a credential-free HTTP or HTTPS URL."
+    if re.search(r"[\s\x00-\x1f\x7f\\]", value):
+        raise ValueError(message)
     parsed = urlsplit(value)
     hostname = parsed.hostname
-    if parsed.scheme != "https" or not hostname or parsed.username is not None:
-        raise ValueError("Specify a credential-free HTTPS URL.")
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not hostname
+        or "%" in hostname
+        or re.search(r'[<>"^`{|}]', hostname)
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ValueError(message)
     port = f":{parsed.port}" if parsed.port is not None else ""
     host = f"[{hostname}]" if ":" in hostname else hostname
-    return f"https://{host}{port}"
+    if not re.fullmatch(re.escape(host) + r"(?::[0-9]+)?", parsed.netloc, re.IGNORECASE):
+        raise ValueError(message)
+    return f"{parsed.scheme}://{host}{port}"
+
+
+def https_origin(value: str) -> str:
+    endpoint = http_origin(value)
+    if not endpoint.startswith("https://"):
+        raise ValueError("Specify a credential-free HTTPS URL.")
+    return endpoint

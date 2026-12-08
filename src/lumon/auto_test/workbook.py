@@ -10,7 +10,7 @@ from zipfile import BadZipFile, ZipFile
 from xlsxwriter import Workbook
 from xlsxwriter.exceptions import XlsxWriterException
 
-from lumon.auto_test.model import Artifact, Record, TestRun
+from lumon.auto_test.model import Artifact, Record, TestRun, platform_label
 from lumon.errors import PreflightError
 from lumon.tools.safety import sanitize_output
 
@@ -204,9 +204,12 @@ def _write_workbook(run: TestRun, evidence_dir: Path) -> Artifact:
         criteria = {item.id: item.quote for item in run.plan.criteria}
         evidence_row = 1
         for row, (case, result) in enumerate(zip(run.plan.cases, run.results, strict=True), 1):
-            platform = "App" if case.primary_platform == "ios" else "Admin Portal"
+            platform = next(
+                (step.target for step in case.steps if step.platform == case.primary_platform),
+                None,
+            ) or ("App" if case.primary_platform == "ios" else "Admin Portal")
             steps = "\n".join(
-                f"{index}. [{step.platform}] {step.action}"
+                f"{index}. [{step.target or step.platform}] {step.action}"
                 for index, step in enumerate(case.steps, 1)
             )
             started = run.started_at.date().isoformat() if result.status != "not_run" else ""
@@ -244,7 +247,7 @@ def _write_workbook(run: TestRun, evidence_dir: Path) -> Artifact:
                         "recording",
                         "",
                         "",
-                        recording.platform,
+                        platform_label(recording.platform, recording.target),
                         recording.filename,
                         recording.attempt,
                     ),
@@ -261,7 +264,7 @@ def _write_workbook(run: TestRun, evidence_dir: Path) -> Artifact:
                         "",
                         "",
                         "",
-                        observation.platform,
+                        platform_label(observation.platform, observation.target),
                         observation.recording,
                         observation.attempt,
                         observation.video_seconds,

@@ -54,17 +54,24 @@ export function AutoTestPlatforms({ profiles, version, repositories, onSave, onD
     {current.map((profile, index) => {
       const environment = profile.environments[0];
       const isWeb = profile.platform === "web";
+      const deployedUrl = isWeb ? environment.app_url : undefined;
+      const customBuild = !isWeb && Boolean(environment.build_command);
       const Icon = isWeb ? Monitor : Smartphone;
       return <article key={index} className="at-card">
         <header className="at-card-identity">
           <span className="workspace-glyph at-glyph-platform"><Icon size={18} aria-hidden="true" /></span>
           <div className="at-card-name"><h4>{profile.name}</h4><p>{isWeb ? "Web" : "iOS"} · {profile.repository}</p></div>
         </header>
-        <label className="at-card-field at-card-command">
+        {deployedUrl || customBuild ? <div className="at-card-field at-card-command">
+          <span className="at-field-title">{deployedUrl ? l.appUrl : l.customBuild}</span>
+          <span className="at-card-target mono">{deployedUrl
+            ? deployedUrl.match(/^https?:\/\/[^/?#]+/i)?.[0]
+            : environment.app_path || l.detectApp}</span>
+        </div> : <label className="at-card-field at-card-command">
           <span className="at-field-title">{l.launch}</span>
           <input className="text-input mono" value={environment.startup_command} disabled={saving} maxLength={1024}
             spellCheck={false} onChange={e => updateDefault(index, { startup_command: e.target.value })} />
-        </label>
+        </label>}
         <div className="at-card-account at-card-field">
           <span className="at-field-title">{l.loginAccounts}</span>
           <div className="at-account-list-row">

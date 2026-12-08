@@ -13,7 +13,7 @@ it("opens the running issue and switches between its saved attempts", async () =
     run_id: "run", issue_key: "QA-1", issue_title: "Draft", jira_site: "example.atlassian.net",
     started_at: "2026-01-01T00:05:00Z", finished_at: null, status: "running", phase: "claiming", detail: "",
     attempt_count: 2,
-    stopping: false, publishable: false, counts: {}, artifacts: [],
+    stopping: false, publishable: false, counts: {}, artifacts: [], has_log: true,
     jira: { status: "pending", detail: "", comment_id: null },
   };
   const older: AutoTestRun = {
@@ -43,6 +43,7 @@ it("opens the running issue and switches between its saved attempts", async () =
   }));
   vi.spyOn(dashboardApi, "autoTestRun").mockImplementation(async (_workspace, runId) => runId === older.run_id
     ? { ...detail, ...older, criteria: [], cases: [], revisions: [], gaps: [], builds: {} } : detail);
+  const log = vi.spyOn(dashboardApi, "autoTestLog").mockResolvedValue("Fixture log: opening Chromium");
   const stop = vi.spyOn(dashboardApi, "stopAutoTest").mockResolvedValue({ accepted: true });
   vi.spyOn(dashboardApi, "autoTestWorkflow").mockResolvedValue({ source: "@startuml\nA -> B: Test\n@enduml", revision: "r", saved: false });
   vi.spyOn(dashboardApi, "validateAutoTestWorkflow").mockResolvedValue();
@@ -66,6 +67,9 @@ it("opens the running issue and switches between its saved attempts", async () =
     expect(mount.textContent).toContain("Synthetic user");
     expect(mount.textContent).toContain("A signed-in user can save a draft.");
     expect(mount.textContent).toContain("Click save");
+    await act(async () => Array.from(mount.querySelectorAll("button")).find(button => button.textContent === "Run log")!.click());
+    expect(log).toHaveBeenCalledWith("ws", run.run_id, expect.any(AbortSignal));
+    expect(mount.querySelector(".auto-test-log")?.textContent).toBe("Fixture log: opening Chromium");
     await act(async () => Array.from(mount.querySelectorAll("button")).find((button) => button.textContent === "Screenshot")!.click());
     expect(mount.querySelector('dialog img')?.getAttribute("src")).toContain("screen.png?inline=true");
     await act(async () => mount.querySelector<HTMLButtonElement>('dialog button[aria-label="Close"]')!.click());
@@ -78,6 +82,56 @@ it("opens the running issue and switches between its saved attempts", async () =
     expect(document.activeElement?.id).toBe("auto-test-running-open");
     await act(async () => Array.from(mount.querySelectorAll("button")).find((button) => button.textContent === "Workflow")!.click());
     expect(mount.querySelector("dialog")?.textContent).toContain("Auto Test workflow");
+  } finally {
+    await act(async () => root.unmount());
+    mount.remove();
+    localStorage.removeItem("lumon.locale");
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("checks the environment and pilots only a valid issue without a trigger query", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  localStorage.setItem("lumon.locale", "en");
+  vi.spyOn(dashboardApi, "autoTestSettings").mockResolvedValue({
+    enabled: false, schedule_expression: "*/5 * * * *", jira_site: "qa.atlassian.net", jira_project: "QA", trigger_jql: "",
+    qa_status: "IN QA", blocked_status: "Block",
+  });
+  vi.spyOn(dashboardApi, "autoTestHistory").mockResolvedValue({ runs: [], active_run: null, attempts: [], poll: null, starting: false });
+  const pilot = vi.spyOn(dashboardApi, "startAutoTest").mockResolvedValue({ accepted: true });
+  const check = vi.spyOn(dashboardApi, "autoTestPreflight").mockResolvedValue({
+    ready: false, checks: [
+      { name: "Playwright Chromium", status: "ready", detail: "Local Chromium started." },
+      { name: "iOS", status: "blocked", detail: "Set up Codex Computer Use on the Auto Test worker." },
+    ],
+    qa_variables: { LUMON_QA_USER: true, LUMON_QA_PASSWORD: false },
+  });
+  const mount = document.createElement("div");
+  document.body.append(mount);
+  const root = createRoot(mount);
+  const button = (label: string) => Array.from(mount.querySelectorAll("button")).find(item => item.textContent === label)!;
+  async function enter(input: HTMLInputElement, value: string): Promise<void> {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+  try {
+    await act(async () => root.render(<I18nProvider><AutoTestPage workspaceId="ws" onSettings={vi.fn()} onError={vi.fn()} /></I18nProvider>));
+    expect(button("Run now").disabled).toBe(true);
+    await act(async () => button("Check environment").click());
+    expect(check).toHaveBeenCalledWith("ws");
+    expect(mount.textContent).toContain("Local Chromium started.");
+    expect(mount.textContent).toContain("Set up Codex Computer Use on the Auto Test worker.");
+    expect(mount.textContent).toContain("LUMON_QA_PASSWORDMissing");
+    const input = mount.querySelector("input")!;
+    await enter(input, "OTHER-8");
+    expect(button("Run pilot").disabled).toBe(true);
+    await enter(input, "  qa-8  ");
+    expect(button("Run pilot").disabled).toBe(false);
+    await act(async () => button("Run pilot").click());
+    expect(pilot).toHaveBeenCalledWith("ws", undefined, "QA-8");
   } finally {
     await act(async () => root.unmount());
     mount.remove();

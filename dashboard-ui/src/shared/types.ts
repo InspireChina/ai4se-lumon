@@ -12,11 +12,22 @@ export type TestLoginProfile = {
   credential_id?: string | null;
 });
 
+export interface TestSetupStep {
+  action: "click" | "fill" | "wait";
+  selector: string;
+  environment_variable: string;
+}
+
 export interface TestPlatformEnvironment {
   name: string;
   kind: "development" | "test" | "staging" | "uat";
   description: string;
   startup_command: string;
+  app_url?: string;
+  build_command?: string;
+  app_path?: string;
+  bundle_id?: string;
+  setup?: TestSetupStep[];
   accounts: TestLoginProfile[];
 }
 
@@ -38,6 +49,8 @@ export interface AutoTestSettings {
   trigger_jql: string;
   qa_status: string;
   blocked_status: string;
+  use_capabilities?: boolean;
+  allowed_mcp_servers?: string[];
 }
 
 export interface AutoTestWorkflow {
@@ -59,12 +72,17 @@ export interface AutoTestRun {
   stopping: boolean;
   publishable: boolean;
   attempt_count: number;
+  current_case_id?: string | null;
+  current_step?: number | null;
+  total_steps?: number | null;
+  has_log?: boolean;
   counts: Partial<Record<"passed" | "failed" | "review" | "blocked" | "not_run", number>>;
   artifacts: {
     filename: string;
     kind: "workbook" | "screenshot" | "video";
     case_id: string | null;
     platform: "web" | "ios" | null;
+    target?: string | null;
     attempt: number | null;
   }[];
   jira: { status: "pending" | "published" | "partial" | "failed"; detail: string; comment_id: string | null };
@@ -73,9 +91,11 @@ export interface AutoTestRun {
 export interface AutoTestCaseDetail {
   case_id: string; title: string; path: string; primary_platform: "web" | "ios";
   platforms: ("web" | "ios")[]; ac_refs: string[]; preconditions: string; test_data: string;
-  steps: { platform: "web" | "ios"; action: string }[]; expected: string;
+  targets?: ["web" | "ios", string | null][];
+  steps: { platform: "web" | "ios"; action: string; target?: string | null }[]; expected: string;
+  capability_checks?: string[];
   status: "passed" | "failed" | "review" | "blocked" | "not_run"; detail: string;
-  observations: { platform: string; expected: string; actual: string; matched: boolean }[];
+  observations: { platform: "web" | "ios" | "capability"; target?: string | null; expected: string; actual: string; matched: boolean }[];
   artifacts: AutoTestRun["artifacts"];
 }
 
@@ -84,6 +104,13 @@ export interface AutoTestRunDetail extends AutoTestRun {
   revisions: { repository: string; branch: string; sha: string }[];
   criteria: { id: string; quote: string; gap: string | null }[];
   builds: Record<string, string>; gaps: string[]; cases: AutoTestCaseDetail[];
+  blocked_origins?: string[];
+}
+
+export interface AutoTestPreflight {
+  ready: boolean;
+  checks: { name: string; status: "ready" | "blocked" | "restricted" | "skipped"; detail: string }[];
+  qa_variables: Record<string, boolean>;
 }
 
 export interface AutoTestWorkbookSheet {

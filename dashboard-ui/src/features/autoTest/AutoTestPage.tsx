@@ -1,11 +1,12 @@
 import {
   ArrowLeft, ArrowUpRight, Check, ChevronRight, Download, FileSpreadsheet, FlaskConical, Image, LoaderCircle,
-  Play, RotateCw, Settings, Square, Video, Workflow,
+  Play, RotateCw, Settings, Square, Stethoscope, Video, Workflow,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, dashboardApi } from "../../app/api";
 import { useI18n } from "../../shared/i18n";
-import type { AutoTestHistory, AutoTestRun, AutoTestRunDetail } from "../../shared/types";
+import type { AutoTestHistory, AutoTestPreflight, AutoTestRun, AutoTestRunDetail, AutoTestSettings } from "../../shared/types";
+import { testTargetLabel } from "../settings/platformLabels";
 import { AutoTestWorkflowDialog } from "./AutoTestWorkflowDialog";
 import { EvidencePreview, type EvidenceFile } from "./EvidencePreview";
 import "./autoTest.css";
@@ -35,6 +36,10 @@ const messages = {
     idle: "No eligible Jira issues.", publication: "Jira publication",
     progress: "Run progress", noActive: "No test running", attempts: "Run history", runCount: "{count} runs",
     latest: "Latest run", elapsed: "Elapsed", finished: "Finished", duration: "Duration", criteria: "Acceptance criteria",
+    checkEnvironment: "Check environment", checkingEnvironment: "Checking environment…",
+    ready: "Ready", skipped: "Skipped", restricted: "Restricted", missing: "Missing",
+    pilot: "Run pilot", pilotIssue: "Pilot Jira issue", step: "Step",
+    blockedOrigins: "Blocked origins", log: "Run log", logLoading: "Loading log…", logFailed: "The run log is unavailable.",
   },
   "zh-TW": {
     run: "立即執行", runs: "測試記錄", settings: "設定", workflow: "流程",
@@ -54,6 +59,10 @@ const messages = {
     idle: "沒有符合條件的 Jira 卡片。", publication: "Jira 發佈",
     progress: "執行進度", noActive: "目前沒有執行中的測試", attempts: "執行記錄", runCount: "{count} 次執行",
     latest: "最近執行", elapsed: "已用時間", finished: "結束時間", duration: "執行時間", criteria: "驗收標準",
+    checkEnvironment: "環境體檢", checkingEnvironment: "正在檢查環境…",
+    ready: "就緒", skipped: "略過", restricted: "受限", missing: "未設定",
+    pilot: "試跑指定卡片", pilotIssue: "試跑卡片編號", step: "步驟",
+    blockedOrigins: "已攔截的來源", log: "執行日誌", logLoading: "正在載入日誌…", logFailed: "無法讀取執行日誌",
   },
   "zh-CN": {
     run: "立即执行", runs: "测试记录", settings: "配置", workflow: "流程",
@@ -73,6 +82,10 @@ const messages = {
     idle: "没有符合条件的 Jira 卡片。", publication: "Jira 发布",
     progress: "执行进度", noActive: "当前没有执行中的测试", attempts: "执行记录", runCount: "{count} 次执行",
     latest: "最近执行", elapsed: "已用时间", finished: "结束时间", duration: "执行时间", criteria: "验收标准",
+    checkEnvironment: "环境体检", checkingEnvironment: "正在检查环境…",
+    ready: "就绪", skipped: "跳过", restricted: "受限", missing: "未设置",
+    pilot: "试跑指定卡片", pilotIssue: "试跑卡片编号", step: "步骤",
+    blockedOrigins: "已拦截的来源", log: "执行日志", logLoading: "正在加载日志…", logFailed: "无法读取执行日志",
   },
 };
 type Copy = (typeof messages)[keyof typeof messages];
@@ -112,8 +125,11 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
   const [selection, setSelection] = useState<{ issue: AutoTestRun; run: AutoTestRun }>();
   const [workflowOpen, setWorkflowOpen] = useState(false);
   const returnTo = useRef<{ origin: string; row: string } | undefined>(undefined);
-  const [configured, setConfigured] = useState<boolean>();
+  const [settings, setSettings] = useState<AutoTestSettings>();
   const [pending, setPending] = useState(false);
+  const [pilotIssue, setPilotIssue] = useState("");
+  const [preflight, setPreflight] = useState<AutoTestPreflight>();
+  const [preflightPending, setPreflightPending] = useState(false);
   const [now, setNow] = useState(Date.now);
   const issueRunId = selection?.issue.run_id;
   const reportError = useCallback((error: unknown) => {
@@ -123,7 +139,7 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
   useEffect(() => {
     let current = true;
     void dashboardApi.autoTestSettings(workspaceId).then((settings) => {
-      if (current) setConfigured(Boolean(settings.trigger_jql && settings.jira_site && settings.jira_project));
+      if (current) setSettings(settings);
     }).catch((error: unknown) => { if (current) reportError(error); });
     return () => { current = false; };
   }, [workspaceId, reportError]);
@@ -163,6 +179,23 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
     }
   }
 
+  async function checkEnvironment(): Promise<void> {
+    setPreflightPending(true);
+    onError(null);
+    try {
+      setPreflight(await dashboardApi.autoTestPreflight(workspaceId));
+    } catch (error: unknown) {
+      reportError(error);
+    } finally {
+      setPreflightPending(false);
+    }
+  }
+
+  const jiraConfigured = Boolean(settings?.jira_site && settings.jira_project);
+  const configured = settings && jiraConfigured && Boolean(settings.trigger_jql);
+  const pilotKey = pilotIssue.trim().toUpperCase();
+  const validPilot = /^[A-Z][A-Z0-9_]*-[1-9][0-9]*$/.test(pilotKey)
+    && pilotKey.split("-")[0] === settings?.jira_project;
   const runs = history?.runs ?? [];
   const active = history?.active_run ?? undefined;
   const hasRunning = Boolean(active);
@@ -228,6 +261,12 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
           <button className="button button-secondary" type="button" onClick={() => setWorkflowOpen(true)}>
             <Workflow size={15} aria-hidden="true" />{copy.workflow}
           </button>
+          <button className="button button-secondary" type="button" disabled={preflightPending}
+            onClick={() => void checkEnvironment()}>
+            {preflightPending ? <LoaderCircle size={15} className="spin" aria-hidden="true" />
+              : <Stethoscope size={15} aria-hidden="true" />}
+            {preflightPending ? copy.checkingEnvironment : copy.checkEnvironment}
+          </button>
           <button className="button button-primary" type="button" disabled={pending || busy || !configured || !history}
             onClick={() => void perform(() => dashboardApi.startAutoTest(workspaceId))}>
             {checking ? <LoaderCircle size={15} className="spin" aria-hidden="true" /> : <Play size={15} aria-hidden="true" />}
@@ -235,6 +274,34 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
           </button>
         </div>
       </div>
+      <form className="auto-test-pilot" onSubmit={(event) => {
+        event.preventDefault();
+        if (!validPilot || !jiraConfigured || !history || pending || busy) return;
+        void perform(() => dashboardApi.startAutoTest(workspaceId, undefined, pilotKey));
+      }}>
+        <label>
+          <span>{copy.pilotIssue}</span>
+          <input className="text-input mono" value={pilotIssue} maxLength={80}
+            placeholder={settings?.jira_project ? `${settings.jira_project}-123` : "QA-123"}
+            spellCheck={false} autoComplete="off" onChange={(event) => setPilotIssue(event.target.value)} />
+        </label>
+        <button type="submit" className="button button-secondary"
+          disabled={!validPilot || !jiraConfigured || !history || pending || busy}>{copy.pilot}</button>
+      </form>
+      {preflight && <section className="auto-test-diagnostics" aria-label={copy.checkEnvironment} aria-live="polite">
+        <ul className="auto-test-checks">
+          {preflight.checks.map(check => <li key={check.name}>
+            <strong>{check.name}</strong>
+            <span className={`status-pill status-${check.status === "ready" ? "ready" : check.status === "blocked" ? "warning" : "neutral"}`}>
+              {copy[check.status]}
+            </span>
+            <p>{check.detail}</p>
+          </li>)}
+          {Object.entries(preflight.qa_variables).map(([name, present]) => <li key={name}>
+            <code>{name}</code><span>{present ? copy.ready : copy.missing}</span>
+          </li>)}
+        </ul>
+      </section>}
       {history && <RunningProgress run={active} checking={checking} pending={pending} copy={copy} date={date} now={now}
         onOpen={(run) => openIssue(run, "auto-test-running-open")} onStop={stop} />}
       {pollMessage && <p className="auto-test-poll" role="status">{pollMessage}</p>}
@@ -421,6 +488,7 @@ function RunDetail({ run, workspaceId, copy, pending, busy, perform }: {
   run: AutoTestRun; workspaceId: string; copy: Copy; pending: boolean; busy: boolean;
   perform: (request: () => Promise<unknown>) => Promise<boolean>;
 }): React.JSX.Element {
+  const { locale } = useI18n();
   const [preview, setPreview] = useState<EvidenceFile>();
   const [detail, setDetail] = useState<AutoTestRunDetail>();
   const [detailError, setDetailError] = useState<string>();
@@ -433,7 +501,7 @@ function RunDetail({ run, workspaceId, copy, pending, busy, perform }: {
       if (!controller.signal.aborted) setDetailError(error instanceof Error ? error.message : copy.previewFailed);
     });
     return () => controller.abort();
-  }, [workspaceId, run.run_id, run.status, run.phase, run.detail, run.jira.status, run.artifacts.length, counts, copy.previewFailed]);
+  }, [workspaceId, run.run_id, run.status, run.phase, run.detail, run.jira.status, run.artifacts.length, run.current_case_id, run.current_step, run.has_log, counts, copy.previewFailed]);
   const fileBase = `/api/workspaces/${workspaceId}/auto-test/runs/${run.run_id}/artifacts/`;
 
   return <>
@@ -446,6 +514,14 @@ function RunDetail({ run, workspaceId, copy, pending, busy, perform }: {
       </dl>}
       {run.detail && <p className="auto-test-notes">{run.detail}</p>}
 
+      {run.current_case_id && <p className="auto-test-notes">
+        {run.current_case_id}{run.current_step && run.total_steps ? ` · ${copy.step} ${run.current_step}/${run.total_steps}` : ""}
+      </p>}
+      {run.has_log && <RunLog key={run.run_id} workspaceId={workspaceId} runId={run.run_id}
+        active={run.status === "running"} copy={copy} />}
+      {!!detail?.blocked_origins?.length && <section className="auto-test-diagnostics">
+        <h2>{copy.blockedOrigins}</h2><ul>{detail.blocked_origins.map(origin => <li key={origin}>{origin}</li>)}</ul>
+      </section>}
       {detailError && <p role="alert">{detailError}</p>}
       {detail && (detail.model_name || detail.revisions.length > 0 || Object.keys(detail.builds).length > 0) &&
         <section className="auto-test-case-list"><h2>{copy.provenance}</h2>
@@ -465,9 +541,9 @@ function RunDetail({ run, workspaceId, copy, pending, busy, perform }: {
           <h3>{item.case_id} · {item.title} <span className={`status-pill status-${item.status === "passed" ? "ready" : item.status === "failed" || item.status === "blocked" ? "warning" : "neutral"}`}>{copy[item.status]}</span></h3>
           <p className="auto-test-case-meta">{item.path} · {item.ac_refs.join(", ")}</p>
           <p><strong>{copy.preconditions}:</strong> {item.preconditions}</p>{item.test_data && <p><strong>{copy.testData}:</strong> {item.test_data}</p>}
-          <ol>{item.steps.map((step, index) => <li key={index}>{step.platform}: {step.action}</li>)}</ol>
+          <ol>{item.steps.map((step, index) => <li key={index}>{testTargetLabel(step.platform, step.target, locale)}: {step.action}</li>)}</ol>
           <p><strong>{copy.expected}:</strong> {item.expected}</p>{item.detail && <p>{item.detail}</p>}
-          {item.observations.map((observation, index) => <p key={index}><strong>{copy.observed}:</strong> {observation.platform}: {observation.actual}</p>)}
+          {item.observations.map((observation, index) => <p key={index}><strong>{copy.observed}:</strong> {testTargetLabel(observation.platform, observation.target, locale)}: {observation.actual}</p>)}
           {item.artifacts.filter((file) => file.kind !== "workbook").map((file) => <button key={file.filename} type="button" className="button button-secondary" onClick={() => setPreview({ kind: file.kind, url: fileBase + encodeURIComponent(file.filename), label: `${item.case_id} · ${file.kind === "video" ? copy.recording : copy.screenshot}` })}>{file.kind === "video" ? copy.recording : copy.screenshot}</button>)}
         </article>)}</section>}
 
@@ -479,7 +555,7 @@ function RunDetail({ run, workspaceId, copy, pending, busy, perform }: {
               const Icon = file.kind === "workbook" ? FileSpreadsheet : file.kind === "screenshot" ? Image : Video;
               const typeLabel = file.kind === "screenshot" ? copy.screenshot : copy.recording;
               const label = file.kind === "workbook" ? copy.workbook
-                : [typeLabel, file.case_id, file.platform === "ios" ? "iOS" : file.platform === "web" ? "Web" : "", file.attempt && file.attempt > 1 ? `#${file.attempt}` : ""].filter(Boolean).join(" · ");
+                : [typeLabel, file.case_id, testTargetLabel(file.platform, file.target, locale), file.attempt && file.attempt > 1 ? `#${file.attempt}` : ""].filter(Boolean).join(" · ");
               const url = fileBase + encodeURIComponent(file.filename);
               return (
                 <li key={file.filename}>
@@ -518,4 +594,42 @@ function RunDetail({ run, workspaceId, copy, pending, busy, perform }: {
         </section>
       )}
   </>;
+}
+
+function RunLog({ workspaceId, runId, active, copy }: {
+  workspaceId: string; runId: string; active: boolean; copy: Copy;
+}): React.JSX.Element {
+  const [open, setOpen] = useState(false);
+  const [content, setContent] = useState<string>();
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    let refreshing = false;
+    async function refresh(): Promise<void> {
+      if (refreshing) return;
+      refreshing = true;
+      try {
+        const log = await dashboardApi.autoTestLog(workspaceId, runId, controller.signal);
+        if (!controller.signal.aborted) { setContent(log); setFailed(false); }
+      } catch {
+        if (!controller.signal.aborted) setFailed(true);
+      } finally {
+        refreshing = false;
+      }
+    }
+    void refresh();
+    const timer = active ? window.setInterval(() => void refresh(), 2500) : undefined;
+    return () => { controller.abort(); window.clearInterval(timer); };
+  }, [workspaceId, runId, active, open]);
+
+  return <section className="auto-test-diagnostics">
+    <button type="button" className="button button-secondary" aria-expanded={open} aria-controls="auto-test-run-log"
+      onClick={() => setOpen(value => !value)}>{copy.log}</button>
+    <div id="auto-test-run-log" hidden={!open}>
+      {failed ? <p role="alert">{copy.logFailed}</p>
+        : content === undefined ? <p role="status">{copy.logLoading}</p>
+        : <pre className="auto-test-log" tabIndex={0}>{content}</pre>}
+    </div>
+  </section>;
 }

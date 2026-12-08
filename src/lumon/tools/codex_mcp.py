@@ -143,6 +143,18 @@ class CodexMcpManager:
             layers = await self._read_layers(rpc, workspace)
         return _inventory(listed, layers, _workspace_hosts(workspace))
 
+    async def configured_servers(self, workspace: Path) -> dict[str, dict[str, object]]:
+        """Read effective MCP configuration for internal use by a local worker."""
+        async with self._rpc(workspace) as rpc:
+            response = await rpc.request("config/read", {"cwd": str(workspace)}, timeout=15)
+            try:
+                config = TypeAdapter(dict[str, object]).validate_python(response["config"])
+                return TypeAdapter(dict[str, dict[str, object]]).validate_python(
+                    config.get("mcp_servers", {})
+                )
+            except (KeyError, ValidationError):
+                raise ValueError("Invalid MCP configuration") from None
+
     async def discover(self, workspace: Path, name: str) -> McpDiscovery:
         """Request one server's tool catalog; runtime state may remain unknown."""
         inventory = await self.list_servers(workspace)

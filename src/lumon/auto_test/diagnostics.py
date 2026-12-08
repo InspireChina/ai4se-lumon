@@ -1,0 +1,140 @@
+"""Redact Auto Test text and retain a bounded log for the operator."""
+
+from __future__ import annotations
+
+import os
+import re
+import stat
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from lumon.auto_test.config import AutoTestSettings, SavedLoginProfile
+from lumon.errors import PreflightError
+from lumon.observability import redact_text
+from lumon.tools.safety import sanitize_output
+
+MAX_LOG_BYTES = 256 * 1024
+_QA_VARIABLE = re.compile(r"\bLUMON_QA_[A-Z0-9_]+\b", re.I)
+_QA_ASSIGNMENT = re.compile(
+    r"""(?i)\bLUMON_QA_[A-Z0-9_]+["']?\s*[:=]\s*"""
+    r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)"""
+)
+_TERMINAL_CONTROL = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x08\x0b-\x1f\x7f]")
+_SENSITIVE_ARGUMENT = re.compile(
+    r"""(?i)(--[\w-]*(?:password|passwd|token|secret|api[-_]?key|webhook)\s+)"""
+    r"""(?:"[^"]*"|'[^']*'|[^\s]+)"""
+)
+_QUOTED_SECRET = re.compile(
+    r"""(?i)((?:password|passwd|token|secret|api[-_ ]?key|webhook)["']?\s*[:=]\s*)"""
+    r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"""
+)
+_URL_QUERY = re.compile(r"(\b(?:https?|wss?)://[^\s?'\"<>#]+)[?#][^\s'\"<>]*", re.I)
+
+Redact = Callable[[str], str]
+
+
+class TestRedactor:
+    def __init__(self, *, qa_values: tuple[str, ...] = (), commands: tuple[str, ...] = ()) -> None:
+        self.qa_values = qa_values
+        restricted = {
+            part
+            for value in (*qa_values, *commands)
+            for part in (value, *value.splitlines())
+            if part
+        }
+        patterns = [re.escape(value) for value in sorted(restricted, key=len, reverse=True)]
+        self._restricted = re.compile("|".join(patterns)) if patterns else None
+
+    def __call__(self, text: str) -> str:
+        text = _TERMINAL_CONTROL.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
+        if self._restricted is not None:
+            text = self._restricted.sub("[REDACTED]", text)
+        text = _QA_VARIABLE.sub("[REDACTED]", _QA_ASSIGNMENT.sub("[REDACTED]", text))
+        text = _SENSITIVE_ARGUMENT.sub(r"\1[REDACTED]", text)
+        text = _QUOTED_SECRET.sub(r"\1[REDACTED]", text)
+        return sanitize_output(redact_text(text))
+
+    @classmethod
+    def from_settings(
+        cls, settings: AutoTestSettings, environment: Mapping[str, str]
+    ) -> TestRedactor:
+        qa_values = tuple(
+            value for name, value in environment.items() if name.startswith("LUMON_QA_") and value
+        )
+        saved_values = tuple(
+            value
+            for profile in settings.platforms or ()
+            for env in profile.environments
+            for account in env.accounts
+            if isinstance(account, SavedLoginProfile)
+            for value in (
+                account.username,
+                account.password.get_secret_value() if account.password else "",
+            )
+            if value
+        )
+        commands = tuple(
+            command
+            for profile in settings.platforms or ()
+            for env in profile.environments
+            for command in (env.startup_command, env.build_command)
+            if command
+        )
+        return cls(qa_values=(*qa_values, *saved_values), commands=commands)
+
+
+def redact_diagnostic(text: str, redact: Redact) -> str:
+    return _URL_QUERY.sub(r"\1?[REDACTED]", redact(text))
+
+
+def diagnostic_detail(label: str, error: BaseException, redact: Redact) -> str:
+    detail = redact_diagnostic(str(error), redact).strip()
+    if not detail:
+        detail = "Time limit reached." if isinstance(error, TimeoutError) else type(error).__name__
+    return f"{label}: {detail}"[:3000]
+
+
+class RunLog:
+    def __init__(self, path: Path, redact: Redact) -> None:
+        self.path = path
+        self.redact = redact
+
+    def exists(self) -> bool:
+        try:
+            info = self.path.lstat()
+        except FileNotFoundError:
+            return False
+        return stat.S_ISREG(info.st_mode) and info.st_size > 0
+
+    def read(self) -> str:
+        return redact_diagnostic(self._read().decode("utf-8", errors="replace"), self.redact)
+
+    def _read(self) -> bytes:
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise PreflightError("The Auto Test log is unavailable.")
+                return stream.read(MAX_LOG_BYTES)
+        except FileNotFoundError:
+            return b""
+        except OSError as exc:
+            raise PreflightError("The Auto Test log is unavailable.") from exc
+
+    def append(self, text: str) -> None:
+        safe = redact_diagnostic(text, self.redact).encode()
+        contents = self._read() + safe
+        if len(contents) > MAX_LOG_BYTES:
+            marker = b"[Earlier output omitted]\n"
+            tail = contents[-(MAX_LOG_BYTES - len(marker)) :]
+            _, _, tail = tail.partition(b"\n")
+            contents = marker + tail
+        with NamedTemporaryFile(dir=self.path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            try:
+                stream.write(contents)
+                stream.close()
+                temporary.replace(self.path)
+            finally:
+                temporary.unlink(missing_ok=True)

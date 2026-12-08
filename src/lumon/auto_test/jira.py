@@ -766,6 +766,24 @@ def _result_inline_html(line: str) -> str:
     return "".join((*parts, escape(line[start:])))
 
 
+def _artifact_lines(run: TestRun) -> list[str]:
+    lines: list[str] = []
+    for artifact in run.artifacts:
+        if artifact.kind == "screenshot":
+            continue
+        filename = artifact.filename
+        target = f" · [{artifact.target}]" if artifact.target else ""
+        attachment_id = run.jira.attachments.get(filename)
+        if attachment_id and attachment_id.isdecimal():
+            url = f"https://{run.jira_site}/rest/api/3/attachment/content/{attachment_id}"
+            lines.append(f"- [{filename}]({url}){target}")
+        elif attachment_id:
+            lines.append(f"- {filename}{target} · Jira attachment")
+        else:
+            lines.append(f"- {filename}{target} · available in Lumon")
+    return lines
+
+
 def comment_body(run: TestRun, marker: str) -> str:
     counts = ", ".join(
         f"{status}: {sum(item.status == status for item in run.results)}"
@@ -774,19 +792,7 @@ def comment_body(run: TestRun, marker: str) -> str:
     lines = [f"## {marker}", "", f"**Results** · {counts}"]
     if run.detail:
         lines.append(f"**Run detail** · {run.detail}")
-    lines.extend(("", "**Evidence**"))
-    for artifact in run.artifacts:
-        if artifact.kind == "screenshot":
-            continue
-        filename = artifact.filename
-        attachment_id = run.jira.attachments.get(filename)
-        if attachment_id and attachment_id.isdecimal():
-            url = f"https://{run.jira_site}/rest/api/3/attachment/content/{attachment_id}"
-            lines.append(f"- [{filename}]({url})")
-        elif attachment_id:
-            lines.append(f"- {filename} · Jira attachment")
-        else:
-            lines.append(f"- {filename} · available in Lumon")
+    lines.extend(("", "**Evidence**", *_artifact_lines(run)))
     if run.plan:
         if run.plan.gaps:
             lines.extend(("", "**Coverage gaps**", *(f"- {gap}" for gap in run.plan.gaps[:5])))
@@ -802,7 +808,10 @@ def comment_body(run: TestRun, marker: str) -> str:
                 )
             )
             if result.status == "failed":
-                lines.extend(f"{i}. {step.action}" for i, step in enumerate(case.steps, 1))
+                lines.extend(
+                    f"{i}. " + (f"[{step.target}] " if step.target else "") + step.action
+                    for i, step in enumerate(case.steps, 1)
+                )
     body = sanitize_output("\n".join(lines))
     if len(body) > 24000:
         body = f"{body[:23000]}\n\nSee the workbook for the remaining results and evidence."

@@ -13,10 +13,10 @@ from lumon.auto_test.config import (
     Command,
     Identifier,
     IosTarget,
+    ProfileName,
     SettingsModel,
     TestEnvironment,
     WebTarget,
-    production_marker,
     relative_path,
 )
 from lumon.auto_test.process import command
@@ -24,9 +24,7 @@ from lumon.errors import PreflightError
 
 _BUILD_SCRIPT = re.compile(r"build(?:[:.-][A-Za-z0-9_-]+)*")
 _PUBLISH = re.compile(r"[:.-](?:deploy|publish|release)(?=$|[:.-])", re.IGNORECASE)
-_QA_VARIANT = re.compile(
-    r"\.(uat|qa|staging|local|dev|development|test)(?=\.[^.]+$)", re.IGNORECASE
-)
+_QA_VARIANT = re.compile(r"\.(uat|qa|staging|local)(?=\.[^.]+$)", re.IGNORECASE)
 _IOS_NAME = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,119}$")]
 _RUNTIME = re.compile(r"com\.apple\.CoreSimulator\.SimRuntime\.iOS-[0-9-]+")
 _NODE_VERSION = re.compile(r"v?([0-9]+(?:\.[0-9]+){0,2})")
@@ -48,10 +46,17 @@ class WebChoice(SettingsModel):
     output: str
     base_path: str
     start_path: str
+    environment_name: ProfileName | None = None
+    target: ProfileName | None = None
 
 
-class IosChoice(SettingsModel):
+class IosEnvironmentChoice(SettingsModel):
     repository: Identifier
+    environment_name: ProfileName | None = None
+    target: ProfileName | None = None
+
+
+class IosChoice(IosEnvironmentChoice):
     project: str
     scheme: _IOS_NAME
     configuration: _IOS_NAME
@@ -65,7 +70,9 @@ class _SimulatorDevice(BaseModel):
     deviceTypeIdentifier: str | None = None
 
 
-def web_target(choice: WebChoice, source: Path) -> WebTarget:
+def web_target(
+    choice: WebChoice, source: Path, *, configured_environment: TestEnvironment | None = None
+) -> WebTarget:
     """Resolve a tracked Node build script or an existing static site."""
 
     target = WebTarget(
@@ -84,10 +91,6 @@ def web_target(choice: WebChoice, source: Path) -> WebTarget:
     if choice.script is None:
         if not _source_path(directory, target.output, "index.html").is_file():
             raise PreflightError("The selected static Web target has no index.html.")
-        if choice.environment not in {"test", "development"}:
-            raise PreflightError(
-                "A static Web target requires a local test or development environment."
-            )
         return target
 
     package = _package(directory)
@@ -100,16 +103,31 @@ def web_target(choice: WebChoice, source: Path) -> WebTarget:
         or not isinstance(cast(dict[str, object], scripts).get(script), str)
     ):
         raise PreflightError("The Agent must select a declared Web build script.")
-    if _build_environment((script,)) != choice.environment:
+    detected = _build_environment((script,))
+    if (detected is not None and detected != choice.environment) or (
+        script == "build" and configured_environment != choice.environment
+    ):
         raise PreflightError(
             "The selected Web script does not confirm the Agent's test environment."
         )
+    if script == "build":
+        if any(_named_build(name, choice.environment) for name in cast(dict[str, object], scripts)):
+            raise PreflightError("Select the declared Web build script for the QA environment.")
     install, runner = _node_commands(directory, package)
     return target.model_copy(update={"build": (install, (*runner, "run", script))})
 
 
+def _named_build(script: str, environment: TestEnvironment) -> bool:
+    if not _BUILD_SCRIPT.fullmatch(script) or _PUBLISH.search(script):
+        return False
+    try:
+        return _build_environment((script,)) == environment
+    except PreflightError:
+        return False
+
+
 def web_environment(target: WebTarget) -> TestEnvironment:
-    """Check an explicit override or resolve a named build from an older profile."""
+    """Confirm the environment of a local Web build."""
 
     detected = _build_environment(
         tuple(
@@ -130,8 +148,6 @@ def web_environment(target: WebTarget) -> TestEnvironment:
 
 
 def _build_environment(scripts: tuple[str, ...]) -> TestEnvironment | None:
-    if any(production_marker(script) for script in scripts):
-        raise PreflightError("Production builds are unavailable in Auto Test.")
     variants: set[TestEnvironment] = {
         _TEST_VARIANTS[token]
         for script in scripts
@@ -158,10 +174,6 @@ async def ios_target(choice: IosChoice, source: Path) -> IosTarget:
         steps.append(install)
     if choice.qa_config_file:
         steps.append(_qa_config_step(source, choice.qa_config_file))
-    elif not re.search(
-        r"uat|staging|qa$|local$|dev$|development$|test$", choice.scheme, re.IGNORECASE
-    ):
-        raise PreflightError("Select a local or QA iOS scheme or a checked-in QA configuration.")
     podfile = _source_path(source, project.parent.relative_to(source).as_posix(), "Podfile")
     if podfile.is_file():
         parent = podfile.parent.relative_to(source).as_posix()
@@ -169,7 +181,7 @@ async def ios_target(choice: IosChoice, source: Path) -> IosTarget:
             raise PreflightError("The iOS Podfile requires a checked-in Podfile.lock.")
         steps.append(("pod", "install", "--deployment", f"--project-directory={parent}"))
 
-    device_type, runtime = await _available_iphone()
+    device_type, runtime = await available_iphone()
     return IosTarget(
         repository=choice.repository,
         build=tuple(steps),
@@ -277,7 +289,7 @@ def _qa_config_step(source: Path, filename: str) -> Command:
     return ("cp", f"./{variant.relative_to(source)}", f"./{stable.relative_to(source)}")
 
 
-async def _available_iphone() -> tuple[str, str]:
+async def available_iphone() -> tuple[str, str]:
     raw = await command(
         ("xcrun", "simctl", "list", "devices", "available", "--json"),
         label="List iOS simulators",

@@ -2,15 +2,19 @@
 
 在 Dashboard 的 **配置 → 自动测试** 管理计划。计划默认关闭，默认间隔为五分钟。每轮测试使用 **Agent** 中的模型和推理强度。
 
-在 **自动化 → 自动测试** 可立即执行并查看测试记录。打开一笔记录可查看用例统计、Excel、录屏及 Jira 发布状态，也可停止运行或重测。运行详情显示来源、覆盖缺口、测试用例和对应证据。
+在 **自动化 → 自动测试** 可立即执行、试跑指定 Jira 卡片或重测。列表按 Jira 卡片合并，详情保留各次执行。执行时显示当前阶段、用例和步骤。详情还提供来源、覆盖缺口、Excel、截图、录屏和 Jira 发布状态。日志经过脱敏，每轮保留最近 256 KiB。单轮执行的总时限是 120 分钟。
 
 开始执行前，Lumon 通过 TWG 将 Jira 卡片移至工作区设置的 **测试中状态**，并回读确认状态。无法完成或确认流转时，本轮测试会阻塞。
 
 ## 测试平台设置
 
-在 **配置 → 自动测试** 添加 Web 或 iOS 应用，并选择已登记的仓库。新平台使用 DEV。平台卡显示默认环境的启动命令和登录配置。从 **管理配置** 编辑默认环境的登录配置。在登录配置中直接输入账号和密码。密码保存在当前用户的私有配置文件中。再次编辑时，密码留空可保留已保存的密码。原有环境变量配置可在输入账号和密码后更新。
+在 **配置 → 自动测试** 添加 Web 或 iOS 应用，并选择已登记的仓库。新平台使用 DEV。通过 **编辑平台** 设置应用网址、iOS 构建和录屏前准备步骤。
 
-Dashboard 将平台设置保存到当前 Workspace 的本机配置。执行器继续使用构建目标、服务地址和登录步骤配置。保存平台卡本身不会运行启动命令或登录应用。
+从 **管理账号** 保存多个测试账号。可留空密码。编辑已有账号时，密码留空会保留已保存的密码。用备注记录角色、权限或测试数据。Agent 根据备注为需要登录的用例选择账号。密码保存在当前用户的私有配置文件中。
+
+登录步骤使用 `LUMON_QA_USERNAME` 和 `LUMON_QA_PASSWORD`。Lumon 在录屏前填入所选账号的凭据。旧配置继续使用原有变量名称。
+
+同一用例可以先在 Web 管理端准备和检查数据，再到 iOS 应用验证。步骤和检查的 `target` 使用已配置的平台名称。省略时使用该平台的默认目标。每个目标有独立会话和录屏。
 
 ## Jira 触发条件
 
@@ -22,33 +26,32 @@ Dashboard 将平台设置保存到当前 Workspace 的本机配置。执行器�
 
 ## 配置本机工具
 
-1. 在运行 Lumon 的账号下登录 TWG，确认可以查询 Jira、读取卡片与评论、添加附件及创建和编辑自己的评论。
-2. 启动 Docker，提前拉取与 Lumon 的 Playwright 主版本和次版本匹配的 `mcr.microsoft.com/playwright:v<主版本>.<次版本>.0-noble` 镜像。测试启动时读取本机镜像。
-3. 安装 Codex CLI。Auto Test 使用 Agent 已登录的 Codex 配置。如需登录，在本机运行 `lumon agent codex-login`。
-4. 测试 iOS 时，准备 Xcode、可用的 iPhone 模拟器、Node.js 和 npx。Lumon 使用 XcodeBuildMCP 的 iOS 电脑操作工具，首次运行可能需要通过 npx 下载固定版本。
+1. 在运行 Lumon 的账号下登录 TWG。确认可读取 Jira 卡片和评论、添加附件和更新评论。
+2. 使用运行 Lumon 的 Python 环境执行 `python -m playwright install chromium`。
+3. 安装 Codex CLI。Auto Test 使用 Agent 已登录的 Codex 配置。可在本机运行 `lumon agent codex-login`。
+4. 测试 iOS 时，安装 Xcode、Simulator 和可用的 iPhone runtime。使用本机 Codex Computer Use。若该工具不可用，Lumon 可通过 Node.js 和 npx 启动指定版本的 XcodeBuildMCP。
 
-## 确认环境后运行
+从 **检查环境** 查看 Codex 登录、Jira 连接、Chromium、iOS 工具和 QA 变量是否就绪。变量检查只显示是否已设置。
 
-Agent 根据 Jira 验收条件、评论及可读取的 HTML 和 Excel 参考附件设计用例。Lumon 在首次读取仓库时固定登记分支的提交。Agent 查阅该版本的 README、构建脚本、配置和锁文件，先识别 `test`、`staging`、`development` 或 `uat`，再选构建目标。环境为生产、证据不足或配置冲突时，该平台的用例标为阻塞。
+## 构建并运行
 
-- Web 在临时副本中离线构建，需要预先缓存工具链和依赖。macOS 使用系统沙盒，Linux 需要支持独立网络命名空间。现有静态页面可以作为本机测试或开发目标。
-- Chromium 在禁用网络的容器中运行。Lumon 只转发到本轮静态页面和所选环境已核准 origin 的 HTTP 请求。请求或重定向超出范围时会阻塞该用例。需要 WebSocket 的用例也会阻塞。
-- iOS 使用 Xcode 构建应用。Agent 使用 iOS 电脑操作工具控制新建的 iPhone 模拟器。iOS 构建步骤和模拟器使用本机网络。
+Agent 根据 Jira 验收条件、评论及可读取的 HTML 和 Excel 附件设计用例。首次读取仓库时，Lumon 固定登记分支的提交。Agent 使用该版本的 README、构建脚本、配置和锁文件选择构建目标。
 
-维护者在本机配置的 `[auto_test.qa_environments]` 下按环境核准外部服务的 HTTPS origin。填写前须确认服务属于该非生产环境。同一 origin 只属于一个环境。旧版 `qa_origins` 需移到对应环境后才会生效。缺少核准地址时，`staging` 和 `uat` 会阻塞，`test` 和 `development` 可运行纯本机用例。
+### Web
 
-```toml
-[auto_test.qa_environments]
-staging = ["https://staging.example.test"]
-```
+填写 **应用网址**可让本机 Chromium 直接访问测试站点。页面跳转、API 和 WebSocket 使用本机网络。应用网址留空时，Lumon 在临时源码副本中执行已登记的 QA 构建，或使用静态站点。构建使用本机网络。
 
-在 Dashboard 中为同一测试环境保存多个登录账号。用备注记录各账号的角色、权限或关联测试数据。Agent 根据备注为每个需要登录的 Web 或 iOS 用例选择账号。
+在本机配置的 `backends` 中登记版本探针。每个 HTTPS 端点须返回与固定提交一致的完整 Git SHA。
 
-本机配置可通过 `[auto_test.web]` 指定构建，使用 `environment` 明确指定非生产环境。要使用保存的账号，请在对应的 Web 或 iOS 目标中配置 `setup` 登录步骤。Lumon 在录屏前填入所选账号的凭据。新配置使用 `LUMON_QA_USERNAME` 和 `LUMON_QA_PASSWORD`，从环境变量转换的配置保留原变量名称。
+### iOS
 
-iOS 登录步骤通过模拟器键盘输入账号，当前支持美式键盘字符。凭据通过标准输入传给输入工具，不使用系统剪贴板。
+填写能生成模拟器应用的 **构建命令**。Lumon 在固定版本的临时源码副本中运行命令。可以填写相对于副本根目录的 `.app` 路径和 Bundle ID。路径留空时，Lumon 查找唯一的模拟器应用。构建命令留空时，Lumon 使用已配置的 iOS 构建目标或 Agent 找到的共享 Xcode 方案。
 
-需要核对后端提交的用例通过 `backends` 查询部署版本。版本查询必须在所选环境核准的 HTTPS origin 内，并返回与固定提交一致的完整 Git SHA。
+Lumon 创建临时 iPhone 模拟器，安装应用，运行配置的准备步骤并开始录制。Codex Computer Use 查看应用、执行场景并判断结果。依据可包括终态截图和 MP4 录屏。运行结束时，Lumon 清理临时设备。
+
+## Workspace Capabilities 和 MCP
+
+**使用 Workspace Capabilities** 默认开启。规划器可读取已启用的 Capability 摘要和经过脱敏的说明。用户可以核准使用 QA 环境的 MCP 服务器。UI 检查结束后，Lumon 仅开放已核准服务器中声明为只读的工具。需对照的用例在缺少证据时进入待复核。结果显示在运行记录和 Excel 的 Evidence 页。
 
 ## 用例生成流程
 
@@ -73,6 +76,7 @@ Lumon 在原卡写入测试结果并附上产物。测试出现阻塞时，新�
 执行记录和产物保存在工作区的 `lumon/runs/tests/<run-id>/`。
 
 ```bash
+lumon test check --workspace-id <workspace-id>
 lumon test poll --workspace-id <workspace-id> --manual
 lumon test poll --workspace-id <workspace-id> --issue-key <issue-key>
 lumon test poll --workspace-id <workspace-id> --retest <run-id>

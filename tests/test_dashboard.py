@@ -16,6 +16,10 @@ from fastapi.testclient import TestClient
 from lumon.agents.agent.config import AgentConfig, AgentConfigStore
 from lumon.agents.agent.model import AgentRunResult, InboundMessage, Message
 from lumon.agents.agent.session_store import AgentSessionStore
+from lumon.auto_test.config import PlatformEnvironment, PlatformProfile
+from lumon.auto_test.model import PreflightCheck, PreflightReport
+from lumon.auto_test.model import TestRun as AutoTestReceipt
+from lumon.auto_test.service import AutoTestService
 from lumon.dashboard.routes import create_app
 from lumon.dashboard.server import DashboardServer, create_dashboard_app, select_port
 from lumon.dashboard.service import DashboardService
@@ -2091,3 +2095,172 @@ def test_select_port_does_not_switch_when_requested_port_is_occupied() -> None:
         occupied_port = listener.getsockname()[1]
         with pytest.raises(PreflightError, match=f"port is unavailable: {occupied_port}"):
             select_port(occupied_port)
+
+
+def test_auto_test_preflight_and_pilot_launch_use_the_workspace_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = _service(tmp_path)
+    client = _client(service)
+    workspace = tmp_path / "workspace"
+    workspace_id = client.post(
+        "/api/workspaces/initialize", json={"path": str(workspace), "repositories": []}
+    ).json()["workspace_id"]
+    path = f"/api/workspaces/{workspace_id}"
+    assert (
+        client.put(
+            path + "/settings", json={"jira": {"site": "qa.atlassian.net", "project": "QA"}}
+        ).status_code
+        == 200
+    )
+    prefix = path + "/auto-test"
+    controls = client.get(prefix + "/settings")
+    assert controls.status_code == 200 and controls.headers["cache-control"] == "no-store"
+    snapshot = service.settings_store.raw_snapshot(UUID(workspace_id))
+    requests: list[UUID] = []
+
+    async def preflight(self: AutoTestService, workspace_id: UUID) -> PreflightReport:
+        requests.append(workspace_id)
+        return PreflightReport(
+            ready=False,
+            checks=(
+                PreflightCheck(
+                    name="Playwright Chromium", status="ready", detail="Chromium started."
+                ),
+                PreflightCheck(
+                    name="iOS",
+                    status="blocked",
+                    detail="Set up Codex Computer Use on the Auto Test worker.",
+                ),
+            ),
+            qa_variables={"LUMON_QA_USER": True},
+        )
+
+    launched: list[tuple[str, ...]] = []
+
+    class Worker:
+        async def wait(self) -> int:
+            return 0
+
+    async def spawn(*args: str, **kwargs: object) -> Worker:
+        launched.append(args)
+        return Worker()
+
+    monkeypatch.setattr(AutoTestService, "preflight", preflight)
+    monkeypatch.setattr("lumon.dashboard.auto_test_routes.asyncio.create_subprocess_exec", spawn)
+    report = client.get(prefix + "/preflight")
+    assert report.status_code == 200 and report.headers["cache-control"] == "no-store"
+    assert report.json()["qa_variables"] == {"LUMON_QA_USER": True}
+    assert [check["name"] for check in report.json()["checks"]] == ["Playwright Chromium", "iOS"]
+    assert report.json()["checks"][1] == {
+        "name": "iOS",
+        "status": "blocked",
+        "detail": "Set up Codex Computer Use on the Auto Test worker.",
+    }
+    assert requests == [UUID(workspace_id)]
+    assert client.post(prefix + "/runs", json={"issue_key": "QA-1 --unexpected"}).status_code == 422
+    assert client.post(prefix + "/runs", json={"issue_key": "WRONG-10"}).status_code == 422
+    assert (
+        client.post(
+            prefix + "/runs", json={"issue_key": "QA-1", "retest": str(uuid4())}
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            prefix + "/runs",
+            json={"issue_key": "QA-1"},
+            headers={"Origin": "https://example.invalid"},
+        ).status_code
+        == 403
+    )
+    assert not launched
+    assert client.post(prefix + "/runs", json={"issue_key": "QA-1"}).status_code == 202
+    assert len(launched) == 1
+    assert launched[0][1:] == (
+        "-m",
+        "lumon",
+        "test",
+        "poll",
+        "--workspace-id",
+        workspace_id,
+        "--manual",
+        "--json",
+        "--issue-key",
+        "QA-1",
+    )
+    assert service.settings_store.raw_snapshot(UUID(workspace_id)) == snapshot
+
+
+def test_auto_test_detail_and_log_support_old_receipts_and_block_unsafe_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = _service(tmp_path)
+    client = _client(service)
+    workspace_id = UUID(
+        client.post(
+            "/api/workspaces/initialize",
+            json={"path": str(tmp_path / "workspace"), "repositories": []},
+        ).json()["workspace_id"]
+    )
+    store = AutoTestService(service.registry, service.settings_store).store(workspace_id)
+    run = AutoTestReceipt(
+        workspace_id=workspace_id,
+        run_id=uuid4(),
+        issue_key="QA-1",
+        issue_title="Fixture",
+        jira_site="qa.atlassian.net",
+    )
+    store.save(run)
+    path = f"/api/workspaces/{workspace_id}/auto-test/runs/{run.run_id}"
+    receipt = store.directory(run.run_id) / "run.json"
+    fields = {"current_case_id", "current_step", "total_steps", "blocked_origins", "has_log"}
+    receipt.write_text(run.model_dump_json(exclude=fields))
+    legacy = client.get(path)
+    assert legacy.status_code == 200
+    assert [legacy.json()[name] for name in ("current_case_id", "current_step", "total_steps")] == [
+        None
+    ] * 3
+    assert not legacy.json()["has_log"] and not legacy.json()["blocked_origins"]
+    assert client.get(path + "/log").text == ""
+    store.save(
+        run.model_copy(
+            update={
+                "current_case_id": "TC-004",
+                "current_step": 2,
+                "total_steps": 5,
+                "blocked_origins": ("https://outside.example.test",),
+            }
+        )
+    )
+    log = store.directory(run.run_id) / "run.log"
+    monkeypatch.setenv("LUMON_QA_LOG_USER", "fixture-login-value")
+    build_command = "xcodebuild -scheme Fixture -sdk iphonesimulator"
+    settings = service.settings_store.load(workspace_id)
+    ios = PlatformProfile(
+        name="Mobile",
+        platform="ios",
+        repository="app",
+        environments=(PlatformEnvironment(name="QA", kind="test", build_command=build_command),),
+    )
+    service.settings_store.save(
+        replace(settings, auto_test=settings.auto_test.model_copy(update={"platforms": (ios,)}))
+    )
+    log.write_text(
+        "Execution reached step 2\npassword=private-fixture\nfixture-login-value\n"
+        f"{build_command}\n"
+    )
+    active = client.get(path).json()
+    assert active["current_case_id"] == "TC-004"
+    assert active["current_step"] == 2 and active["total_steps"] == 5
+    assert active["blocked_origins"] == ["https://outside.example.test"] and active["has_log"]
+    result = client.get(path + "/log")
+    assert result.status_code == 200 and result.headers["content-type"].startswith("text/plain")
+    assert result.headers["cache-control"] == "no-store"
+    assert result.text == "Execution reached step 2\npassword=[REDACTED]\n[REDACTED]\n[REDACTED]\n"
+    log.unlink()
+    log.symlink_to(receipt)
+    assert client.get(path + "/log").is_error
+    assert not client.get(path).json()["has_log"]
+    store.save(run.model_copy(update={"workspace_id": uuid4()}))
+    assert client.get(path + "/log").is_error

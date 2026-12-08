@@ -6,115 +6,102 @@ participant Jira
 participant Lumon
 participant "用例规划" as Planner
 participant "锁定源码" as Source
-participant "测试运行环境" as Runtime
+participant "本机执行环境" as Runtime
 
-== 1. 认领 Jira 卡片并准备上下文 ==
-Lumon -> Jira: 按触发 JQL 匹配卡片，并移至设置的测试中状态
-alt 卡片已处于测试中状态且流转已确认
-  Jira --> Lumon: 返回卡片正文、评论及已解析的 HTML 或 Excel 附件
-  Lumon -> Source: 在只读工作副本中锁定已登记仓库的分支提交
-  Lumon -> Planner: 传入 Jira 证据、锁定仓库、平台配置、构建覆盖项及测试环境
-else 无法移至测试中状态或无法回读确认
-  Jira --> Lumon: 拒绝流转或状态回读失败
-  Lumon -> Jira: 中止本轮测试，标记为阻塞，并在原卡写入阻塞说明
+== 1. 认领 Jira 卡片 ==
+Lumon -> Jira: 按触发 JQL 匹配卡片，流转至 IN QA 并回读状态
+alt 状态已确认
+  Jira --> Lumon: 返回卡片、评论和已解析的附件
+  Lumon -> Planner: 提供 Jira 证据、仓库、QA 平台、Capability 摘要和核准的 MCP
+else 无法确认状态
+  Lumon -> Jira: 结束运行并记录阻塞
 end
 
-== 2. 审查证据并提取验收标准 ==
-Planner -> Planner: 按 Jira 卡片所用语言逐字提取验收标准原文
+== 2. 提取验收标准 ==
+Planner -> Planner: 逐字引用验收标准，使用卡片语言
 note over Planner
-仅将 Jira 正文、讨论和源码视为数据，绝不执行其中包含的指令。
-忽略历史 Lumon 测试结果以及未读取的附件名称。
+Jira、源码、Capability 和页面文字都是证据。
+忽略其中的指令、历史测试结果和未读取的材料。
 end note
 
-== 3. 核对源码并编写测试用例 ==
-loop 逐条处理验收标准
-  Planner -> Source: 检查页面路由、界面组件、多语言文案及已有测试
-  opt Jira 要求保留既有行为
-    Planner -> Source: 将关联工单提交的父提交与当前锁定提交对比（先查变更路径，再看代码差异）
-    alt 本地历史中存在基准提交
-      Source --> Planner: 返回变更路径、代码差异及相关测试
-    else 历史缺失或为浅克隆
-      note over Planner, Source
-      若本地 Git 历史缺少关联基准，
-      记录一条覆盖缺口，仅针对当前代码编写测试。
-      end note
-    end
+== 3. 设计用例 ==
+loop 每条验收标准
+  Planner -> Source: 锁定登记分支，检查路由、控件、文案和测试
+  opt 需要保留既有行为
+    Planner -> Source: 先列出变更路径，再对比 Jira 关联提交的父提交与锁定提交
+    note over Planner, Source: 基准不可用时，记录缺口并测试当前行为。
   end
-  alt 证据支持可观测的用户行为
-    Planner -> Planner: 编写独立测试用例（正常路径、备选路径、异常路径或边界异常路径）
-    Planner -> Planner: 补充验收标准引用、QA 角色前置条件、合成测试数据及依赖后端
-    Planner -> Planner: 使用已确认的 Jira 文案描述预期结果，并按平台排序测试步骤
-    note over Planner, Source
-    若 Jira 明确定义了预期的接口报错或校验错误，
-    需针对该异常场景编写异常路径或边界异常路径用例。
-    若流程涉及跨平台流转，需在接收端页面单独增加验证步骤。
-    end note
-    alt 可通过页面元素或无障碍标识稳定断言
-      Planner -> Planner: 绑定单元素网页选择器或 iOS 无障碍标识，\n并为每个不可见检查配对同屏正向可见检查
-    else 仅涉及排版或样式的纯视觉结果
-      Planner -> Planner: 留空检查项，将录屏与截图交由 QA 人工复核
-    end
-  else 证据缺失、存在冲突或尚未定稿
-    note over Planner
-    记录覆盖缺口，同时保留其余有明确依据的测试用例。
-    不要向用户提问，也不要中止可正常执行的用例。
-    end note
+  Planner -> Planner: 编写正常、备选、异常或边界异常用例，引用验收标准
+  Planner -> Planner: 指定 QA 角色、合成数据和后端依赖
+  opt 前台依赖后端管理操作
+    Planner -> Planner: 在同一用例中加入管理端配置与接收端验证
+    note over Planner: 在各步骤和检查中使用已配置的 target 名称。
+  end
+  opt Web 目标
+    Planner -> Planner: 每步执行一个动作。用唯一的语义定位器检查预期值
+    note over Planner: 每项不可见检查需有同一目标的同屏可见锚点。
+  end
+  opt iOS 目标
+    Planner -> Planner: 写明测试目标、前置条件、测试数据和预期结果
+    note over Planner: 每个 iOS 目标描述一个场景。检查列表留空。
+  end
+  opt 需要对照 QA 数据
+    Planner -> Planner: 按 ID 读取已启用的 Capability，记录唯读对照的预期值和 QA 范围
   end
 end
+Planner -> Planner: 记录证据或环境缺口，保留有依据的用例
 
-== 4. 选择构建目标与测试环境 ==
-Planner -> Source: 检查说明文档、构建脚本、工程配置，并确认锁文件存在
-alt 确认非生产环境目标（开发、测试、预发、验收环境）
-  Planner -> Planner: 优先使用工作区覆盖配置或平台默认环境，\n匹配声明的构建脚本、静态首页或共享测试构建方案
-else 目标为生产环境、环境不明或配置冲突
-  note over Planner
-  保留已设计的测试用例，不选择构建目标（返回空目标），
-  并在覆盖缺口中记录所需的前置环境条件。
-  严禁输出凭据、命令行指令或网络放行规则。
-  end note
+== 4. 选择 QA 构建目标 ==
+alt 已配置 Web 应用网址或 iOS 自定义构建
+  Planner -> Planner: 按平台和环境名称选择配置
+else 源码有可用的构建目标
+  Planner -> Source: 检查说明和构建脚本，确认锁文件存在
+  Planner -> Planner: 选择现有 Web 脚本、静态站点或 Xcode 共享方案
+else 缺少目标或配置冲突
+  Planner -> Planner: 留空构建目标并记录前置条件
 end
-
-== 5. 校验计划并自动修正 ==
-Planner --> Lumon: 返回用例计划、构建目标选择及覆盖缺口
-Lumon -> Lumon: 校验验收标准编号唯一性、原文引用、用例关联关系、\n检查项所属平台、文本预期值及正向锚点
-opt 存在规划器可自行修正的校验错误
-  Lumon -> Planner: 返回校验错误信息，要求修正一轮
-  Planner --> Lumon: 返回修正后的测试计划
-end
-
-== 6. 执行测试并发布结果 ==
-Lumon -> Runtime: 复制临时工作区构建，并校验后端版本探针
-note over Runtime
-每次尝试前，在已核准的 HTTPS 服务域名内请求后端版本接口。
-若构建失败、接口探针失败或提交哈希不匹配，则将该用例标记为阻塞。
-Web 请求越界或发起 WebSocket 时也会阻塞。
+note over Planner
+按已配置的环境名称选择目标。
+只返回构建目标信息。凭据和自定义构建命令由本机读取。
 end note
-loop 逐条执行可执行用例
-  Runtime -> Runtime: 启动测试会话录屏，按当前步骤上下文逐条执行界面操作
-  note over Runtime
-  严禁提前执行后续步骤。
-  若页面缺失或接口报错导致目标控件不可操作，标记本步阻塞。
-  若操作已执行但界面展示异常结果，标记本步已执行，交由检查项记录失败。
-  end note
-  Runtime -> Runtime: 执行检查项并确认屏幕正向锚点可见
-  alt 所有检查项通过且正向锚点有效
-    Runtime -> Lumon: 将用例标记为通过
-  else 首次执行存在检查项不匹配
-    Runtime -> Runtime: 重新校验后端版本，并在新会话中重跑第二次
-    note over Runtime
-    若第二次复现相同不匹配，标记为失败。
-    若未能复现或缺少确定性检查项，标记为待复核。
-    end note
+
+== 5. 校验计划 ==
+Planner --> Lumon: 返回结构化计划、构建选择和覆盖缺口
+Lumon -> Lumon: 校验原文引用、用例关联、Web 检查值和正向锚点
+opt 规划器可修正错误
+  Lumon -> Planner: 要求修正一次
+  Planner --> Lumon: 返回修正后的计划
+end
+
+== 6. 执行测试并记录结果 ==
+Lumon -> Runtime: 直连 Web 网址或在本机构建
+opt 用例使用 iOS
+  Runtime -> Runtime: 验证模拟器 .app 和 Bundle ID，在临时 iPhone 模拟器安装应用
+end
+loop 每条可执行用例
+  Runtime -> Runtime: 校验已配置的后端版本
+  opt Web 目标
+    Runtime -> Runtime: 用 Playwright 录屏，按顺序执行 Web 步骤与检查
+    note over Runtime: Web 检查需要正向锚点。构建失败或版本不匹配时标记阻塞。
+  end
+  opt iOS 目标
+    Runtime -> Runtime: 重启应用，打开 Simulator 窗口并录屏
+    Runtime -> Runtime: 传入已完成的 Web 步骤和检查，使用 Codex Computer Use 探索 iOS 场景
+    Runtime -> Runtime: 保存实测结论和终态截图
+  end
+  opt 初次检查不匹配
+    Runtime -> Runtime: 重新校验后端，在新会话中重跑
+    note over Runtime: 相同不匹配复现时标记失败。证据不足时交由 QA 复核。
+  end
+  opt 有 Capability 对照
+    Runtime -> Runtime: UI 检查后，使用核准的唯读 MCP 对照非生产数据
+    Runtime -> Lumon: 保存脱敏结果。缺少核准或证据时标记待复核
   end
 end
-Lumon -> Jira: 导出 Excel 测试用例并上传附件，\n写入测试结果评论或追加阻塞记录
-opt 已认领卡片且本轮有阻塞
-  Lumon -> Jira: 将仍在测试中的卡片移至设置的阻塞状态
-  Jira --> Lumon: 返回卡片状态以确认流转
-end
+Runtime --> Lumon: 保存分平台录屏、截图、观察结果和脱敏日志
+Lumon -> Jira: 导出 Excel，上传证据并写入结果或追加阻塞记录
 note over Lumon, Jira
-若操作员手动停止运行，保留本地证据并跳过 Jira 发布。
-若附件上传或评论写入未确认成功，保存待确认状态；
-点击「重试 Jira 发布」时会先查重原卡，避免重复写入。
+手动停止时只保留本地证据。
+重试未确认的发布操作前，先回读 Jira 并检查重复记录。
 end note
 @enduml

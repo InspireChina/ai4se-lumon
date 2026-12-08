@@ -5,11 +5,79 @@ from __future__ import annotations
 import asyncio
 import os
 import signal
+from collections import deque
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from lumon.auto_test.diagnostics import Redact, RunLog, TestRedactor, redact_diagnostic
 from lumon.errors import PreflightError
+
+_MAX_LOG_LINE = 64 * 1024
+
+
+class ProcessOutput:
+    def __init__(self, log: RunLog | None = None, *, redact: Redact | None = None) -> None:
+        self.log = log
+        self.redact = redact or (log.redact if log is not None else TestRedactor())
+        self.tail: deque[str] = deque(maxlen=4)
+        self.log_error: OSError | PreflightError | None = None
+
+    async def drain(self, stream: asyncio.StreamReader, *, max_output: int | None = None) -> bytes:
+        raw = bytearray()
+        pending = bytearray()
+        dropped = False
+        private_key = False
+        while chunk := await stream.read(_MAX_LOG_LINE):
+            if max_output is not None:
+                raw.extend(chunk)
+                if len(raw) > max_output:
+                    raise PreflightError("The tool returned too much output.")
+            lines = chunk.split(b"\n")
+            ready: list[str] = []
+            for line in lines[:-1]:
+                if len(pending) + len(line) > _MAX_LOG_LINE:
+                    dropped = True
+                if not dropped:
+                    pending.extend(line)
+                safe, private_key = self._line(pending, dropped=dropped, private_key=private_key)
+                if safe is not None:
+                    ready.append(safe)
+                pending.clear()
+                dropped = False
+            dropped = dropped or len(pending) + len(lines[-1]) > _MAX_LOG_LINE
+            if not dropped:
+                pending.extend(lines[-1])
+            self._write(ready)
+        if pending or dropped:
+            safe, _ = self._line(pending, dropped=dropped, private_key=private_key)
+            if safe is not None:
+                self._write([safe])
+        return bytes(raw)
+
+    def _line(
+        self, line: bytearray, *, dropped: bool, private_key: bool
+    ) -> tuple[str | None, bool]:
+        text = line.decode("utf-8", errors="replace")
+        if private_key:
+            return None, "-----END " not in text
+        if "-----BEGIN " in text:
+            return "[REDACTED]", "-----END " not in text
+        safe = "[Long output line omitted]" if dropped else redact_diagnostic(text, self.redact)
+        return safe, False
+
+    def _write(self, lines: list[str]) -> None:
+        self.tail.extend(line.strip()[-400:] for line in lines if line.strip())
+        if lines and self.log is not None and self.log_error is None:
+            try:
+                self.log.append("\n".join(lines) + "\n")
+            except (OSError, PreflightError) as exc:
+                # Drain the pipe even if the log cannot be written.
+                self.log_error = exc
+
+    def detail(self, label: str) -> str:
+        text = "\n".join(self.tail)
+        return f"{label}\n{text}" if text else label
 
 
 def build_environment() -> dict[str, str]:
@@ -55,6 +123,7 @@ async def owned_process(
     write: bool = False,
     stop_signal: signal.Signals = signal.SIGTERM,
     environment: Mapping[str, str] | None = None,
+    output: ProcessOutput | None = None,
 ) -> AsyncGenerator[asyncio.subprocess.Process]:
     try:
         process = await asyncio.create_subprocess_exec(
@@ -63,15 +132,38 @@ async def owned_process(
             env=environment,
             start_new_session=True,
             stdin=asyncio.subprocess.PIPE if write else asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE if read else asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE if read or output else asyncio.subprocess.DEVNULL,
+            stderr=(
+                asyncio.subprocess.DEVNULL
+                if output is None
+                else asyncio.subprocess.PIPE
+                if read
+                else asyncio.subprocess.STDOUT
+            ),
         )
     except OSError as exc:
         raise PreflightError("Could not start a configured Auto Test tool.") from exc
+    stream = process.stderr if read else process.stdout
+    capture = asyncio.create_task(output.drain(stream)) if output is not None and stream else None
     try:
         yield process
     finally:
+        # A timed-out reader can leave stdout paused while the child exits.
+        discard = (
+            asyncio.create_task(_discard(process.stdout))
+            if read and process.stdout is not None and not process.stdout.at_eof()
+            else None
+        )
         await terminate(process, stop_signal)
+        if capture is not None:
+            await capture
+        if discard is not None:
+            await discard
+
+
+async def _discard(stream: asyncio.StreamReader) -> None:
+    while await stream.read(_MAX_LOG_LINE):
+        pass
 
 
 async def command(
@@ -82,7 +174,12 @@ async def command(
     read: bool = False,
     timeout: float = 60,
     max_output: int = 1024 * 1024,
+    log: RunLog | None = None,
+    redact: Redact | None = None,
 ) -> bytes:
+    output = ProcessOutput(log, redact=redact)
+    if log is not None:
+        log.append(f"\n{label}\n")
     try:
         async with (
             asyncio.timeout(timeout),
@@ -91,17 +188,21 @@ async def command(
                 cwd=cwd,
                 read=read,
                 environment=build_environment(),
+                output=output,
             ) as process,
         ):
-            output = bytearray()
-            if process.stdout is not None:
-                while chunk := await process.stdout.read(65536):
-                    output.extend(chunk)
-                    if len(output) > max_output:
-                        raise PreflightError(f"{label} returned too much output.")
+            captured = (
+                await output.drain(process.stdout, max_output=max_output)
+                if read and process.stdout is not None
+                else b""
+            )
             code = await process.wait()
-            if code != 0:
-                raise PreflightError(f"{label} failed (exit {code}).")
-            return bytes(output)
     except TimeoutError as exc:
-        raise PreflightError(f"{label} timed out.") from exc
+        raise PreflightError(output.detail(f"{label} timed out")) from exc
+    except PreflightError as exc:
+        raise PreflightError(f"{label}: {exc}") from exc
+    if code != 0:
+        raise PreflightError(output.detail(f"{label} failed (exit {code})"))
+    if output.log_error is not None:
+        raise PreflightError(f"{label}: Could not write the Auto Test log.") from output.log_error
+    return captured

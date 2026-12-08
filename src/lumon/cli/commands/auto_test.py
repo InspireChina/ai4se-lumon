@@ -19,6 +19,28 @@ test_app = typer.Typer(
 WorkspaceId = Annotated[UUID, typer.Option("--workspace-id")]
 
 
+@test_app.command("check")
+def check(
+    workspace_id: WorkspaceId,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Check the local Auto Test environment."""
+    try:
+        report = asyncio.run(AutoTestService().preflight(workspace_id))
+    except LumonError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=exc.exit_code) from exc
+    if json_output:
+        typer.echo(report.model_dump_json())
+    else:
+        for item in report.checks:
+            typer.echo(f"{item.name} · {item.status} · {item.detail}")
+        for name, present in report.qa_variables.items():
+            typer.echo(f"{name} · {'set' if present else 'missing'}")
+    if not report.ready:
+        raise typer.Exit(code=1)
+
+
 @test_app.command("poll")
 def poll(
     workspace_id: WorkspaceId,
