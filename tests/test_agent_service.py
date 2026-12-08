@@ -1221,8 +1221,10 @@ def test_startup_history_deduplicates_live_delivery_and_recovers_pending_work(
     assert channel.fetched == ([missed.event_id] if history_succeeds else [])
     expected = [pending.message_id]
     if history_outcome != "timeout":
+        assert store.event_status(missed.event_id) == "succeeded"
         expected.append(missed.message_id)
-    assert channel.typing_added == [*expected, live.message_id]
+    # Concurrent follow-ups can be requeued while the pending request is running.
+    assert sorted(channel.typing_added) == sorted([*expected, live.message_id])
 
 
 @pytest.mark.parametrize(
