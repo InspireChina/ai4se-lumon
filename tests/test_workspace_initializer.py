@@ -107,11 +107,11 @@ def test_new_workspace_keeps_auto_scan_completion_hooks_empty(
     initializer.initialize(InitRequest(target))
     workspace_id = initializer.registry.list()[0].workspace_id
 
-    assert initializer.settings_store.load(workspace_id).auto_scan.trigger_hooks == ()
+    assert not initializer.settings_store.load(workspace_id).auto_scan.create_jira_bugs
 
     initializer.initialize(InitRequest(target))
 
-    assert initializer.settings_store.load(workspace_id).auto_scan.trigger_hooks == ()
+    assert not initializer.settings_store.load(workspace_id).auto_scan.create_jira_bugs
 
 
 def test_dry_run_does_not_create_workspace_or_skill_directory(

@@ -1,3 +1,3 @@
 """The installed Lumon version."""
 
-__version__ = "2.3.14"
+__version__ = "2.4.0"

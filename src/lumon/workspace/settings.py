@@ -36,7 +36,6 @@ from lumon.workspace.registry import UserStateLayout
 SETTINGS_SCHEMA_VERSION = 1
 DEFAULT_AUTO_DELIVERY_HOOKS = ("jira.delivery_ready",)
 DEFAULT_AUTO_DELIVERY_SCHEDULE = "*/5 * * * *"
-DEFAULT_AUTO_SCAN_HOOKS: tuple[str, ...] = ()
 DEFAULT_AUTO_SCAN_SCHEDULE = "0 12 * * 1-5"
 DEFAULT_FLOW_SCHEDULE = "0 8 * * *"
 DEFAULT_AUTO_SCAN_DESCRIPTION = (
@@ -44,6 +43,15 @@ DEFAULT_AUTO_SCAN_DESCRIPTION = (
     "Keep the review evidence-based and report-only."
 )
 _HOOK_ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9._:-]{0,63}\Z")
+_LEGACY_SCAN_JIRA_PROMPT = (
+    "after this auto scan finishes its read-only review and generates a report, "
+    "create jira bug cards for confirmed findings from this run only."
+)
+_LEGACY_SCAN_JIRA_TARGET = re.compile(
+    r"\btarget:\s*project\s+([A-Z][A-Z0-9_]{1,63})\s+on\s+([a-z0-9-]+\.atlassian\.net)\b",
+    re.IGNORECASE,
+)
+_LEGACY_SCAN_JIRA_BOARD = re.compile(r"(?:\bboard ID|--board-id)\s+([1-9][0-9]{0,9})\b", re.I)
 _UNSUPPORTED_PROMPT_CHARACTERS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _FLOW_ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 _CRON_FIELD_PATTERN = re.compile(
@@ -90,11 +98,12 @@ class AutoDeliverySettings:
 
 @dataclass(frozen=True, slots=True)
 class AutoScanSettings:
-    """Workspace configuration for scheduled, review-only code scans."""
+    """Workspace configuration for code review and optional Jira Bug creation."""
 
     enabled: bool = False
     lookback_days: int = 7
-    trigger_hooks: tuple[str, ...] = DEFAULT_AUTO_SCAN_HOOKS
+    create_jira_bugs: bool = False
+    jira_board_id: int | None = None
     schedule_expression: str = DEFAULT_AUTO_SCAN_SCHEDULE
     # Retained for old profiles; runtime review rules live in the packaged workflow.
     workflow_description: str = DEFAULT_AUTO_SCAN_DESCRIPTION
@@ -236,6 +245,10 @@ class WorkspaceSettingsStore:
             validate_webhook_url(settings.feishu_webhook.url)
         _validate_auto_delivery(settings.auto_delivery)
         _validate_auto_scan(settings.auto_scan)
+        if settings.auto_scan.create_jira_bugs and settings.jira is None:
+            raise InvalidInputError(
+                "Configure the Jira site and project before enabling Jira Bugs."
+            )
         _validate_flow_schedules(settings.flow_schedules)
         validate_auto_test_settings(settings.auto_test)
         path = self.path_for(settings.workspace_id)
@@ -333,6 +346,88 @@ def _mask_middle(value: str) -> str:
     return f"{value[:visible]}{'*' * middle_length}{value[-visible:]}"
 
 
+def _migrate_scan_jira(
+    settings: WorkspaceSettings, auto_scan: Mapping[str, object]
+) -> WorkspaceSettings:
+    """Apply explicit legacy Jira Bug settings when loading an old profile."""
+
+    if auto_scan.get("create_jira_bugs") is False:
+        return settings
+    try:
+        hooks = _normalize_hook_instructions(
+            auto_scan.get("trigger_hooks", ()), label="Legacy Auto Scan instructions"
+        )
+    except InvalidInputError:
+        return settings
+    jira_hooks = tuple(hook for hook in hooks if _is_legacy_scan_jira_hook(hook))
+    if not jira_hooks:
+        return settings
+
+    targets = {
+        (host.lower(), project.upper())
+        for hook in jira_hooks
+        for project, host in _LEGACY_SCAN_JIRA_TARGET.findall(hook)
+    }
+    if len(targets) > 1:
+        return settings
+    target = settings.jira
+    if targets:
+        try:
+            target = validate_jira_settings(*next(iter(targets)))
+        except InvalidInputError:
+            return settings
+    elif target is None:
+        target = _legacy_scan_jira_target(settings)
+    if target is None or (settings.jira is not None and settings.jira != target):
+        return settings
+    if not _matches_legacy_jira_targets(settings, target):
+        return settings
+
+    boards = {int(board) for hook in jira_hooks for board in _LEGACY_SCAN_JIRA_BOARD.findall(hook)}
+    if len(boards) > 1:
+        return settings
+    migrated = replace(
+        settings.auto_scan,
+        create_jira_bugs=True,
+        jira_board_id=settings.auto_scan.jira_board_id or next(iter(boards), None),
+    )
+    return replace(settings.with_jira(target), auto_scan=migrated)
+
+
+def _is_legacy_scan_jira_hook(hook: str) -> bool:
+    normalized = " ".join(hook.lower().split())
+    return normalized.startswith(_LEGACY_SCAN_JIRA_PROMPT) or normalized.rstrip(".") in {
+        "twg.create_bug",
+        "jira.create_bug",
+        "create jira bugs",
+        "create verified jira bugs after the report",
+    }
+
+
+def _matches_legacy_jira_targets(settings: WorkspaceSettings, target: JiraSettings) -> bool:
+    # A migrated shared destination must not redirect another automation.
+    return all(
+        site in {"", target.site} and project in {"", target.project}
+        for site, project in (
+            (settings.auto_delivery.jira_site, settings.auto_delivery.jira_project),
+            (settings.auto_test.jira_site, settings.auto_test.jira_project),
+        )
+    )
+
+
+def _legacy_scan_jira_target(settings: WorkspaceSettings) -> JiraSettings | None:
+    for site, project in (
+        (settings.auto_delivery.jira_site, settings.auto_delivery.jira_project),
+        (settings.auto_test.jira_site, settings.auto_test.jira_project),
+    ):
+        if site and project:
+            try:
+                return validate_jira_settings(site, project)
+            except InvalidInputError:
+                return None
+    return None
+
+
 def _parse_settings(
     payload: dict[str, object], source: Path, workspace_id: UUID
 ) -> WorkspaceSettings:
@@ -394,10 +489,18 @@ def _parse_settings(
         raise PreflightError(f"Invalid Auto Scan settings: {source}")
     auto_scan = cast(dict[str, object], raw_auto_scan)
     auto_scan_enabled = auto_scan.get("enabled", False)
+    create_jira_bugs = auto_scan.get("create_jira_bugs", False)
+    jira_board_id = auto_scan.get("jira_board_id")
     lookback_days = auto_scan.get("lookback_days", 7)
     workflow_description = auto_scan.get("workflow_description", DEFAULT_AUTO_SCAN_DESCRIPTION)
     if not isinstance(auto_scan_enabled, bool):
         raise PreflightError(f"Invalid Auto Scan enabled value: {source}")
+    if not isinstance(create_jira_bugs, bool):
+        raise PreflightError(f"Invalid Auto Scan create_jira_bugs value: {source}")
+    if jira_board_id is not None and (
+        not isinstance(jira_board_id, int) or isinstance(jira_board_id, bool) or jira_board_id < 1
+    ):
+        raise PreflightError(f"Invalid Auto Scan Jira board ID: {source}")
     if (
         not isinstance(lookback_days, int)
         or isinstance(lookback_days, bool)
@@ -409,10 +512,6 @@ def _parse_settings(
     if len(workflow_description.strip()) > 8_000:
         raise PreflightError(f"Auto Scan workflow_description is too long: {source}")
     try:
-        scan_hooks = _normalize_hook_instructions(
-            auto_scan.get("trigger_hooks", DEFAULT_AUTO_SCAN_HOOKS),
-            label="Auto Scan completion hooks",
-        )
         scan_schedule = validate_schedule_expression(
             auto_scan.get("schedule_expression", DEFAULT_AUTO_SCAN_SCHEDULE),
             label="Auto Scan",
@@ -476,7 +575,8 @@ def _parse_settings(
         auto_scan=AutoScanSettings(
             enabled=auto_scan_enabled,
             lookback_days=lookback_days,
-            trigger_hooks=scan_hooks,
+            create_jira_bugs=create_jira_bugs,
+            jira_board_id=jira_board_id,
             schedule_expression=scan_schedule,
             workflow_description=workflow_description.strip(),
         ),
@@ -494,6 +594,7 @@ def _parse_settings(
             )
         except InvalidInputError as exc:
             raise PreflightError(f"Invalid Jira settings: {source}") from exc
+    settings = _migrate_scan_jira(settings, auto_scan)
     try:
         validate_auto_test_settings(settings.auto_test)
     except InvalidInputError as exc:
@@ -526,11 +627,14 @@ def _render(settings: WorkspaceSettings) -> str:
             "[auto_scan]",
             f"enabled = {'true' if settings.auto_scan.enabled else 'false'}",
             f"lookback_days = {settings.auto_scan.lookback_days}",
-            f"trigger_hooks = {_toml_array(settings.auto_scan.trigger_hooks)}",
+            f"create_jira_bugs = {str(settings.auto_scan.create_jira_bugs).lower()}",
             f"schedule_expression = {_toml_string(settings.auto_scan.schedule_expression)}",
             f"workflow_description = {_toml_string(settings.auto_scan.workflow_description)}",
         ]
     )
+    board_id = settings.auto_scan.jira_board_id
+    if board_id is not None:
+        lines.append(f"jira_board_id = {board_id}")
     if settings.jira is not None:
         lines.extend(
             [
@@ -720,7 +824,10 @@ def _validate_auto_scan(settings: AutoScanSettings) -> None:
         raise InvalidInputError("Auto Scan workflow_description must not be empty.")
     if len(settings.workflow_description) > 8_000:
         raise InvalidInputError("Auto Scan workflow_description is too long.")
-    _normalize_hook_instructions(settings.trigger_hooks, label="Auto Scan completion hooks")
+    if settings.jira_board_id is not None and (
+        isinstance(settings.jira_board_id, bool) or settings.jira_board_id < 1
+    ):
+        raise InvalidInputError("Auto Scan Jira board ID must be a positive integer.")
     validate_schedule_expression(settings.schedule_expression, label="Auto Scan")
 
 

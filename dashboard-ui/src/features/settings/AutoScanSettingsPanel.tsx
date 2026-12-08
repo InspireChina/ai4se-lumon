@@ -11,25 +11,25 @@ export function AutoScanSettingsPanel({ settings, onSave, onDirtyChange }: {
 }): React.JSX.Element {
   const { t } = useI18n();
   const saved = settings.auto_scan;
-  const savedHooks = saved.trigger_hooks.join("\n");
   const [enabled, setEnabled] = useState(saved.enabled);
+  const [createJiraBugs, setCreateJiraBugs] = useState(saved.create_jira_bugs);
   const [lookbackDays, setLookbackDays] = useState(String(saved.lookback_days));
   const [scheduleExpression, setScheduleExpression] = useState(saved.schedule_expression);
-  const [hooks, setHooks] = useState(savedHooks);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     setEnabled(saved.enabled);
+    setCreateJiraBugs(saved.create_jira_bugs);
     setLookbackDays(String(saved.lookback_days));
     setScheduleExpression(saved.schedule_expression);
-    setHooks(savedHooks);
-  }, [settings.workspace_id, saved.enabled, saved.lookback_days, saved.schedule_expression, savedHooks]);
+  }, [settings.workspace_id, saved.enabled, saved.create_jira_bugs, saved.lookback_days, saved.schedule_expression]);
 
   const hasChanges = enabled !== saved.enabled
+    || createJiraBugs !== saved.create_jira_bugs
     || lookbackDays !== String(saved.lookback_days)
-    || scheduleExpression !== saved.schedule_expression
-    || hooks !== savedHooks;
+    || scheduleExpression !== saved.schedule_expression;
   useEffect(() => { onDirtyChange(hasChanges); }, [hasChanges, onDirtyChange]);
+  const jiraConfigured = settings.jira?.configured === true;
 
   async function save(): Promise<void> {
     setSaving(true);
@@ -38,8 +38,8 @@ export function AutoScanSettingsPanel({ settings, onSave, onDirtyChange }: {
         feishu_webhook: { enabled: settings.feishu_webhook.enabled },
         auto_scan: {
           enabled,
+          create_jira_bugs: createJiraBugs,
           lookback_days: Number(lookbackDays),
-          trigger_hooks: hooks.trim() ? [hooks.trim()] : [],
           schedule_expression: scheduleExpression.trim(),
         },
       });
@@ -78,13 +78,17 @@ export function AutoScanSettingsPanel({ settings, onSave, onDirtyChange }: {
           <input id="auto-scan-schedule" className="text-input mono" value={scheduleExpression} placeholder="0 12 * * 1-5" aria-describedby="auto-scan-schedule-help" onChange={(event) => setScheduleExpression(event.target.value)} />
         </div>
         <div className="field-full">
-          <label className="field-label" htmlFor="auto-scan-hooks">{t("settings.autoScanHooks")}</label>
-          <textarea id="auto-scan-hooks" className="text-input text-area" rows={6} maxLength={8000} value={hooks} placeholder={t("settings.autoScanHooksPlaceholder")} onChange={(event) => setHooks(event.target.value)} />
+          <label className={`settings-toggle ${createJiraBugs ? "is-enabled" : ""}`}>
+            <span>{t("settings.autoScanCreateJiraBugs")}</span>
+            <input id="auto-scan-create-jira-bugs" type="checkbox" role="switch" checked={createJiraBugs} disabled={!jiraConfigured && !createJiraBugs} aria-describedby={jiraConfigured ? undefined : "auto-scan-jira-setup"} onChange={(event) => setCreateJiraBugs(event.target.checked)} />
+            <span className="settings-switch" aria-hidden="true"><span className="settings-switch-thumb" /></span>
+          </label>
+          {!jiraConfigured && <p id="auto-scan-jira-setup" className="field-help">{t("settings.autoScanJiraSetup")}</p>}
         </div>
       </div>
     </div>
     <div className="settings-actions">
-      <button className="button button-primary" type="button" onClick={() => void save()} disabled={saving || !hasChanges} aria-label={`${t("settings.webhookSave")} ${t("settings.autoScan")}`}>
+      <button className="button button-primary" type="button" onClick={() => void save()} disabled={saving || !hasChanges || (createJiraBugs && !jiraConfigured)} aria-label={`${t("settings.webhookSave")} ${t("settings.autoScan")}`}>
         {saving ? <LoaderCircle size={16} className="spin" /> : <Save size={16} />}{t("settings.webhookSave")}
       </button>
     </div>

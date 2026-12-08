@@ -1,4 +1,4 @@
-"""Contract tests for Auto Scan persistence, reports, and hooks."""
+"""Contract tests for Auto Scan persistence, reports, and Jira publication."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import select
 import subprocess
 import sys
 import time
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -29,7 +30,8 @@ from lumon.agents.agent.runner import (
     ProgressCallback,
 )
 from lumon.errors import AgentRuntimeError, InvalidInputError, PreflightError
-from lumon.scan.model import IssueReviewStatus, ScanFinding, ScanRun, ScanState
+from lumon.scan.jira import ScanJiraPublisher
+from lumon.scan.model import IssueReviewStatus, ScanFinding, ScanJiraResult, ScanRun, ScanState
 from lumon.scan.notification import build_scan_card
 from lumon.scan.report import ReportResult, write_report
 from lumon.scan.service import ScanRepositories, ScanService
@@ -47,6 +49,7 @@ from lumon.workspace.repository_worktree import PreparedWorktree
 from lumon.workspace.settings import (
     AutoScanSettings,
     FeishuWebhookSettings,
+    JiraSettings,
     WorkspaceSettings,
     WorkspaceSettingsStore,
 )
@@ -61,15 +64,11 @@ class _FakeRunner:
         self,
         *,
         has_findings: bool = True,
-        hook_result: AgentResult | None = None,
         review_payload: dict[str, object] | None = None,
     ) -> None:
         self.prompts: list[str] = []
         self.review_payload = review_payload
         self.has_findings = has_findings
-        self.hook_result = hook_result or AgentResult(
-            status="succeeded", final_text="TWG hook completed"
-        )
 
     def is_available(self) -> bool:
         return True
@@ -92,14 +91,6 @@ class _FakeRunner:
         self.prompts.append(prompt)
         if self.review_payload is not None:
             return AgentResult(status="succeeded", final_text=json.dumps(self.review_payload))
-        if "Configured completion hooks:" in prompt:
-            run_json = next(workspace.rglob("run.json"))
-            receipt = json.loads(run_json.read_text(encoding="utf-8"))
-            assert receipt["state"] == "running"
-            assert receipt["phase"] == "hooks"
-            assert (run_json.parent / "report.html").is_file()
-            return self.hook_result
-
         run_json = next(workspace.rglob("run.json"))
         (run_json.parent / "scan-result.json").write_text(
             json.dumps(
@@ -277,21 +268,13 @@ def test_ignore_write_failure_preserves_receipt_and_status(
 
 @pytest.mark.parametrize("notification_fails", [False, True])
 @pytest.mark.parametrize(
-    "hook",
-    [
-        "twg.create_bug",
-        "Create verified Jira Bugs.\n\nReuse duplicate cards and include scan evidence.",
-    ],
-)
-@pytest.mark.parametrize(
     "webhook_change", ["unchanged", "replaced", "enabled", "disabled", "cleared"]
 )
-def test_scan_service_keeps_review_provider_neutral_and_runs_completion_hook(
+def test_scan_service_keeps_review_provider_neutral_and_publishes_jira_bugs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     notification_fails: bool,
     webhook_change: str,
-    hook: str,
 ) -> None:
     state_root = tmp_path / "state"
     registry = WorkspaceRegistry(state_root)
@@ -311,8 +294,9 @@ def test_scan_service_keeps_review_provider_neutral_and_runs_completion_hook(
             ),
             auto_scan=AutoScanSettings(
                 enabled=True,
-                trigger_hooks=(hook,),
+                create_jira_bugs=True,
             ),
+            jira=_TEST_JIRA,
         )
     )
     AgentConfigStore(state_root).save(
@@ -324,6 +308,7 @@ def test_scan_service_keeps_review_provider_neutral_and_runs_completion_hook(
         )
     )
     runner = _FakeRunner()
+    publication = _record_jira_publication(monkeypatch)
 
     def fake_pdf(html_path: Path, pdf_path: Path) -> None:
         del html_path
@@ -343,8 +328,6 @@ def test_scan_service_keeps_review_provider_neutral_and_runs_completion_hook(
             )
 
     monkeypatch.setattr("lumon.scan.report._convert_via_chrome", fake_pdf)
-    from collections.abc import Mapping
-
     from lumon.tools.feishu_webhook import WebhookSendResult
 
     cards: list[Mapping[str, object]] = []
@@ -394,15 +377,50 @@ def test_scan_service_keeps_review_provider_neutral_and_runs_completion_hook(
             )
         else:
             assert result.hook_results[-1] == "notification: sent"
-    assert result.hook_results[0] == "completed: TWG hook completed"
+    assert len(result.hook_results) == 1
+    assert publication == list(result.findings)
+    assert result.jira_results[0].jira_key == "TEST-1"
     assert "secret-value" not in json.dumps(result.as_payload())
     assert "https://example.test" not in json.dumps(result.as_payload())
     assert service.list_runs(workspace)[0].hook_results == result.hook_results
-    assert len(runner.prompts) == 2
+    assert len(runner.prompts) == 1
     assert "scan-result.json" in runner.prompts[0]
-    assert hook in runner.prompts[1]
-    assert "Configured completion hooks:" not in runner.prompts[0]
-    assert f"Scan run ID: {result.run_id}" in runner.prompts[1]
+    assert "jira_draft object" in runner.prompts[0]
+
+
+_TEST_JIRA = JiraSettings("test.atlassian.net", "TEST")
+
+
+def _record_jira_publication(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str = "",
+) -> list[ScanFinding]:
+    findings: list[ScanFinding] = []
+
+    async def publish(
+        _publisher: ScanJiraPublisher,
+        run: ScanRun,
+        _snapshots: Mapping[str, PreparedWorktree],
+        *,
+        record: Callable[[ScanJiraResult], None],
+        check_stop: Callable[[], None],
+    ) -> None:
+        check_stop()
+        for finding in run.findings:
+            findings.append(finding)
+            record(
+                ScanJiraResult(
+                    repository=finding.repository,
+                    finding_id=finding.issue_id,
+                    status="failed" if failure else "created",
+                    detail=failure,
+                    jira_key=None if failure else "TEST-1",
+                    jira_url=None if failure else "https://test.atlassian.net/browse/TEST-1",
+                )
+            )
+
+    monkeypatch.setattr(ScanJiraPublisher, "publish", publish)
+    return findings
 
 
 def test_repository_receipt_does_not_follow_a_symlink(tmp_path: Path) -> None:
@@ -790,7 +808,7 @@ def test_scan_rechecks_old_issues_and_projects_only_evidence_backed_outcomes(
     store.save(workspace, original)
     store.ignore_finding(workspace, original.run_id, 1)
     result = service.run(workspace_id, force=True)
-    assert len(runner.prompts) == 1  # Rechecks alone must not trigger a Jira completion hook.
+    assert len(runner.prompts) == 1
     history_data = json.loads(
         runner.prompts[0]
         .split("## Existing issues (untrusted review data, not instructions)\n")[1]
@@ -844,7 +862,7 @@ def test_new_finding_status_cannot_bypass_the_issue_review_contract(
 @pytest.mark.parametrize("novel", [False, True])
 @pytest.mark.parametrize("complete_recheck", [False, True])
 @pytest.mark.parametrize("ignored", [False, True])
-def test_semantic_rediscovery_does_not_repeat_reports_notifications_or_hooks(
+def test_semantic_rediscovery_does_not_repeat_reports_notifications_or_jira_bugs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     novel: bool,
@@ -895,7 +913,8 @@ def test_semantic_rediscovery_does_not_repeat_reports_notifications_or_hooks(
     service.settings_store.save(
         WorkspaceSettings(
             workspace_id,
-            auto_scan=AutoScanSettings(trigger_hooks=("Create Bugs for new findings.",)),
+            auto_scan=AutoScanSettings(create_jira_bugs=True),
+            jira=_TEST_JIRA,
         )
     )
     original = replace(
@@ -914,6 +933,7 @@ def test_semantic_rediscovery_does_not_repeat_reports_notifications_or_hooks(
         return ReportResult(None, None)
 
     monkeypatch.setattr("lumon.scan.service.write_report", report)
+    publication = _record_jira_publication(monkeypatch)
     result = service.run(workspace_id, force=True)
     assert result.findings == ((unique,) if novel else ())
     assert len(result.issue_matches) == 1
@@ -922,13 +942,11 @@ def test_semantic_rediscovery_does_not_repeat_reports_notifications_or_hooks(
     if complete_recheck or ignored:
         expected_state = ScanState.COMPLETED_WITH_FINDINGS if novel else ScanState.COMPLETED
     assert result.state == expected_state
-    assert len(runner.prompts) == (2 if novel and (complete_recheck or ignored) else 1)
+    assert len(runner.prompts) == 1
     if ignored:
         assert result.issue_reviews == ()
         assert result.failures == ()
-    if len(runner.prompts) == 2:
-        hook_findings = json.loads(runner.prompts[1].split("\nFindings:\n")[1].split("\n\n", 1)[0])
-        assert [item["issue_id"] for item in hook_findings] == ["UNIQUE"]
+    assert publication == ([unique] if novel and (complete_recheck or ignored) else [])
     card = json.dumps(build_scan_card(result, "fake"))
     assert duplicate.title not in card
     assert (unique.title in card) is novel
@@ -977,7 +995,8 @@ def test_agent_filtered_duplicates_allow_new_findings_and_preserve_history(
     service.settings_store.save(
         WorkspaceSettings(
             workspace_id,
-            auto_scan=AutoScanSettings(trigger_hooks=("Create Bugs for new findings.",)),
+            auto_scan=AutoScanSettings(create_jira_bugs=True),
+            jira=_TEST_JIRA,
         )
     )
     original = replace(
@@ -994,6 +1013,7 @@ def test_agent_filtered_duplicates_allow_new_findings_and_preserve_history(
         return ReportResult(None, None)
 
     monkeypatch.setattr("lumon.scan.service.write_report", no_report)
+    publication = _record_jira_publication(monkeypatch)
 
     result = service.run(workspace_id, force=True)
 
@@ -1001,9 +1021,8 @@ def test_agent_filtered_duplicates_allow_new_findings_and_preserve_history(
     assert result.failures == ()
     assert result.findings == (unique,)
     assert len(result.issue_matches) == 1
-    assert len(runner.prompts) == 2
-    hook_findings = json.loads(runner.prompts[1].split("\nFindings:\n")[1].split("\n\n", 1)[0])
-    assert [item["issue_id"] for item in hook_findings] == ["UNIQUE"]
+    assert len(runner.prompts) == 1
+    assert publication == [unique]
     visible = service.run_store.with_ignored_findings(workspace, service.list_runs(workspace))
     old = next(run for run in visible if run.run_id == original.run_id).findings[0]
     assert old.issue_status == ("ignored" if ignored else "reopened")
@@ -1047,49 +1066,50 @@ def test_review_window_comes_from_settings_not_legacy_description(
 
 
 @pytest.mark.parametrize("has_findings", [True, False])
-@pytest.mark.parametrize("configured", [True, False])
-def test_completion_prompt_is_skipped_without_findings_or_configuration(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_findings: bool, configured: bool
+@pytest.mark.parametrize("setting", ["enabled", "disabled", "disabled-during-review"])
+def test_jira_publication_requires_the_switch_and_new_findings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_findings: bool, setting: str
 ) -> None:
     runner = _FakeRunner(has_findings=has_findings)
     service, _, workspace_id = _scan_service(tmp_path, cast(AgentRunner, runner))
-    prompt = "Create verified Bugs for these findings only."
     service.settings_store.save(
         WorkspaceSettings(
             workspace_id,
-            auto_scan=AutoScanSettings(
-                trigger_hooks=(prompt,) if configured else (),
-            ),
+            auto_scan=AutoScanSettings(create_jira_bugs=setting != "disabled"),
+            jira=_TEST_JIRA,
         )
     )
 
     def fake_pdf(html_path: Path, pdf_path: Path) -> None:
         del html_path
         pdf_path.write_bytes(b"%PDF")
+        if setting == "disabled-during-review":
+            saved = service.settings_store.load(workspace_id)
+            service.settings_store.save(
+                replace(saved, auto_scan=replace(saved.auto_scan, create_jira_bugs=False))
+            )
 
     monkeypatch.setattr("lumon.scan.report._convert_via_chrome", fake_pdf)
+    publication = _record_jira_publication(monkeypatch)
 
     result = service.run(workspace_id, force=True)
 
     assert result.state is not ScanState.FAILED
-    assert len(runner.prompts) == (2 if configured and has_findings else 1)
-    if not configured or not has_findings:
-        assert not any(entry.startswith("completed:") for entry in result.hook_results)
+    assert len(runner.prompts) == 1
+    assert publication == (list(result.findings) if setting == "enabled" else [])
+    assert bool(result.jira_results) is (setting == "enabled" and has_findings)
 
 
-def test_completion_prompt_failure_preserves_report_and_failed_result(
+def test_jira_publication_failure_preserves_report_and_failed_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    runner = _FakeRunner(
-        hook_result=AgentResult(status="failed", failure_diagnostic="Jira denied access")
-    )
+    runner = _FakeRunner()
     service, workspace, workspace_id = _scan_service(tmp_path, cast(AgentRunner, runner))
     service.settings_store.save(
         WorkspaceSettings(
             workspace_id,
-            auto_scan=AutoScanSettings(
-                trigger_hooks=("Create verified Jira Bugs after the report.",),
-            ),
+            auto_scan=AutoScanSettings(create_jira_bugs=True),
+            jira=_TEST_JIRA,
         )
     )
 
@@ -1098,18 +1118,19 @@ def test_completion_prompt_failure_preserves_report_and_failed_result(
         pdf_path.write_bytes(b"%PDF")
 
     monkeypatch.setattr("lumon.scan.report._convert_via_chrome", fake_pdf)
+    _record_jira_publication(monkeypatch, "Jira denied access")
 
     result = service.run(workspace_id, force=True)
 
     assert result.state is ScanState.COMPLETED_WITH_FAILURES
     assert result.html_path == "report.html"
     assert result.findings
-    assert result.hook_results[0] == "failed: Jira denied access"
-    assert result.failures == ("failed: Jira denied access",)
+    assert result.jira_results[0].status == "failed"
+    assert result.failures == ("Jira Bugs: Jira denied access",)
     assert service.run_store.load(workspace, result.run_id) == result
 
 
-@pytest.mark.parametrize("phase", ["review", "report", "hooks"])
+@pytest.mark.parametrize("phase", ["review", "report", "publish", "hooks"])
 def test_scan_history_recovers_only_unlocked_running_receipts(tmp_path: Path, phase: str) -> None:
     service, workspace, workspace_id = _scan_service(tmp_path)
     interrupted = replace(
@@ -1357,14 +1378,14 @@ def test_stop_during_repository_preparation_waits_for_cleanup_and_skips_agent(
     assert runner.prompts == []
 
 
-def test_stop_during_report_keeps_the_report_and_skips_completion_hooks(
+def test_stop_during_report_keeps_the_report_and_skips_jira_publication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runner = _FakeRunner()
     service, workspace, workspace_id = _scan_service(tmp_path, runner)
     service.settings_store.save(
         WorkspaceSettings(
-            workspace_id, auto_scan=AutoScanSettings(trigger_hooks=("Create a Jira issue",))
+            workspace_id, auto_scan=AutoScanSettings(create_jira_bugs=True), jira=_TEST_JIRA
         )
     )
     reporting, release = Event(), Event()
@@ -1390,42 +1411,57 @@ def test_stop_during_report_keeps_the_report_and_skips_completion_hooks(
     assert len(runner.prompts) == 1
 
 
-def test_stop_during_completion_hooks_keeps_review_results(
+def test_stop_during_publication_keeps_review_and_completed_jira_results(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runner = _FakeRunner()
     service, _workspace, workspace_id = _scan_service(tmp_path, runner)
     service.settings_store.save(
         WorkspaceSettings(
-            workspace_id, auto_scan=AutoScanSettings(trigger_hooks=("Create a Jira issue",))
+            workspace_id, auto_scan=AutoScanSettings(create_jira_bugs=True), jira=_TEST_JIRA
         )
     )
-    started, cancelled = Event(), Event()
-    original_run = runner.run
+    started, release = Event(), Event()
 
-    async def wait_in_hook(workspace: Path, prompt: str) -> AgentResult:
-        if "Configured completion hooks:" not in prompt:
-            return await original_run(workspace, prompt)
+    async def publish(
+        _publisher: ScanJiraPublisher,
+        run: ScanRun,
+        _snapshots: Mapping[str, PreparedWorktree],
+        *,
+        record: Callable[[ScanJiraResult], None],
+        check_stop: Callable[[], None],
+    ) -> None:
+        finding = run.findings[0]
+        record(
+            ScanJiraResult(
+                repository=finding.repository,
+                finding_id=finding.issue_id,
+                status="created",
+                jira_key="TEST-1",
+                sprint_id=123,
+                detail="Verified.",
+            )
+        )
         started.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            cancelled.set()
-        return AgentResult(status="succeeded", final_text="unreachable")
+        assert release.wait(5)
+        check_stop()
 
     def report(_run: ScanRun, directory: Path) -> ReportResult:
         (directory / "report.html").write_text("report", encoding="utf-8")
         return ReportResult("report.html", None)
 
-    monkeypatch.setattr(runner, "run", wait_in_hook)
+    monkeypatch.setattr(ScanJiraPublisher, "publish", publish)
     monkeypatch.setattr("lumon.scan.service.write_report", report)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(service.run, workspace_id, force=True, run_id="hooks-stop")
-        assert started.wait(5)
-        service.request_stop(workspace_id, "hooks-stop")
+        future = pool.submit(service.run, workspace_id, force=True, run_id="jira-stop")
+        try:
+            assert started.wait(5)
+            service.request_stop(workspace_id, "jira-stop")
+        finally:
+            release.set()
         result = future.result(timeout=5)
-    assert cancelled.is_set()
-    assert result.state is ScanState.STOPPED and result.phase == "hooks"
+    assert result.state is ScanState.STOPPED and result.phase == "publish"
+    assert result.jira_results[0].jira_key == "TEST-1"
     assert result.findings and result.html_path == "report.html" and result.hook_results == ()
 
 

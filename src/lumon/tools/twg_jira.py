@@ -1,4 +1,4 @@
-"""Bounded TWG reads and a check for one Jira project."""
+"""Bounded TWG requests and a check for one Jira project."""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ class _ProjectReply(BaseModel):
 async def verify_jira_connection(settings: JiraSettings) -> JiraConnectionResult:
     try:
         async with asyncio.timeout(15):
-            code, payload = await read_twg_jira(
+            code, payload = await run_twg_jira(
                 "twg",
                 "space",
                 "get",
@@ -77,7 +77,7 @@ async def verify_jira_connection(settings: JiraSettings) -> JiraConnectionResult
     )
 
 
-async def read_twg_jira(
+async def run_twg_jira(
     binary: str,
     namespace: str,
     *arguments: str,

@@ -1342,7 +1342,7 @@ def test_shared_jira_settings_and_connection_check(
         assert environment["TWG_AGENT_DEFAULTS"] == "1"
         return next(responses)
 
-    monkeypatch.setattr("lumon.tools.twg_jira.read_twg_jira", read)
+    monkeypatch.setattr("lumon.tools.twg_jira.run_twg_jira", read)
     probe = endpoint + "/jira/test"
     assert client.post(probe, json={**connection, "project": "TEAM OR OTHER"}).status_code == 422
     assert (
@@ -1560,15 +1560,19 @@ def test_settings_updates_do_not_reload_unchanged_automation_schedules(
     if automation == "auto_scan":
         execution_settings = {
             "lookback_days": 14,
-            "trigger_hooks": [
-                "Create verified Jira Bugs.\n\nReuse duplicates; include scan evidence."
-            ],
+            "create_jira_bugs": True,
             "workflow_description": "Review confirmed bugs only.",
         }
+    jira_settings = (
+        {"jira": {"site": "test.atlassian.net", "project": "TEST"}}
+        if automation == "auto_scan"
+        else {}
+    )
     updated = client.put(
         endpoint,
         json={
             "feishu_webhook": {"enabled": False},
+            **jira_settings,
             automation: {
                 "enabled": True,
                 "schedule_expression": "0 12 * * 1-5",
@@ -1602,7 +1606,11 @@ def test_automation_scheduler_is_updated_and_settings_roll_back_on_failure(
     required_settings: dict[str, object] = (
         {"lookback_days": 7}
         if automation == "auto_scan"
-        else {"jira_site": "test.atlassian.net", "trigger_jql": "project = TEST"}
+        else {
+            "jira_site": "test.atlassian.net",
+            "trigger_jql": "project = TEST",
+            "trigger_hooks": ["jira.delivery_ready"],
+        }
     )
 
     saved = client.put(
@@ -1611,7 +1619,6 @@ def test_automation_scheduler_is_updated_and_settings_roll_back_on_failure(
             "feishu_webhook": {"enabled": False},
             automation: {
                 "enabled": True,
-                "trigger_hooks": ["jira.delivery_ready"],
                 "schedule_expression": "*/10 * * * *",
                 **required_settings,
             },
@@ -1647,7 +1654,6 @@ def test_automation_scheduler_is_updated_and_settings_roll_back_on_failure(
             "feishu_webhook": {"enabled": False},
             automation: {
                 "enabled": False,
-                "trigger_hooks": ["jira.delivery_ready"],
                 "schedule_expression": "*/30 * * * *",
                 **required_settings,
             },
@@ -1687,7 +1693,7 @@ def test_auto_scan_settings_and_history_are_available_from_dashboard(
     assert defaults.json()["auto_scan"] == {
         "enabled": False,
         "lookback_days": 7,
-        "trigger_hooks": [],
+        "create_jira_bugs": False,
         "schedule_expression": "0 12 * * 1-5",
         "workflow_description": (
             "Review recent repository changes for confirmed production-impacting bugs. "
@@ -1695,32 +1701,43 @@ def test_auto_scan_settings_and_history_are_available_from_dashboard(
         ),
     }
 
+    endpoint = f"/api/workspaces/{workspace_id}/settings"
+    update = {
+        "feishu_webhook": {"enabled": False},
+        "auto_scan": {
+            "enabled": True,
+            "lookback_days": 14,
+            "create_jira_bugs": True,
+            "schedule_expression": "0 9 * * 1-5",
+            "workflow_description": "Review confirmed Bugs.",
+        },
+    }
+    assert client.put(endpoint, json=update).status_code == 422
     saved = client.put(
-        f"/api/workspaces/{workspace_id}/settings",
+        endpoint,
         json={
-            "feishu_webhook": {"enabled": False},
-            "auto_scan": {
-                "enabled": True,
-                "lookback_days": 14,
-                "trigger_hooks": ["twg.create_bug"],
-                "schedule_expression": "0 9 * * 1-5",
-                "workflow_description": "Create a bug through the Workspace completion hook.",
-            },
+            **update,
+            "jira": {"site": "test.atlassian.net", "project": "TEST"},
         },
     )
     assert saved.status_code == 200
-    assert saved.json()["auto_scan"] == {
-        "enabled": True,
-        "lookback_days": 14,
-        "trigger_hooks": ["twg.create_bug"],
-        "schedule_expression": "0 9 * * 1-5",
-        "workflow_description": "Create a bug through the Workspace completion hook.",
-    }
+    assert saved.json()["auto_scan"] == update["auto_scan"]
+    assert client.get(endpoint).json()["auto_scan"]["create_jira_bugs"] is True
+    assert (
+        client.put(
+            endpoint,
+            json={
+                **update,
+                "auto_scan": {**update["auto_scan"], "create_jira_bugs": False},
+            },
+        ).status_code
+        == 200
+    )
+    assert client.get(endpoint).json()["auto_scan"]["create_jira_bugs"] is False
     assert client.get(f"/api/workspaces/{workspace_id}/scans").json() == []
 
 
-@pytest.mark.parametrize("automation", ["auto_delivery", "auto_scan"])
-def test_hook_prompt_saves_only_to_selected_workspace(tmp_path: Path, automation: str) -> None:
+def test_delivery_hook_prompt_saves_only_to_selected_workspace(tmp_path: Path) -> None:
     service = _service(tmp_path)
     client = _client(service)
     workspace_ids = [
@@ -1734,37 +1751,31 @@ def test_hook_prompt_saves_only_to_selected_workspace(tmp_path: Path, automation
         for name in ("first", "second")
     ]
     endpoint = f"/api/workspaces/{workspace_ids[0]}/settings"
-    prompt = 'Create verified Jira Bugs.\n\nInclude "code evidence" and reuse duplicates.'
-    required_settings: dict[str, object] = {"lookback_days": 7} if automation == "auto_scan" else {}
-    default_hooks = [] if automation == "auto_scan" else ["jira.delivery_ready"]
+    prompt = 'Deliver approved Jira Stories.\n\nInclude "code evidence" and reuse duplicates.'
 
     saved = client.put(
         endpoint,
         json={
             "feishu_webhook": {"enabled": False},
-            automation: {"enabled": False, "trigger_hooks": [prompt], **required_settings},
+            "auto_delivery": {"enabled": False, "trigger_hooks": [prompt]},
         },
     )
 
     assert saved.status_code == 200
-    assert client.get(endpoint).json()[automation]["trigger_hooks"] == [prompt]
-    assert (
-        client.get(f"/api/workspaces/{workspace_ids[1]}/settings").json()[automation][
-            "trigger_hooks"
-        ]
-        == default_hooks
-    )
-    assert AutoScanSettings().trigger_hooks == ()
+    assert client.get(endpoint).json()["auto_delivery"]["trigger_hooks"] == [prompt]
+    assert client.get(f"/api/workspaces/{workspace_ids[1]}/settings").json()["auto_delivery"][
+        "trigger_hooks"
+    ] == ["jira.delivery_ready"]
 
     rejected = client.put(
         endpoint,
         json={
             "feishu_webhook": {"enabled": False},
-            automation: {"enabled": False, "trigger_hooks": ["x" * 8001], **required_settings},
+            "auto_delivery": {"enabled": False, "trigger_hooks": ["x" * 8001]},
         },
     )
     assert rejected.status_code == 422
-    assert client.get(endpoint).json()[automation]["trigger_hooks"] == [prompt]
+    assert client.get(endpoint).json()["auto_delivery"]["trigger_hooks"] == [prompt]
 
 
 @pytest.mark.parametrize(

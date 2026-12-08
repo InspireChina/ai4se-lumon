@@ -10,7 +10,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves a multiline trigger prompt and
     workspace_id: "workspace-id",
     feishu_webhook: { enabled: true, configured: true, masked_url: null },
     auto_delivery: { enabled: false, trigger_hooks: ["jira.delivery_ready", "mail.delivery_ready"], schedule_expression: "*/5 * * * *", jira_site: "", trigger_jql: "", publish_mode: "branch", target_branch: "" },
-    auto_scan: { enabled: false, trigger_hooks: [], schedule_expression: "0 12 * * 1-5", lookback_days: 7, workflow_description: "Review confirmed bugs only." },
+    auto_scan: { enabled: false, create_jira_bugs: false, schedule_expression: "0 12 * * 1-5", lookback_days: 7, workflow_description: "Review confirmed bugs only." },
   };
   const container = document.createElement("div");
   document.body.appendChild(container);
@@ -137,7 +137,7 @@ it("requires saved Jira settings before enabling and retains publication edits a
     workspace_id: "workspace-id",
     feishu_webhook: { enabled: false, configured: false, masked_url: null },
     auto_delivery: { enabled: false, trigger_hooks: ["Deliver flagged Stories."], schedule_expression: "*/5 * * * *", jira_site: "", trigger_jql: "", publish_mode: "local", target_branch: "" },
-    auto_scan: { enabled: false, trigger_hooks: [], schedule_expression: "0 12 * * 1-5", lookback_days: 7, workflow_description: "Review bugs only." },
+    auto_scan: { enabled: false, create_jira_bugs: false, schedule_expression: "0 12 * * 1-5", lookback_days: 7, workflow_description: "Review bugs only." },
   };
   const container = document.createElement("div");
   document.body.appendChild(container);

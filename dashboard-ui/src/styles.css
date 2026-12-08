@@ -1378,7 +1378,11 @@ code {
 .delivery-facts strong { font-weight: 500; font-variant-numeric: tabular-nums; }
 .delivery-progress-story { overflow-wrap: anywhere; line-height: 1.6; font-weight: 400; }
 .delivery-stages { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; margin: 28px 0 22px; padding: 0; list-style: none; }
-.scan-stages { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.scan-stages { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.scan-stages.has-publication { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.scan-jira-links { display: flex; flex-wrap: wrap; gap: 10px; font-size: 13px; }
+.scan-jira-links > span { color: var(--muted); }
+.scan-jira-links a { color: var(--copper); }
 .delivery-stages li { display: flex; align-items: center; gap: 8px; padding-top: 12px; border-top: 4px solid var(--line); color: var(--muted); font-size: 12px; }
 .delivery-stage-marker { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; flex-shrink: 0; border-radius: 50%; background: #f1f1ec; font-size: 11px; }
 .delivery-stages .is-complete { border-color: #89b69b; color: #207149; }
@@ -1437,7 +1441,7 @@ code {
 .delivery-empty { padding: 24px; color: var(--muted); font-size: 13px; }
 @media (max-width: 900px) {
   .delivery-facts { grid-template-columns: repeat(2, 1fr); }
-  .delivery-stages { grid-template-columns: 1fr; gap: 8px; }
+  .delivery-stages, .scan-stages.has-publication { grid-template-columns: 1fr; gap: 8px; }
   .delivery-activity-list li { grid-template-columns: 1fr; gap: 4px; }
 }
 

@@ -7,14 +7,15 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+import tomli_w
 
 from lumon.errors import InvalidInputError, PreflightError
 from lumon.workspace.settings import (
     AutoDeliverySettings,
-    AutoScanSettings,
     DeliveryPublishMode,
     FeishuWebhookSettings,
     FlowScheduleSettings,
+    JiraSettings,
     WorkspaceSettings,
     WorkspaceSettingsStore,
     masked_webhook_url,
@@ -160,34 +161,69 @@ def test_jira_site_cannot_contain_credentials_or_urls(tmp_path: Path, site: str)
 
 
 @pytest.mark.parametrize(
-    "hooks",
+    ("legacy_hook", "switch", "other_project", "expected", "board"),
     [
-        (),
-        ("twg.create_bug", "mail.scan_done"),
-        (
-            'Create Jira Bugs after scanning.\n\nInclude "code evidence" '
-            "and paths like src\\app.py.\n保留原始證據。",
-        ),
+        ("managed", None, "TEST", True, 186),
+        ("managed", False, "TEST", False, None),
+        ("managed", None, "OTHER", False, None),
+        ("twg.create_bug", None, "TEST", True, None),
+        ("Send a message when the report is ready.", None, "TEST", False, None),
     ],
 )
-def test_auto_scan_completion_instructions_round_trip(
-    tmp_path: Path, hooks: tuple[str, ...]
+def test_legacy_scan_jira_settings_migrate_on_load_and_save(
+    tmp_path: Path,
+    legacy_hook: str,
+    switch: bool | None,
+    other_project: str,
+    expected: bool,
+    board: int | None,
 ) -> None:
     store = WorkspaceSettingsStore(tmp_path / "lumon")
     workspace_id = uuid4()
-    expected = WorkspaceSettings(workspace_id, auto_scan=AutoScanSettings(trigger_hooks=hooks))
+    store.save(WorkspaceSettings(workspace_id))
+    managed = (
+        "After this Auto Scan finishes its read-only review and generates a report, "
+        "create Jira Bug cards for confirmed findings from THIS run only.\n\n"
+        "Target: project TEST on test.atlassian.net. Use Scrum board ID 186."
+    )
+    scan: dict[str, object] = {
+        "enabled": True,
+        "lookback_days": 14,
+        "schedule_expression": "0 9 * * 1-5",
+        "trigger_hooks": [managed if legacy_hook == "managed" else legacy_hook],
+    }
+    if switch is not None:
+        scan["create_jira_bugs"] = switch
+    original = tomli_w.dumps(
+        {
+            "schema_version": 1,
+            "workspace_id": str(workspace_id),
+            "auto_scan": scan,
+            "auto_test": {"jira_site": "test.atlassian.net", "jira_project": other_project},
+        }
+    )
+    store.path_for(workspace_id).write_text(original, encoding="utf-8")
 
-    store.save(expected)
-
-    assert store.load(workspace_id) == expected
-    assert store.load(uuid4()).auto_scan.trigger_hooks == ()
+    settings = store.load(workspace_id)
+    assert settings.auto_scan.enabled
+    assert settings.auto_scan.create_jira_bugs is expected
+    assert settings.auto_scan.jira_board_id == board
+    assert settings.auto_scan.lookback_days == 14
+    assert settings.auto_scan.schedule_expression == "0 9 * * 1-5"
+    assert settings.auto_test.jira_project == other_project
+    assert settings.jira == (JiraSettings("test.atlassian.net", "TEST") if expected else None)
+    assert store.path_for(workspace_id).read_text(encoding="utf-8") == original
+    store.save(settings)
+    saved = store.path_for(workspace_id).read_text(encoding="utf-8")
+    assert "trigger_hooks" not in saved.partition("[auto_scan]")[2]
+    assert store.load(workspace_id) == settings
+    assert not store.load(uuid4()).auto_scan.create_jira_bugs
     assert stat.S_IMODE(store.path_for(workspace_id).stat().st_mode) == 0o600
 
 
 @pytest.mark.parametrize("prompt", ["x" * 8001, "private-prompt\x00", "private-prompt\x7f"])
-@pytest.mark.parametrize("automation", ["auto_delivery", "auto_scan"])
-def test_automation_rejects_unsafe_prompts_without_echoing_them(
-    tmp_path: Path, prompt: str, automation: str
+def test_auto_delivery_rejects_unsafe_prompts_without_echoing_them(
+    tmp_path: Path, prompt: str
 ) -> None:
     store = WorkspaceSettingsStore(tmp_path / "lumon")
     workspace_id = uuid4()
@@ -196,12 +232,8 @@ def test_automation_rejects_unsafe_prompts_without_echoing_them(
 
     with pytest.raises(InvalidInputError) as error:
         settings = WorkspaceSettings(
-            workspace_id, auto_scan=AutoScanSettings(trigger_hooks=(prompt,))
+            workspace_id, auto_delivery=AutoDeliverySettings(trigger_hooks=(prompt,))
         )
-        if automation == "auto_delivery":
-            settings = WorkspaceSettings(
-                workspace_id, auto_delivery=AutoDeliverySettings(trigger_hooks=(prompt,))
-            )
         store.save(settings)
 
     assert prompt not in str(error.value)

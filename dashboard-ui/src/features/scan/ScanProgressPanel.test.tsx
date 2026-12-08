@@ -32,7 +32,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("tracks real phases and ticks elapsed
   }
   try {
     await render(active);
-    expect(container.querySelectorAll(".scan-stages li")).toHaveLength(3);
+    expect(container.querySelectorAll(".scan-stages li")).toHaveLength(2);
     expect(container.querySelectorAll(".is-running")).toHaveLength(1);
     expect(container.querySelector("[aria-current=step]")?.textContent).toContain(translate(locale, "autoScan.stage.review"));
     expect(container.querySelector(".is-running .spin")).not.toBeNull();
@@ -42,11 +42,17 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("tracks real phases and ticks elapsed
     await render({ ...active, phase: "report" });
     expect(container.querySelectorAll(".is-complete")).toHaveLength(1);
     expect(container.querySelector("[aria-current=step]")?.textContent).toContain(translate(locale, "autoScan.stage.report"));
+    await render({ ...active, phase: "publish", jira_results: [{
+      repository: "app", finding_id: "missing-guard", status: "created", jira_key: "TEST-1",
+      jira_url: "https://test.atlassian.net/browse/TEST-1", sprint_id: 10, detail: "Verified.",
+    }] });
+    expect(container.querySelector("[aria-current=step]")?.textContent).toContain(translate(locale, "autoScan.stage.publish"));
+    expect(container.querySelector(".scan-jira-links a")?.getAttribute("href")).toBe("https://test.atlassian.net/browse/TEST-1");
     await render({ ...active, phase: "hooks" });
     expect(container.querySelectorAll(".is-complete")).toHaveLength(2);
     expect(container.querySelector("[aria-current=step]")?.textContent).toContain(translate(locale, "autoScan.stage.hooks"));
     await render({ ...active, phase: "completed", state: "completed", duration_seconds: 75 });
-    expect(container.querySelectorAll(".is-complete")).toHaveLength(3);
+    expect(container.querySelectorAll(".is-complete")).toHaveLength(2);
     expect(container.querySelector(".is-running, [aria-current=step]")).toBeNull();
     expect(container.querySelector(".scan-progress-duration")?.textContent).toBe("1m15s");
     expect(vi.getTimerCount()).toBe(0);
@@ -60,7 +66,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("tracks real phases and ticks elapsed
 
 it.each([
   ["failed", "report", 1, "status-danger"],
-  ["completed_with_failures", "completed", 2, "status-warning"],
+  ["completed_with_failures", "completed", 1, "status-warning"],
 ] as const)("keeps %s distinct from successful completion", async (state, phase, completed, tone) => {
   const container = document.createElement("div");
   const root = createRoot(container);

@@ -11,7 +11,7 @@ from datetime import datetime
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
 from lumon.errors import PreflightError
-from lumon.tools.twg_jira import read_twg_jira
+from lumon.tools.twg_jira import run_twg_jira
 from lumon.workspace.settings import validate_delivery_jira_site, validate_delivery_jql
 
 
@@ -335,7 +335,7 @@ class JiraDeliveryTrigger:
         raise ValueError("Jira comments exceed the detection limit.")
 
     async def _read(self, *arguments: str, site: str) -> bytes:
-        code, payload = await read_twg_jira(
+        code, payload = await run_twg_jira(
             self.binary, "workitem", *arguments, site=site, environment=self.environment
         )
         if code:

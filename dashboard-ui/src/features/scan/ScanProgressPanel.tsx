@@ -4,7 +4,7 @@ import { useI18n } from "../../shared/i18n";
 import type { ScanRun } from "../../shared/types";
 import { ScanFailureDetails } from "./ScanFailureDetails";
 
-const stages = ["review", "report", "hooks"] as const;
+type ScanStage = "review" | "report" | "publish" | "hooks";
 
 export function ScanProgressPanel({ run, loading, unavailable, stopping = false, onStop, onRefresh }: {
   run: ScanRun | null;
@@ -17,6 +17,11 @@ export function ScanProgressPanel({ run, loading, unavailable, stopping = false,
   const { locale, t } = useI18n();
   const [now, setNow] = useState(Date.now());
   const live = run?.state === "running";
+  const jiraResults = run?.jira_results ?? [];
+  const jiraLinks = jiraResults.filter((item) => item.jira_url);
+  const stages: ScanStage[] = ["review", "report"];
+  if (run?.phase === "publish" || jiraResults.length > 0) stages.push("publish");
+  else if (run?.phase === "hooks") stages.push("hooks");
   const stageIndex = run?.phase === "completed" ? stages.length - 1 : stages.findIndex((stage) => stage === run?.phase);
   const successful = run?.state === "completed" || run?.state === "completed_with_findings";
 
@@ -33,6 +38,7 @@ export function ScanProgressPanel({ run, loading, unavailable, stopping = false,
   const labels = {
     review: t("autoScan.stage.review"),
     report: t("autoScan.stage.report"),
+    publish: t("autoScan.stage.publish"),
     hooks: t("autoScan.stage.hooks"),
   };
 
@@ -56,18 +62,22 @@ export function ScanProgressPanel({ run, loading, unavailable, stopping = false,
           <div><span>{t("autoScan.started")}</span><strong>{new Date(run.started_at).toLocaleString(locale, { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</strong></div>
           <div><span>{t("autoScan.duration")}</span><strong className="scan-progress-duration">{scanDuration(run, now)}</strong></div>
         </div>
-        <ol className="delivery-stages scan-stages" aria-label={t("autoScan.stages")}>
+        <ol className={`delivery-stages scan-stages ${stages.length === 3 ? "has-publication" : ""}`} aria-label={t("autoScan.stages")}>
           {stages.map((stage, index) => {
             const complete = successful || index < stageIndex;
             const active = index === stageIndex && !successful;
             const running = active && live;
-            const failed = active && run.state === "failed";
+            const failed = active && (run.state === "failed" || run.state === "completed_with_failures");
             return <li key={stage} className={complete ? "is-complete" : active ? `is-active ${running ? "is-running" : ""} ${failed ? "is-failed" : ""}` : ""} aria-current={active ? "step" : undefined}>
               <span className="delivery-stage-marker">{complete ? <Check size={13} aria-hidden="true" /> : running ? <LoaderCircle size={13} className="spin" aria-hidden="true" /> : active && run.state === "stopped" ? <Square size={13} aria-hidden="true" /> : active && !live ? <AlertCircle size={13} aria-hidden="true" /> : index + 1}</span>
               <span>{labels[stage]}</span>
             </li>;
           })}
         </ol>
+        {jiraLinks.length > 0 && <p className="scan-jira-links">
+          <span>Jira</span>
+          {jiraLinks.map((item) => <a key={`${item.repository}:${item.finding_id}`} href={item.jira_url ?? undefined} target="_blank" rel="noreferrer" title={item.detail}>{item.jira_key}</a>)}
+        </p>}
         <ScanFailureDetails key={run.run_id} run={run} expanded />
       </div> : <p className="delivery-empty">{t("autoScan.noHistory")}</p>}
   </section>;

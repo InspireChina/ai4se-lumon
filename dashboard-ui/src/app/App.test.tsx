@@ -20,7 +20,7 @@ const agent: AgentSettings = {
 const settings: WorkspaceSettings = {
   workspace_id: "workspace-one", feishu_webhook: { enabled: true, configured: true, masked_url: "https://example.test/…1234" },
   auto_delivery: { enabled: false, trigger_hooks: [], schedule_expression: "", jira_site: "", trigger_jql: "", publish_mode: "local", target_branch: "" },
-  auto_scan: { enabled: false, lookback_days: 7, trigger_hooks: [], schedule_expression: "", workflow_description: "" },
+  auto_scan: { enabled: false, lookback_days: 7, create_jira_bugs: false, schedule_expression: "", workflow_description: "" },
 };
 const testSettings: AutoTestSettings = {
   enabled: false, schedule_expression: "*/5 * * * *", jira_site: "example.atlassian.net",
@@ -112,10 +112,10 @@ it("merges history into Agent, moves global configuration to Settings and protec
     expect(container.querySelector(".settings-panel .status-pill")).toBeNull();
     expect(container.textContent).not.toContain("Global Agent settings");
     expect(container.textContent).not.toContain("Applies to the local Agent across all Workspaces.");
-    expect(container.querySelectorAll('[role="switch"]')).toHaveLength(6);
+    expect(container.querySelectorAll('[role="switch"]')).toHaveLength(7);
     expect(container.querySelector("#auto-delivery-hooks")).not.toBeNull();
     expect(container.querySelector("#auto-scan-lookback")).not.toBeNull();
-    expect(container.querySelector("#auto-scan-hooks")).not.toBeNull();
+    expect(container.querySelector("#auto-scan-create-jira-bugs")).not.toBeNull();
     expect(container.querySelector("#auto-scan-description")).toBeNull();
     expect(container.querySelector<HTMLInputElement>("#feishu-webhook-url")?.value).toBe("https://example.test/…1234");
     expect(container.querySelector<HTMLInputElement>("#feishu-app-secret")?.placeholder).toBe("abcd…wxyz");
@@ -172,7 +172,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
   const autoTestNavigation = `.side-nav button[aria-label="${testLabels.title}"]`;
   let persisted: WorkspaceSettings = {
     ...structuredClone(settings),
-    jira: { site: "example.atlassian.net", project: "TEST", configured: false },
+    jira: { site: "example.atlassian.net", project: "TEST", configured: true },
   };
   vi.spyOn(dashboardApi, "listWorkspaces").mockResolvedValue(workspaces);
   vi.spyOn(dashboardApi, "getBootstrap").mockResolvedValue({ version: "1.4.17", workspace_count: 2, has_workspaces: true });
@@ -255,7 +255,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     expect(platformGroup.previousElementSibling).toBe(testPanel.querySelector("#auto-test-schedule-form"));
     expect(platformGroup.compareDocumentPosition(scheduleSave) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     await edit("#auto-delivery-hooks", "Check approved Stories.\n\nVerify before delivery.");
-    await edit("#auto-scan-hooks", "Create verified Bugs.\n\nReuse duplicates.");
+    await click("#auto-scan-create-jira-bugs");
     await edit("#auto-scan-lookback", "21");
     await edit("#feishu-webhook-url", "https://example.test/replacement");
     await click(".auto-delivery-settings-panel .settings-actions button");
@@ -264,13 +264,13 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     expect(save.mock.calls[0][1].auto_scan).toBeUndefined();
     expect(save.mock.calls[0][1].feishu_webhook).toBeUndefined();
     expect(field("#auto-scan-lookback").value).toBe("21");
-    expect(field("#auto-scan-hooks").value).toBe("Create verified Bugs.\n\nReuse duplicates.");
+    expect((field("#auto-scan-create-jira-bugs") as HTMLInputElement).checked).toBe(true);
     expect(field("#feishu-webhook-url").value).toBe("https://example.test/replacement");
     await click('.side-nav button[aria-label="Auto Delivery"]');
     expect(confirm).toHaveBeenCalledTimes(1);
     expect(window.location.search).toContain("view=settings");
     await click(".auto-scan-settings-panel .settings-actions button");
-    expect(save.mock.calls[1][1].auto_scan).toEqual({ enabled: false, lookback_days: 21, schedule_expression: "", trigger_hooks: ["Create verified Bugs.\n\nReuse duplicates."] });
+    expect(save.mock.calls[1][1].auto_scan).toEqual({ enabled: false, lookback_days: 21, schedule_expression: "", create_jira_bugs: true });
     expect(save.mock.calls[1][1].auto_delivery).toBeUndefined();
     expect(field("#feishu-webhook-url").value).toBe("https://example.test/replacement");
     await click('.side-nav button[aria-label="Auto Scan"]');

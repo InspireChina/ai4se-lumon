@@ -495,32 +495,31 @@ output.
 ## Auto Scan history
 
 The **Settings** page has a separate Workspace-scoped **Auto Scan** panel for its
-enable switch, review lookback (1–365 days), five-field cron schedule and completion
-hooks. Each automation panel saves independently and preserves drafts in the
+enable switch, review lookback (1–365 days), five-field cron schedule and
+**Create Jira Bugs in the active sprint** switch. Each automation panel saves independently and preserves drafts in the
 other Settings panels. Leaving Settings or switching Workspaces requires confirmation
 when any panel has unsaved edits.
 
-The **Completion hooks** field accepts a multiline Agent prompt (up to 8000
-characters), saved only for the current Workspace. The review remains read-only;
-these instructions run in a separate Agent turn after report generation when
-there are findings. Existing hook IDs remain supported through Workspace
-capabilities. New Workspaces default to empty hooks (`trigger_hooks = []`), with
-no preset completion prompt. Empty hooks keep scans report-only; users opt in by
-configuring instructions separately for each Workspace.
-An optional [concise Jira Bug template](auto-scan-jira-template.md) provides the
-approved three-section Traditional Chinese layout and a traceability footer.
-It is selected in the Workspace completion prompt; upgrading Lumon does not
-overwrite saved prompts or enable Jira globally. Reused cards retain their content.
-Editing this prompt does not reload the scheduled job or interrupt an active scan;
-the next scan loads the saved instructions.
+New Workspaces start with Jira Bug creation off. Configure the site and project in
+**Jira** settings to turn it on. After a complete review and report, Lumon checks
+for an existing Bug for each confirmed new finding. It creates a Bug in the active
+sprint on the project's Scrum board and reads it back to confirm the sprint.
+When Jira returns no active sprint or more than one, the scan reports the problem.
+[The Jira Bug template](auto-scan-jira-template.md) describes the card format.
+
+Lumon loads known legacy Jira Bug hooks as the new switch and carries forward a
+verified site, project and board ID when present. Other legacy Auto Scan prompts
+are retired. The next settings save writes the switch and target without the
+old prompt. The switch is checked after report generation and can be saved
+without restarting the scheduled job.
 
 The **Auto Scan** page is an execution/history view, with the manual scan action,
 and a **Current progress** panel that prioritizes a running scan, otherwise the
 latest scan. It uses the same animated stage bars as Auto Delivery, following
-the stored Review, Reports and Finalize phases without estimating a percentage
+the stored Review, Reports and Jira publication phases without estimating a percentage
 or claiming per-repository progress. The elapsed timer updates every second
 while running and freezes on completion; partial and failed scans retain their
-warning/error state. Finalize includes configured completion hooks when present.
+warning/error state. Jira publication appears when a scan runs that stage.
 Visible pages poll every three seconds during a scan or pending manual start,
 and every fifteen seconds when idle to discover scheduled/external starts;
 hidden/unmounted pages do not poll. Refresh reloads history without starting a
@@ -554,7 +553,7 @@ IDs are storage references, not semantic similarity rules. Agent may omit a
 confirmed duplicate candidate from `findings` while reporting its association in
 `issue_matches`. Validated same-repository associations are retained; history displays one
 canonical issue, inheriting any member's manual ignore choice. Only unmatched new
-findings contribute to new report counts, notifications and completion hooks.
+findings contribute to new report counts, notifications and Jira publication.
 Historical receipts, reports, notifications and Jira records remain unchanged.
 Each scan also requires a fresh configured-branch assessment for every non-ignored
 known issue, including resolved issues and issues outside the discovery lookback.
@@ -580,7 +579,7 @@ An equivalent new candidate stays ignored and is excluded from new-finding hooks
 Evidence-backed fixes update history to Resolved; recurrence reopens resolved
 issues, while ignored triage remains ignored. Missing, stale, wrong-branch or
 contradictory assessments remain unverified and make the scan incomplete; they
-never imply a fix. Incomplete scans do not execute completion hooks. These gates
+never imply a fix. Only complete scans can publish Jira Bugs. These gates
 validate evidence structure and consistency, not the factual truth of Agent reasoning.
 Pending saves prevent double submissions; failures leave the issue unchanged and
 allow retry. This does not import the old project's separate issue registry or
@@ -615,11 +614,10 @@ The built-in rules are separate packaged documents, not Dashboard-editable setti
 - [Auto Delivery workflow](../src/lumon/agents/agent/templates/auto_delivery.md)
 
 The runtime renders these documents using the saved review lookback, run paths,
-poll IDs and custom hooks. Auto Scan's window comes exclusively from `lookback_days`;
-there is no hard-coded seven-day window in a workflow description. The old
+poll IDs and Auto Delivery triggers. Auto Scan's window comes from `lookback_days`. The old
 `workflow_description` profile/API field is retained for compatibility and preserved
 by partial updates, but it is no longer displayed, edited or used as review instructions.
-Custom Trigger prompts and Completion hooks remain editable in Settings. The built-in
+Auto Delivery's custom Trigger prompt is editable in Settings. The built-in
 workflow documents are not Workspace library entries and are not exposed in Dashboard.
 
 Opening scan history or starting the next scan reconciles abandoned `running`
@@ -627,7 +625,7 @@ receipts under the same exclusive Workspace scan lock. If a scan still holds the
 lock, history leaves it untouched. Abandoned runs become failed with an interruption
 reason; existing findings and artifacts are preserved. An unknown interruption
 time remains unknown, so elapsed time displays a dash. Recovery never restarts
-reviews, runs completion hooks, sends Webhooks, or reloads schedules.
+reviews, publishes to Jira, sends Webhooks, or reloads schedules.
 
 Focus styles are shared globally: text fields, dropdowns, and Markdown editors
 use a graphite border and a single soft ring. Keyboard-focused buttons, links,

@@ -295,7 +295,7 @@ export interface AutoDeliverySettings {
 export interface AutoScanSettings {
   enabled: boolean;
   lookback_days: number;
-  trigger_hooks: string[];
+  create_jira_bugs: boolean;
   schedule_expression: string;
   workflow_description: string;
 }
@@ -384,7 +384,7 @@ export interface SettingsUpdate {
   auto_scan?: {
     enabled: boolean;
     lookback_days: number;
-    trigger_hooks?: string[];
+    create_jira_bugs?: boolean;
     schedule_expression?: string;
     workflow_description?: string;
   };
@@ -419,6 +419,15 @@ export interface ScanRun {
   findings: ScanFinding[];
   failures: string[];
   hook_results: string[];
+  jira_results?: {
+    repository: string;
+    finding_id: string;
+    status: "created" | "existing" | "failed" | "unknown";
+    jira_key: string | null;
+    jira_url: string | null;
+    sprint_id: number | null;
+    detail: string;
+  }[];
   html_available: boolean;
   pdf_available: boolean;
   duration_seconds: number | null;

@@ -814,10 +814,8 @@ def create_app(service: DashboardService | None = None) -> FastAPI:
             ),
             auto_scan_enabled=(auto_scan.enabled if auto_scan is not None else None),
             auto_scan_lookback_days=(auto_scan.lookback_days if auto_scan is not None else None),
-            auto_scan_trigger_hooks=(
-                tuple(auto_scan.trigger_hooks)
-                if auto_scan is not None and auto_scan.trigger_hooks is not None
-                else None
+            auto_scan_create_jira_bugs=(
+                auto_scan.create_jira_bugs if auto_scan is not None else None
             ),
             auto_scan_schedule_expression=(
                 auto_scan.schedule_expression if auto_scan is not None else None
@@ -911,7 +909,7 @@ def _settings_response(settings: WorkspaceSettingsView) -> WorkspaceSettingsResp
         auto_scan=AutoScanResponse(
             enabled=settings.auto_scan.enabled,
             lookback_days=settings.auto_scan.lookback_days,
-            trigger_hooks=list(settings.auto_scan.trigger_hooks),
+            create_jira_bugs=settings.auto_scan.create_jira_bugs,
             schedule_expression=settings.auto_scan.schedule_expression,
             workflow_description=settings.auto_scan.workflow_description,
         ),
@@ -931,6 +929,7 @@ def _scan_response(run: ScanRun, stopping: bool | None = None) -> ScanRunRespons
         findings=[_finding_response(finding) for finding in run.findings],
         failures=list(run.failures),
         hook_results=list(run.hook_results),
+        jira_results=list(run.jira_results),
         html_available=run.html_path is not None,
         pdf_available=run.pdf_path is not None,
         duration_seconds=run.duration_seconds,

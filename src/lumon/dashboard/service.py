@@ -215,7 +215,7 @@ class AutoScanSettingsView:
 
     enabled: bool
     lookback_days: int
-    trigger_hooks: tuple[str, ...]
+    create_jira_bugs: bool
     schedule_expression: str
     workflow_description: str
 
@@ -1163,7 +1163,7 @@ class DashboardService:
         auto_delivery_target_branch: str | None = None,
         auto_scan_enabled: bool | None = None,
         auto_scan_lookback_days: int | None = None,
-        auto_scan_trigger_hooks: tuple[str, ...] | None = None,
+        auto_scan_create_jira_bugs: bool | None = None,
         auto_scan_schedule_expression: str | None = None,
         auto_scan_workflow_description: str | None = None,
         jira: JiraSettings | None = None,
@@ -1235,10 +1235,13 @@ class DashboardService:
                     if auto_scan_lookback_days is None
                     else auto_scan_lookback_days
                 ),
-                trigger_hooks=(
-                    current.auto_scan.trigger_hooks
-                    if auto_scan_trigger_hooks is None
-                    else auto_scan_trigger_hooks
+                create_jira_bugs=(
+                    current.auto_scan.create_jira_bugs
+                    if auto_scan_create_jira_bugs is None
+                    else auto_scan_create_jira_bugs
+                ),
+                jira_board_id=(
+                    current.auto_scan.jira_board_id if shared_jira == current.jira else None
                 ),
                 schedule_expression=(
                     current.auto_scan.schedule_expression
@@ -1384,7 +1387,7 @@ def _settings_view(settings: WorkspaceSettings) -> WorkspaceSettingsView:
         auto_scan=AutoScanSettingsView(
             enabled=settings.auto_scan.enabled,
             lookback_days=settings.auto_scan.lookback_days,
-            trigger_hooks=settings.auto_scan.trigger_hooks,
+            create_jira_bugs=settings.auto_scan.create_jira_bugs,
             schedule_expression=settings.auto_scan.schedule_expression,
             workflow_description=settings.auto_scan.workflow_description,
         ),

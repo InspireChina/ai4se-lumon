@@ -1,8 +1,10 @@
 # Concise Auto Scan Jira Bug template
 
-This optional format is selected through a Workspace's saved Auto Scan completion
-prompt. It does not enable Jira for other Workspaces. Fill placeholders from the
-current finding and scan receipt; never copy the example issue's data into new Bugs.
+Lumon uses this format when **Create Jira Bugs in the active sprint** is enabled.
+Lumon looks up the active sprint at publication time. With several Scrum boards,
+set `jira_board_id` under `[auto_scan]` in the Workspace profile to specify the
+board. An existing Bug is linked and keeps its current sprint and description.
+The card uses evidence from the current finding and the reviewed commit.
 
 ## Title
 
@@ -52,8 +54,9 @@ these three section headings and their order.
 
 ## Content rules
 
-- Write titles and prose in Traditional Chinese. Preserve code, identifiers and
-  paths exactly; keep severity labels High, Medium and Low in English.
+- The review can supply Traditional Chinese wording for the title and prose.
+  Lumon uses the original findings when that wording is unavailable. Code,
+  identifiers and paths retain their original form. Severity labels stay in English.
 - Use short paragraphs and only the steps needed for the original trigger.
   Do not add a separate metadata section, repeated evidence blocks or repeated
   disclaimer paragraphs. Put traceability in the footer.

@@ -23,7 +23,7 @@ const agent: AgentSettings = {
 const settings: WorkspaceSettings = {
   workspace_id: "existing", feishu_webhook: { enabled: false, configured: false, masked_url: null },
   auto_delivery: { enabled: false, trigger_hooks: [], schedule_expression: "", jira_site: "", trigger_jql: "", publish_mode: "local", target_branch: "" },
-  auto_scan: { enabled: false, lookback_days: 7, trigger_hooks: [], schedule_expression: "", workflow_description: "" },
+  auto_scan: { enabled: false, lookback_days: 7, create_jira_bugs: false, schedule_expression: "", workflow_description: "" },
 };
 const setup: SetupReport = { checks: [], hosts: ["team.ghe.com", "github.com"], ready: true, agent_configured: true };
 const repository = { name: "app", full_name: "org/app", clone_url: "https://github.com/org/app.git", branch: "main", mcp_server: "github", auto_scan: true, auto_delivery: true };

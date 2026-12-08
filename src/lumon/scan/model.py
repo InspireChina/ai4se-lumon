@@ -7,7 +7,9 @@ import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import cast
+from typing import Literal, cast
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
 
 from lumon.tools.safety import sanitize_output
 
@@ -29,6 +31,39 @@ class IssueReviewStatus(StrEnum):
     OPEN = "open"
     RESOLVED = "resolved"
     UNVERIFIED = "unverified"
+
+
+class JiraBugDraft(BaseModel):
+    """Optional Jira wording from the read-only review."""
+
+    model_config = ConfigDict(frozen=True, strict=True, hide_input_in_errors=True)
+
+    title: str = Field(max_length=500)
+    impact: str = Field(max_length=8_000)
+    trigger: str = Field(max_length=8_000)
+    root_cause: str = Field(max_length=8_000)
+    suggestion: str = Field(max_length=8_000)
+
+    @field_validator("*")
+    @classmethod
+    def redact(cls, value: str) -> str:
+        return sanitize_output(value.strip())
+
+
+class ScanJiraResult(BaseModel):
+    """Persist the status of a Jira write independently of the review outcome."""
+
+    model_config = ConfigDict(frozen=True, strict=True, hide_input_in_errors=True)
+
+    repository: str
+    finding_id: str
+    status: Literal["created", "existing", "failed", "unknown"]
+    jira_key: str | None = Field(default=None, pattern=r"^[A-Z][A-Z0-9_]*-[1-9][0-9]*$")
+    jira_url: str | None = Field(
+        default=None, pattern=r"^https://[a-z0-9-]+\.atlassian\.net/browse/[A-Z0-9_-]+$"
+    )
+    sprint_id: int | None = None
+    detail: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,6 +203,7 @@ class ScanFinding:
     issue_id: str = "untracked"
     issue_status: str = "open"
     pr_url: str | None = None
+    jira_draft: JiraBugDraft | None = None
 
     @classmethod
     def from_payload(cls, payload: object, index: int) -> ScanFinding | None:
@@ -201,6 +237,7 @@ class ScanFinding:
             issue_id=_issue_id(values, index),
             issue_status=_text(values.get("issue_status"), default="open", limit=40),
             pr_url=_optional_url(values.get("pr_url")),
+            jira_draft=_jira_draft(values.get("jira_draft")),
         )
 
     def as_payload(self) -> dict[str, str | None]:
@@ -224,6 +261,15 @@ class ScanFinding:
         }
 
 
+def _jira_draft(value: object) -> JiraBugDraft | None:
+    if value is None:
+        return None
+    try:
+        return JiraBugDraft.model_validate(value)
+    except ValidationError:
+        return None
+
+
 @dataclass(frozen=True, slots=True)
 class ScanRun:
     """The state needed for history, report artifacts, and Dashboard display."""
@@ -243,6 +289,7 @@ class ScanRun:
     pdf_path: str | None = None
     issue_reviews: tuple[ScanIssueReview, ...] = ()
     issue_matches: tuple[ScanIssueMatch, ...] = ()
+    jira_results: tuple[ScanJiraResult, ...] = ()
 
     @classmethod
     def start(cls, run_id: str, lookback_days: int) -> ScanRun:
@@ -285,13 +332,19 @@ class ScanRun:
             "lookback_days": self.lookback_days,
             "repositories_scanned": self.repositories_scanned,
             "repositories_failed": self.repositories_failed,
-            "findings": [finding.as_payload() for finding in self.findings],
+            "findings": [
+                {**finding.as_payload(), "jira_draft": finding.jira_draft.model_dump()}
+                if finding.jira_draft is not None
+                else finding.as_payload()
+                for finding in self.findings
+            ],
             "failures": list(self.failures),
             "hook_results": list(self.hook_results),
             "html_path": self.html_path,
             "pdf_path": self.pdf_path,
             "issue_reviews": [review.as_payload() for review in self.issue_reviews],
             "issue_matches": [match.as_payload() for match in self.issue_matches],
+            "jira_results": [result.model_dump() for result in self.jira_results],
         }
 
     @classmethod
@@ -345,6 +398,9 @@ class ScanRun:
             pdf_path=_optional_text(values.get("pdf_path")),
             issue_reviews=reviews,
             issue_matches=matches,
+            jira_results=tuple(
+                TypeAdapter(list[ScanJiraResult]).validate_python(values.get("jira_results", []))
+            ),
         )
 
 

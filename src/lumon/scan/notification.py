@@ -41,9 +41,15 @@ def build_scan_card(run: ScanRun, model: str) -> dict[str, object]:
         },
         {"tag": "hr"},
     ]
+    jira_links = {
+        (result.repository, result.finding_id): f"[{result.jira_key}]({result.jira_url})"
+        for result in run.jira_results
+        if result.jira_key and result.jira_url
+    }
     for index, finding in enumerate(run.findings, 1):
         if index > 1:
             elements.append({"tag": "hr"})
+        jira_link = jira_links.get((finding.repository, finding.issue_id))
         elements.append(
             {
                 "tag": "markdown",
@@ -53,7 +59,8 @@ def build_scan_card(run: ScanRun, model: str) -> dict[str, object]:
                     f"**Repository:** {_text(finding.repository)}\n"
                     f"**Impact:** {_text(finding.impact)}\n"
                     f"**Trigger:** {_text(finding.trigger)}"
-                ),
+                )
+                + (f"\n**Jira:** {jira_link}" if jira_link else ""),
             }
         )
         elements.append(

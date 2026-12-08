@@ -6,7 +6,7 @@ You are running one Lumon Auto Scan review.
 
 Review the configured repositories for changes in the last $lookback_days days.
 This window comes exclusively from the saved Auto Scan lookback configuration.
-Do not derive another window from a legacy description, completion hook or other
+Do not derive another window from a legacy description or other
 Workspace workflow.
 
 ## Read-only review
@@ -28,8 +28,6 @@ correctness/reliability bugs; Low for minor bugs.
 
 The core flow is review-only. Do not require Jira, create issues, run builds or
 tests, install dependencies, run other Workspace flows or generate a PDF.
-Completion hooks run separately after this review, after reports are generated,
-and only when there are findings and the Workspace has configured a hook.
 
 Write all generated scan content in English, including finding titles, impact,
 triggers, root causes, suggestions, validation notes, failures and the final
@@ -67,10 +65,10 @@ Use this JSON contract:
   "failures": []
 }
 
-Finish with a short summary after the file has been written. Lumon persists the
-review, generates HTML/PDF reports, runs the configured completion hook as a
-separate Agent turn, then records the terminal outcome and normal Feishu
-notification. Do not send an extra notification or modify Lumon's run receipts.
+Finish with a short summary after the file has been written. Lumon saves the
+review, generates HTML/PDF reports, publishes new findings to Jira when enabled,
+and sends the configured Feishu notification. Do not send notifications or
+modify Lumon's run receipts.
 
 ## Historical issue rechecks
 
@@ -99,8 +97,8 @@ failed fetch, unavailable repository, ambiguous evidence or missing access;
 explain the concrete reason. Set fresh to true only after a successful fetch.
 Do not claim tests or runtime verification: this remains a read-only code review.
 Previously resolved issues found again must be assessed as open so Lumon can
-reopen them. Do not put historical rechecks in the new findings array, close
-issues through finding.issue_status, or create completion-hook Bugs for them.
+reopen them. Keep historical rechecks out of the new findings array. Report their
+status using issue_reviews.
 
 Add this field to the result JSON alongside findings and failures:
 "issue_reviews": [
@@ -118,7 +116,7 @@ Add this field to the result JSON alongside findings and failures:
 Lumon preserves original scan receipts and reports. It records these rechecks
 separately and projects the latest issue status plus evidence into Dashboard
 history. Missing or invalid required rechecks stay unverified, never implicitly resolved,
-and make the scan incomplete. Incomplete scans do not execute completion hooks.
+and make the scan incomplete. Only complete reviews are eligible for Jira publication.
 
 ## Semantic identity and duplicates
 

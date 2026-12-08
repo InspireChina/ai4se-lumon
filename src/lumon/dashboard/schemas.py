@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from lumon.agents.agent.config import AGENT_REASONING_EFFORT_PATTERN
 from lumon.delivery.model import DeliveryPollState, DeliveryState
+from lumon.scan.model import ScanJiraResult
 from lumon.tools.codex_status import CodexCliUpdateStatus
 from lumon.tools.github_auth import DependencyState
 from lumon.tools.github_mcp_proxy import github_endpoint
@@ -397,7 +398,7 @@ class AutoScanResponse(StrictModel):
 
     enabled: bool
     lookback_days: int
-    trigger_hooks: list[str]
+    create_jira_bugs: bool
     schedule_expression: str
     workflow_description: str
 
@@ -450,7 +451,7 @@ class AutoScanUpdate(StrictModel):
 
     enabled: bool
     lookback_days: int = Field(ge=1, le=365)
-    trigger_hooks: list[str] | None = None
+    create_jira_bugs: bool | None = None
     schedule_expression: str | None = None
     workflow_description: str | None = Field(default=None, max_length=8_000)
 
@@ -503,6 +504,7 @@ class ScanRunResponse(StrictModel):
     findings: list[ScanFindingResponse]
     failures: list[str]
     hook_results: list[str]
+    jira_results: list[ScanJiraResult]
     html_available: bool
     pdf_available: bool
     duration_seconds: int | None

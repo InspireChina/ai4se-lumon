@@ -1,23 +1,23 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
-import { I18nProvider } from "../../shared/i18n";
+import { I18nProvider, translate } from "../../shared/i18n";
 import type { WorkspaceSettings } from "../../shared/types";
 import { AutoScanSettingsPanel } from "./AutoScanSettingsPanel";
 
-it.each(["en", "zh-CN", "zh-TW"] as const)("saves a multiline completion prompt and supports clearing it in %s", async (locale) => {
+it.each(["en", "zh-CN", "zh-TW"] as const)("saves the Jira Bug switch in %s", async (locale) => {
   const settings: WorkspaceSettings = {
     workspace_id: "workspace-id",
     feishu_webhook: { enabled: true, configured: true, masked_url: null },
     auto_delivery: { enabled: false, trigger_hooks: [], schedule_expression: "*/5 * * * *", jira_site: "", trigger_jql: "", publish_mode: "local", target_branch: "" },
-    auto_scan: { enabled: true, trigger_hooks: ["twg.create_bug", "mail.scan_done"], schedule_expression: "0 12 * * 1-5", lookback_days: 7, workflow_description: "Review confirmed bugs only." },
+    jira: { site: "test.atlassian.net", project: "TEST", configured: true },
+    auto_scan: { enabled: true, create_jira_bugs: true, schedule_expression: "0 12 * * 1-5", lookback_days: 7, workflow_description: "Review confirmed bugs only." },
   };
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
   const onSave = vi.fn().mockResolvedValue(true);
   const onDirtyChange = vi.fn();
-  const prompt = "Create verified Jira Bugs.\n\n1. Reuse duplicates.\n2. Include code evidence.";
   try {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     localStorage.setItem("lumon.locale", locale);
@@ -44,36 +44,37 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves a multiline completion prompt 
     expect(onSave).not.toHaveBeenCalled();
     expect(onDirtyChange).toHaveBeenLastCalledWith(false);
     expect(container.querySelector("#auto-scan-description")).toBeNull();
-    const field = container.querySelector<HTMLTextAreaElement>("#auto-scan-hooks")!;
+    const field = container.querySelector<HTMLInputElement>("#auto-scan-create-jira-bugs")!;
     const save = container.querySelector<HTMLButtonElement>(".settings-actions button")!;
-    expect(field.value).toBe("twg.create_bug\nmail.scan_done");
-    expect(field.maxLength).toBe(8000);
+    expect(field.labels?.[0].textContent).toBe(translate(locale, "settings.autoScanCreateJiraBugs"));
+    expect(field.getAttribute("role")).toBe("switch");
+    expect(field.checked).toBe(true);
     expect(field.getAttribute("aria-describedby")).toBeNull();
-    expect(container.querySelector("#auto-scan-hooks-help")).toBeNull();
+    expect(container.querySelector("textarea")).toBeNull();
     expect(save.disabled).toBe(true);
     expect(save.textContent).toBe({ en: "Save", "zh-CN": "保存", "zh-TW": "儲存" }[locale]);
 
-    const fill = async (text: string) => act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, text);
-      field.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    await fill(prompt);
+    await act(async () => field.click());
     await act(async () => save.click());
     expect(onSave).toHaveBeenLastCalledWith({
       feishu_webhook: { enabled: true },
-      auto_scan: { enabled: true, lookback_days: 7, schedule_expression: "0 12 * * 1-5", trigger_hooks: [prompt] },
+      auto_scan: { enabled: true, lookback_days: 7, schedule_expression: "0 12 * * 1-5", create_jira_bugs: false },
     });
-    await render({ ...settings, auto_scan: { ...settings.auto_scan, trigger_hooks: [prompt] } });
-    expect(field.value).toBe(prompt);
+    const disabled = { ...settings, auto_scan: { ...settings.auto_scan, create_jira_bugs: false } };
+    await render(disabled);
+    expect(field.checked).toBe(false);
     expect(save.disabled).toBe(true);
 
-    await fill(" \n ");
+    await act(async () => field.click());
     await act(async () => save.click());
     expect(onSave).toHaveBeenLastCalledWith({
       feishu_webhook: { enabled: true },
-      auto_scan: { enabled: true, lookback_days: 7, schedule_expression: "0 12 * * 1-5", trigger_hooks: [] },
+      auto_scan: { enabled: true, lookback_days: 7, schedule_expression: "0 12 * * 1-5", create_jira_bugs: true },
     });
     expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+    await render({ ...disabled, workspace_id: "unconfigured", jira: undefined });
+    expect(field.disabled).toBe(true);
+    expect(container.querySelector("#auto-scan-jira-setup")?.textContent).toBe(translate(locale, "settings.autoScanJiraSetup"));
   } finally {
     await act(async () => root.unmount());
     container.remove();

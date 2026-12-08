@@ -130,7 +130,7 @@ def _render_html(run: ScanRun) -> str:
   <p>0 PR(s) created in this run.</p>
 
   <h2>4. Decisions</h2>
-  <p>This scan is review-only. Confirmed findings are reported without changing code or creating PRs. Configured completion hooks handle any external issue tracking separately.</p>
+  <p>This scan reviews code without changing it. When Jira Bug creation is enabled, Lumon publishes confirmed new findings after generating this report.</p>
 </body>
 </html>
 """
