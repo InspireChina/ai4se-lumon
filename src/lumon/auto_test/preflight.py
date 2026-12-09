@@ -9,12 +9,13 @@ from pathlib import Path
 
 from playwright.async_api import Error as PlaywrightError
 
-from lumon.auto_test.codex_runner import CodexTestRunner, ComputerUseUnavailable
+from lumon.auto_test.codex_runner import CodexTestRunner
 from lumon.auto_test.config import AutoTestSettings, SavedLoginProfile, TargetSetup
 from lumon.auto_test.isolation import local_chromium
 from lumon.auto_test.model import PreflightCheck, PreflightReport
 from lumon.auto_test.platforms import platform_profiles
 from lumon.auto_test.targets import available_iphone
+from lumon.capabilities.catalog import CapabilityCatalog
 from lumon.errors import LumonError, PreflightError
 from lumon.tools.twg_jira import verify_jira_connection
 from lumon.workspace.settings import JiraSettings
@@ -34,7 +35,7 @@ async def inspect_preflight(
         _jira_check(settings),
         _browser_check(web),
         _ios_check(settings, repositories, codex, workspace),
-        _capability_check(settings, codex, workspace),
+        _capability_check(codex, workspace),
     )
     variables = {name: bool(environment.get(name)) for name in _credential_names(settings)}
     checks: list[PreflightCheck] = [codex_check, jira, web, browser, capabilities]
@@ -72,26 +73,24 @@ async def _codex_check(codex: CodexTestRunner) -> PreflightCheck:
     return PreflightCheck(name="Codex CLI", status="ready", detail="Codex CLI is signed in.")
 
 
-async def _capability_check(
-    settings: AutoTestSettings, codex: CodexTestRunner, workspace: Path
-) -> PreflightCheck:
+async def _capability_check(codex: CodexTestRunner, workspace: Path) -> PreflightCheck:
     name = "Capability checks"
-    if not settings.use_capabilities:
-        return PreflightCheck(name=name, status="skipped", detail="Workspace Capabilities are off.")
-    if not settings.allowed_mcp_servers:
-        return PreflightCheck(name=name, status="restricted", detail="No MCP server is approved.")
     try:
         available = await codex.available_mcp_servers(workspace)
     except LumonError:
         available = ()
-    if not set(settings.allowed_mcp_servers).issubset(available):
+    if available:
         return PreflightCheck(
-            name=name, status="restricted", detail="Some approved MCP servers are unavailable."
+            name=name,
+            status="ready",
+            detail="Workspace MCP servers found. Auto Test checks read-only tools after UI tests.",
+        )
+    if CapabilityCatalog(workspace).discover().enabled:
+        return PreflightCheck(
+            name=name, status="restricted", detail="No eligible Workspace MCP server is configured."
         )
     return PreflightCheck(
-        name=name,
-        status="ready",
-        detail="Approved MCP servers found. Tool checks run after UI tests.",
+        name=name, status="skipped", detail="No enabled Capabilities or eligible MCP servers."
     )
 
 
@@ -126,6 +125,10 @@ def _check_web_target(settings: AutoTestSettings, repositories: frozenset[str]) 
     if not repositories or not selected <= repositories:
         return PreflightCheck(
             name="Web", status="blocked", detail="Select a registered Workspace repository."
+        )
+    if any(profile.needs_startup_url for profile in profiles):
+        return PreflightCheck(
+            name="Web", status="blocked", detail="Set an App URL for each Web startup command."
         )
     message = (
         "Web settings are ready." if selected else "Auto Test will find the Web build in source."
@@ -175,12 +178,6 @@ async def _ios_check(
         )
     try:
         await codex.require_computer_use(workspace)
-    except ComputerUseUnavailable as exc:
-        if shutil.which("npx") is None:
-            return PreflightCheck(name=name, status="blocked", detail=str(exc))
-        return PreflightCheck(
-            name=name, status="ready", detail="An iPhone simulator and npx are available."
-        )
     except LumonError as exc:
         return PreflightCheck(name=name, status="blocked", detail=str(exc))
     return PreflightCheck(

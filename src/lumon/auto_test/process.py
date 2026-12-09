@@ -9,11 +9,13 @@ from collections import deque
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
 from lumon.auto_test.diagnostics import Redact, RunLog, TestRedactor, redact_diagnostic
 from lumon.errors import PreflightError
 
 _MAX_LOG_LINE = 64 * 1024
+_STOP_TIMEOUT = 5
 
 
 class ProcessOutput:
@@ -99,18 +101,25 @@ def build_environment() -> dict[str, str]:
     return {key: value for key, value in os.environ.items() if key in keys}
 
 
-async def terminate(process: asyncio.subprocess.Process, sig: signal.Signals) -> None:
+def _signal_group(pid: int, sig: signal.Signals | Literal[0]) -> bool:
     try:
-        os.killpg(process.pid, sig)
+        os.killpg(pid, sig)
     except ProcessLookupError:
+        return False
+    return True
+
+
+async def terminate(process: asyncio.subprocess.Process, sig: signal.Signals) -> None:
+    if not _signal_group(process.pid, sig):
         return
     try:
-        await asyncio.wait_for(process.wait(), timeout=5)
+        async with asyncio.timeout(_STOP_TIMEOUT):
+            await process.wait()
+            # The shell can exit before its children close their pipes or stop.
+            while _signal_group(process.pid, 0):
+                await asyncio.sleep(0.05)
     except TimeoutError:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        _signal_group(process.pid, signal.SIGKILL)
         await process.wait()
 
 

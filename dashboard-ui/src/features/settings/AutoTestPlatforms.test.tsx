@@ -22,6 +22,7 @@ it("lists usernames and saves several accounts with notes while preserving other
     ...newEnvironment("UAT", "uat"),
     description: "Acceptance",
     startup_command: "yarn start:uat",
+    app_url: "https://uat.example.test",
     accounts: [{ ...viewer, credential_id: "00000000-0000-4000-8000-000000000001" }],
   };
   const environments = [dev, uat];
@@ -65,13 +66,24 @@ it("lists usernames and saves several accounts with notes while preserving other
     await act(async () => button(dialog(), "Cancel").click());
 
     await act(async () => button(cards[0], "Edit platform · Portal").click());
-    expect(dialog().textContent).not.toMatch(/Environments|Add environment|DEV|UAT/);
-    expect(dialog().querySelectorAll("select")).toHaveLength(2);
+    expect(dialog().querySelectorAll("select")).toHaveLength(3);
     const appName = dialog().querySelector<HTMLInputElement>("input[maxlength='80']")!;
     await act(async () => edit(appName, "Renamed Portal"));
+    const startup = dialog().querySelector<HTMLInputElement>('input[maxlength="1024"]')!;
+    const url = dialog().querySelector<HTMLInputElement>('input[type="url"]')!;
+    await act(async () => {
+      edit(startup, "yarn start:dev");
+      edit(url, "");
+    });
+    await act(async () => button(dialog(), "Save").click());
+    expect(dialog().querySelector('[role="alert"]')?.textContent).toBe("Set an App URL for the startup command.");
+    expect(onSave).not.toHaveBeenCalled();
+    await act(async () => edit(url, "http://127.0.0.1:4173"));
     await act(async () => button(dialog(), "Save").click());
     expect(onSave).toHaveBeenLastCalledWith([
-      { name: "Renamed Portal", platform: "web", repository: "admin", environments },
+      { name: "Renamed Portal", platform: "web", repository: "admin", environments: [
+        { ...dev, startup_command: "yarn start:dev", app_url: "http://127.0.0.1:4173" }, uat,
+      ] },
       { name: "App", platform: "ios", repository: "mobile", environments: mobileEnvironments },
     ], undefined);
     onSave.mockClear();
@@ -92,8 +104,8 @@ it("lists usernames and saves several accounts with notes while preserving other
     await act(async () => button(cards[0], "Manage accounts · Portal").click());
     expect(dialog().querySelector("h2")?.textContent).toBe("Login accounts");
     expect(dialog().querySelector("h2")).toBe(document.activeElement);
-    expect(dialog().textContent).not.toMatch(/Application name|Environments|UAT/);
-    expect(dialog().querySelectorAll("select")).toHaveLength(0);
+    expect(dialog().textContent).not.toMatch(/Application name|Startup command/);
+    expect(dialog().querySelectorAll("select")).toHaveLength(1);
     const username = dialog().querySelector<HTMLInputElement>('input[autocomplete="off"]')!;
     await act(async () => edit(username, "qa.tester"));
     await act(async () => button(dialog(), "Add account").click());
@@ -110,7 +122,6 @@ it("lists usernames and saves several accounts with notes while preserving other
       { name: "Portal", platform: "web", repository: "admin", environments: [
         { ...dev, accounts: [{ ...legacy, username: "qa.tester" }, viewer, {
           note: "Can edit drafts", username: "qa.editor",
-          username_variable: "LUMON_QA_USERNAME", password_variable: "LUMON_QA_PASSWORD",
         }] },
         environments[1],
       ] },

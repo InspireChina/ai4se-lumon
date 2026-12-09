@@ -12,7 +12,7 @@ participant "本机执行环境" as Runtime
 Lumon -> Jira: 按触发 JQL 匹配卡片，流转至 IN QA 并回读状态
 alt 状态已确认
   Jira --> Lumon: 返回卡片、评论和已解析的附件
-  Lumon -> Planner: 提供 Jira 证据、仓库、QA 平台、Capability 摘要和核准的 MCP
+  Lumon -> Planner: 提供 Jira 证据、仓库、QA 平台、Capability 摘要和可用的 Workspace MCP
 else 无法确认状态
   Lumon -> Jira: 结束运行并记录阻塞
 end
@@ -74,7 +74,7 @@ opt 规划器可修正错误
 end
 
 == 6. 执行测试并记录结果 ==
-Lumon -> Runtime: 直连 Web 网址或在本机构建
+Lumon -> Runtime: 直连 Web 网址、在 Git worktree 启动 Web 服务，或在本机构建
 opt 用例使用 iOS
   Runtime -> Runtime: 验证模拟器 .app 和 Bundle ID，在临时 iPhone 模拟器安装应用
 end
@@ -86,7 +86,7 @@ loop 每条可执行用例
   end
   opt iOS 目标
     Runtime -> Runtime: 重启应用，打开 Simulator 窗口并录屏
-    Runtime -> Runtime: 传入已完成的 Web 步骤和检查，使用 Codex Computer Use 探索 iOS 场景
+    Runtime -> Runtime: 传入当前环境的登录配置和 Web 结果，使用 Codex Computer Use 探索 iOS 场景
     Runtime -> Runtime: 保存实测结论和终态截图
   end
   opt 初次检查不匹配
@@ -94,8 +94,8 @@ loop 每条可执行用例
     note over Runtime: 相同不匹配复现时标记失败。证据不足时交由 QA 复核。
   end
   opt 有 Capability 对照
-    Runtime -> Runtime: UI 检查后，使用核准的唯读 MCP 对照非生产数据
-    Runtime -> Lumon: 保存脱敏结果。缺少核准或证据时标记待复核
+    Runtime -> Runtime: UI 检查后，使用可用的 Workspace MCP 只读工具对照 QA 数据
+    Runtime -> Lumon: 保存脱敏结果。缺少只读工具或证据时标记待复核
   end
 end
 Runtime --> Lumon: 保存分平台录屏、截图、观察结果和脱敏日志

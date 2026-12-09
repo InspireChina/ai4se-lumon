@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import stat
@@ -35,14 +36,27 @@ Redact = Callable[[str], str]
 
 
 class TestRedactor:
-    def __init__(self, *, qa_values: tuple[str, ...] = (), commands: tuple[str, ...] = ()) -> None:
-        self.qa_values = qa_values
+    def __init__(
+        self,
+        *,
+        qa_values: tuple[str, ...] = (),
+        passwords: tuple[str, ...] = (),
+        commands: tuple[str, ...] = (),
+    ) -> None:
+        self.qa_values = (*qa_values, *passwords)
+        self.passwords = passwords
         restricted = {
             part
-            for value in (*qa_values, *commands)
+            for value in (*self.qa_values, *commands)
             for part in (value, *value.splitlines())
             if part
         }
+        restricted.update(
+            json.dumps(value, ensure_ascii=ascii_only)[1:-1]
+            for value in self.qa_values
+            if value
+            for ascii_only in (True, False)
+        )
         patterns = [re.escape(value) for value in sorted(restricted, key=len, reverse=True)]
         self._restricted = re.compile("|".join(patterns)) if patterns else None
 
@@ -57,22 +71,25 @@ class TestRedactor:
 
     @classmethod
     def from_settings(
-        cls, settings: AutoTestSettings, environment: Mapping[str, str]
+        cls,
+        settings: AutoTestSettings,
+        environment: Mapping[str, str],
+        *,
+        include_usernames: bool = True,
     ) -> TestRedactor:
         qa_values = tuple(
             value for name, value in environment.items() if name.startswith("LUMON_QA_") and value
         )
-        saved_values = tuple(
-            value
+        accounts = tuple(
+            account
             for profile in settings.platforms or ()
             for env in profile.environments
             for account in env.accounts
             if isinstance(account, SavedLoginProfile)
-            for value in (
-                account.username,
-                account.password.get_secret_value() if account.password else "",
-            )
-            if value
+        )
+        usernames = tuple(account.username for account in accounts) if include_usernames else ()
+        passwords = tuple(
+            account.password.get_secret_value() for account in accounts if account.password
         )
         commands = tuple(
             command
@@ -81,7 +98,7 @@ class TestRedactor:
             for command in (env.startup_command, env.build_command)
             if command
         )
-        return cls(qa_values=(*qa_values, *saved_values), commands=commands)
+        return cls(qa_values=(*qa_values, *usernames), passwords=passwords, commands=commands)
 
 
 def redact_diagnostic(text: str, redact: Redact) -> str:

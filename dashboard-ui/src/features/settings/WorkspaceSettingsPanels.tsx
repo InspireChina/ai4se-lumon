@@ -18,8 +18,6 @@ export function WorkspaceSettingsPanels({ settings, onSave, onSaveAutoTest, onTe
 }): React.JSX.Element {
   const { t } = useI18n();
   const [tests, setTests] = useState<AutoTestSettings>();
-  const [mcpServers, setMcpServers] = useState<string[]>();
-  const [mcpListFailed, setMcpListFailed] = useState(false);
   const [webhookDirty, setWebhookDirty] = useState(false);
   const [jiraDirty, setJiraDirty] = useState(false);
   const [deliveryDirty, setDeliveryDirty] = useState(false);
@@ -38,15 +36,6 @@ export function WorkspaceSettingsPanels({ settings, onSave, onSaveAutoTest, onTe
     });
     return () => { current = false; };
   }, [settings.workspace_id, onError, t]);
-  useEffect(() => {
-    let current = true;
-    void dashboardApi.autoTestMcpServers(settings.workspace_id).then((names) => {
-      if (current) setMcpServers(names);
-    }).catch(() => {
-      if (current) setMcpListFailed(true);
-    });
-    return () => { current = false; };
-  }, [settings.workspace_id]);
 
   function saveInOrder(write: () => Promise<boolean>): Promise<boolean> {
     // Both settings endpoints write the same Workspace profile.
@@ -74,7 +63,7 @@ export function WorkspaceSettingsPanels({ settings, onSave, onSaveAutoTest, onTe
       onDirtyChange={setJiraDirty} />
     <AutoDeliverySettingsPanel settings={settings} onSave={saveSettings} onDirtyChange={setDeliveryDirty} />
     <AutoScanSettingsPanel settings={settings} onSave={saveSettings} onDirtyChange={setScanDirty} />
-    <AutoTestSettingsPanel settings={tests} mcpServers={mcpServers} mcpListFailed={mcpListFailed}
+    <AutoTestSettingsPanel settings={tests}
       onSave={saveAutoTest} onDirtyChange={setTestDirty} />
   </>;
 }

@@ -9,6 +9,7 @@ from uuid import uuid4
 import pytest
 import tomli_w
 
+from lumon.auto_test.config import AutoTestSettings
 from lumon.errors import InvalidInputError, PreflightError
 from lumon.workspace.settings import (
     AutoDeliverySettings,
@@ -42,6 +43,31 @@ def test_settings_round_trip_is_typed_and_owner_only(tmp_path: Path) -> None:
         masked_webhook_url(expected.feishu_webhook.url)
         == "https://open.feishu.cn/open-apis/bot/v2/hook/priv*****oken"
     )
+
+
+def test_old_auto_test_profile_loads_and_drops_removed_capability_settings(tmp_path: Path) -> None:
+    store = WorkspaceSettingsStore(tmp_path / "state")
+    workspace_id = uuid4()
+    expected = WorkspaceSettings(
+        workspace_id,
+        auto_test=AutoTestSettings(schedule_expression="0 9 * * 1-5", trigger_jql="project = QA"),
+    )
+    store.save(expected)
+    path = store.path_for(workspace_id)
+    legacy = path.read_text(encoding="utf-8").replace(
+        "[auto_test]\n",
+        '[auto_test]\nuse_capabilities = false\nallowed_mcp_servers = ["qa-db"]\n',
+    )
+    path.write_text(legacy, encoding="utf-8")
+
+    loaded = store.load(workspace_id)
+    assert loaded == expected
+    assert path.read_text(encoding="utf-8") == legacy
+
+    store.save(loaded)
+    saved = path.read_text(encoding="utf-8")
+    assert "use_capabilities" not in saved and "allowed_mcp_servers" not in saved
+    assert store.load(workspace_id) == expected
 
 
 @pytest.mark.parametrize(

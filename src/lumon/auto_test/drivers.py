@@ -10,7 +10,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from typing import Annotated, Literal
 
-from playwright.async_api import Page
+from playwright.async_api import Locator, Page
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 from pydantic import Field, StrictInt
 
@@ -21,6 +21,7 @@ from lumon.errors import PreflightError
 from lumon.tools.safety import sanitize_output
 
 MAX_PNG_BYTES = 8 * 1024 * 1024
+_PASSWORD_INPUT = 'input[type="password"]'
 Viewport = tuple[int, int]
 Point = tuple[int, int]
 _KEYS = {
@@ -260,7 +261,8 @@ class WebScreen(Screen):
     async def capture(self) -> bytes:
         mask = [self.page.locator(selector) for selector in self._secret_selectors]
         for frame in self.page.frames:
-            mask.append(frame.locator('input[type="password"]'))
+            mask.append(frame.locator(_PASSWORD_INPUT))
+            mask.append(frame.locator('input[autocomplete$="password"]'))
             mask.extend(frame.get_by_text(value) for value in self._redactor.qa_values)
         return await self.page.screenshot(type="png", scale="css", timeout=10000, mask=mask)
 
@@ -299,7 +301,7 @@ class WebScreen(Screen):
             finally:
                 await mouse.up()
         elif action.type == "type":
-            await self.page.keyboard.insert_text(_typed_value(action.text))
+            await self._type(action.text)
         elif action.type == "keypress":
             await self.page.keyboard.press(_key(action.keys))
         else:
@@ -312,9 +314,36 @@ class WebScreen(Screen):
         if action.type == "click_locator":
             await locator.click(timeout=5000)
         elif action.type == "fill_locator":
-            await locator.fill(_typed_value(action.text), timeout=5000)
+            if action.text in self._redactor.passwords:
+                await self._fill_password(locator, action.text)
+            else:
+                await locator.fill(_typed_value(action.text), timeout=5000)
         else:
             await locator.wait_for(state="visible", timeout=5000)
+
+    async def _type(self, text: str) -> None:
+        if text not in self._redactor.passwords:
+            await self.page.keyboard.insert_text(_typed_value(text))
+            return
+        for frame in self.page.frames:
+            focused = frame.locator(f"{_PASSWORD_INPUT}:focus")
+            if await focused.count() == 1:
+                await self._fill_password(focused, text)
+                return
+        raise PreflightError("Focus a masked password field before entering a saved password.")
+
+    async def _fill_password(self, locator: Locator, text: str) -> None:
+        masked: object = await locator.evaluate(
+            """field => {
+                if (field.type !== "password") return false;
+                field.style.setProperty("-webkit-text-security", "disc", "important");
+                return true;
+            }""",
+            timeout=5000,
+        )
+        if masked is not True:
+            raise PreflightError("Enter a saved password only in a masked password field.")
+        await locator.fill(text, timeout=5000)
 
     async def visible_controls(self) -> str:
         await self.require_target()
@@ -355,7 +384,10 @@ class WebScreen(Screen):
     async def setup_step(self, step: TargetSetup, value: str) -> None:
         locator = self.page.locator(step.selector)
         if step.action == "fill":
-            await locator.fill(value, timeout=15000)
+            if value in self._redactor.passwords:
+                await self._fill_password(locator, value)
+            else:
+                await locator.fill(value, timeout=15000)
         elif step.action == "click":
             await locator.click(timeout=15000)
         else:

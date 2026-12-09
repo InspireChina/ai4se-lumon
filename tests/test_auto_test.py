@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import plistlib
 import re
 import shlex
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -37,6 +39,7 @@ from typer.testing import CliRunner
 
 from lumon.agents.agent.config import AgentConfig, AgentConfigStore
 from lumon.auto_test import service as auto_test
+from lumon.auto_test.capability_checks import compare_capabilities
 from lumon.auto_test.codex_runner import (
     COMPUTER_USE_SERVER,
     SIMULATOR_APP_ID,
@@ -317,6 +320,11 @@ def _git(directory: Path, *arguments: str) -> str:
     return subprocess.run(
         ("git", "-C", str(directory), *arguments), capture_output=True, text=True, check=True
     ).stdout.strip()
+
+
+@pytest.fixture(autouse=True)
+def fixture_mcp_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(CodexTestRunner, "_workspace_mcp_configs", AsyncMock(return_value={}))
 
 
 @pytest.fixture
@@ -1690,7 +1698,9 @@ def test_business_gap_does_not_stop_a_supported_case_or_publish_a_question(
             return PlannedTest(plan=plan, web=None, ios=None).model_dump_json()
         return '{"status":"performed"}'
 
-    runner = SimpleNamespace(turn=respond, require_ready=AsyncMock())
+    runner = SimpleNamespace(
+        turn=respond, require_ready=AsyncMock(), available_mcp_servers=AsyncMock(return_value=())
+    )
     monkeypatch.setattr(auto_test, "agent_test_runner", Mock(return_value=runner))
 
     async def run() -> None:
@@ -2756,37 +2766,29 @@ def test_dashboard_settings_are_workspace_scoped_and_poll_is_off(
     assert asyncio.run(auto_test.AutoTestService(registry).poll(workspace_id)).status == "disabled"
 
 
-def test_dashboard_requires_explicit_approval_for_configured_mcp_servers(
+def test_dashboard_has_no_auto_test_mcp_settings(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    registry, workspace_id, root, _, _ = workspace
-    mocked = AsyncMock(return_value=("qa-db", "qa-aws"))
-    monkeypatch.setattr(CodexTestRunner, "available_mcp_servers", mocked)
+    registry, workspace_id, _, _, _ = workspace
+    discovery = AsyncMock()
+    monkeypatch.setattr(CodexTestRunner, "available_mcp_servers", discovery)
     dashboard = DashboardService(registry=registry, state_root=registry.layout.root)
     path = f"/api/workspaces/{workspace_id}/auto-test"
     with TestClient(create_app(dashboard)) as client:
         defaults = client.get(path + "/settings").json()
-        assert defaults["use_capabilities"] is True and defaults["allowed_mcp_servers"] == []
-        inventory = client.get(path + "/mcp")
-        assert inventory.json() == ["qa-db", "qa-aws"]
-        mocked.assert_awaited_once_with(root)
-        assert client.put(path + "/settings", json={"allowed_mcp_servers": ["other"]}).is_error
+        assert "use_capabilities" not in defaults and "allowed_mcp_servers" not in defaults
+        assert client.get(path + "/mcp").status_code == 404
+        assert client.put(path + "/settings", json={"allowed_mcp_servers": []}).status_code == 422
+        assert client.put(path + "/settings", json={"use_capabilities": False}).status_code == 422
         assert (
             client.put(
                 path + "/settings",
                 headers={"Origin": "https://other.example.test"},
-                json={"allowed_mcp_servers": ["qa-db"]},
+                json={"qa_status": "Verifying"},
             ).status_code
             == 403
         )
-        response = client.put(path + "/settings", json={"allowed_mcp_servers": ["qa-db"]})
-        assert response.status_code == 200 and response.json()["allowed_mcp_servers"] == ["qa-db"]
-        updated = client.put(path + "/settings", json={"use_capabilities": False}).json()
-        assert updated["allowed_mcp_servers"] == ["qa-db"] and updated["use_capabilities"] is False
-        mocked.side_effect = AssertionError("Clearing an approval must not read the MCP list.")
-        assert client.put(path + "/settings", json={"allowed_mcp_servers": []}).status_code == 200
-    saved = dashboard.settings_store.load(workspace_id).auto_test
-    assert not saved.allowed_mcp_servers and not saved.use_capabilities
+    discovery.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -2872,6 +2874,10 @@ def test_platform_profiles_round_trip_and_stale_edits(
         {"name": "Mobile", "platform": "ios", "repository": "app", "environments": environments},
     ]
     headers = {"If-Match": f'"{first["platforms_version"]}"'}
+    invalid_startup = client.put(path, json={"platforms": platforms}, headers=headers)
+    assert invalid_startup.is_error
+    assert "Set an App URL" in invalid_startup.text
+    assert client.get(path).json() == first
     direct_url = "http://localhost:3000/production?view=login"
     platforms[0]["environments"] = [{**environments[0], "app_url": direct_url}, environments[1]]
     ios_env = {
@@ -3014,6 +3020,13 @@ def test_planner_platform_context_omits_credentials_and_commands(
             "kind": "uat",
             "description": "Acceptance",
             "app_url": "https://uat.example.test/login",
+            "accounts": (
+                SavedLoginProfile(
+                    username="fixture.uat.user",
+                    note="Tester",
+                    password=SecretStr("fixture-uat-password"),
+                ),
+            ),
         }
     )
     profile = PlatformProfile(name="Web", platform="web", repository="app", environments=(env, uat))
@@ -3066,20 +3079,26 @@ def test_planner_platform_context_omits_credentials_and_commands(
             "description": "QA",
             "login_accounts": [{"id": "QA-1-1-1", "note": "Tester"}],
             "deployed": False,
+            "app_url": "",
+            "has_startup_command": True,
             "has_custom_build": False,
         },
         {
             "name": "UAT",
             "kind": "uat",
             "description": "Acceptance",
-            "login_accounts": [{"id": "QA-1-2-1", "note": "Tester"}],
-            "deployed": True,
+            "login_accounts": [
+                {"id": "QA-1-2-1", "note": "Tester", "username": "fixture.uat.user"}
+            ],
+            "deployed": False,
+            "app_url": "https://uat.example.test/login",
+            "has_startup_command": True,
             "has_custom_build": False,
         },
     ]
     assert "LUMON_QA_" not in str(context)
     assert "do not run" not in str(context)
-    assert "uat.example.test" not in str(context)
+    assert "fixture-uat-password" not in prompt
     assert context[1]["environments"][0]["has_custom_build"] is True
     instructions = runner.turn.await_args_list[0].kwargs["instructions"]
     assert "Use ios_targets for named iOS choices" in instructions
@@ -3087,11 +3106,11 @@ def test_planner_platform_context_omits_credentials_and_commands(
         assert secret not in prompt and secret not in instructions
 
 
-@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("available", [True, False])
 def test_planner_reads_only_enabled_redacted_capabilities(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
     monkeypatch: pytest.MonkeyPatch,
-    enabled: bool,
+    available: bool,
 ) -> None:
     _, _, root, _, _ = workspace
     catalog = CapabilityCatalog(root)
@@ -3107,29 +3126,27 @@ def test_planner_reads_only_enabled_redacted_capabilities(
     path = root / entry.path
     (path.parent / "invalid.md").write_text("not a Capability")
     (path.parent / "symlink.md").symlink_to(path)
-    settings = AutoTestSettings(use_capabilities=enabled, allowed_mcp_servers=("qa_db",))
+    settings = AutoTestSettings()
     case = _case("Fixture")
     planned = PlannedTest(plan=_plan(case), web=None, ios=None)
-    runner = Mock(spec=CodexTestRunner)
+    discovery = AsyncMock(return_value=("qa_db",) if available else ())
+    runner = Mock(spec=CodexTestRunner, available_mcp_servers=discovery)
 
     async def turn(prompt: str, tool: AutoTestTool, *args: object, **kwargs: object) -> str:
         evidence = json.loads(prompt.split("\n", 1)[1])
         assert tool.name == "source_context" and secret not in prompt
-        if enabled:
-            assert evidence["approved_mcp_servers"] == ["qa_db"]
-            assert evidence["workspace_capabilities"] == [
-                {
-                    "capability_id": "qa-state",
-                    "name": "QA state",
-                    "brief": "Check QA state [REDACTED]",
-                }
-            ]
-        else:
-            assert not evidence["workspace_capabilities"] and not evidence["approved_mcp_servers"]
+        assert evidence["available_mcp_servers"] == (["qa_db"] if available else [])
+        assert evidence["workspace_capabilities"] == [
+            {
+                "capability_id": "qa-state",
+                "name": "QA state",
+                "brief": "Check QA state [REDACTED]",
+            }
+        ]
         for capability_id in ("qa-state", "disabled-state", "invalid", "symlink", "../workspace"):
             result = await tool.handle({"action": "capability", "query": capability_id})
             assert secret not in result["text"]
-            if enabled and capability_id == "qa-state":
+            if capability_id == "qa-state":
                 assert "Use the QA article reference." in result["text"]
             else:
                 assert result["text"] == "This Capability is unavailable or disabled."
@@ -3142,6 +3159,7 @@ def test_planner_reads_only_enabled_redacted_capabilities(
         )
     )
     assert result == planned
+    discovery.assert_awaited_once_with(root)
 
 
 @pytest.mark.parametrize("approved", [False, True])
@@ -3190,11 +3208,12 @@ def test_codex_mcp_is_disabled_except_for_approved_read_only_tools(
                     return {"thread": {"id": f"thread-{len(starts)}"}}
                 case "mcpServerStatus/list":
                     assert approved and params["threadId"] == "thread-1"
-                    assert params["serverName"] == "qa-db"
+                    name = params["serverName"]
+                    assert name in {"qa-db", "prod-db"}
                     return {
                         "data": [
                             {
-                                "name": "qa-db",
+                                "name": name,
                                 "tools": {
                                     "read": {"name": "read", "annotations": {"readOnlyHint": True}},
                                     "write": {
@@ -3268,7 +3287,9 @@ def test_codex_mcp_is_disabled_except_for_approved_read_only_tools(
             servers = cast(dict[str, dict[str, dict[str, object]]], start["config"])["mcp_servers"]
             for name in inherited:
                 assert servers[name] == {"enabled": False}
-            assert servers.keys() <= inherited.keys() | ({"qa-db"} if approved else set())
+            assert servers.keys() <= inherited.keys() | (
+                {"qa-db", "prod-db"} if approved else set()
+            )
         if approved:
             assert "dynamicTools" not in starts[0]
             config = cast(dict[str, dict[str, dict[str, object]]], starts[-1]["config"])
@@ -3278,6 +3299,7 @@ def test_codex_mcp_is_disabled_except_for_approved_read_only_tools(
                 "default_tools_approval_mode": "writes",
                 "tools": {"read": {"approval_mode": "writes"}},
             }
+            assert config["mcp_servers"]["prod-db"]["enabled_tools"] == ["read"]
             assert session.successful_mcp_servers == {"qa-db"}
             rpc.close.assert_awaited_once_with(kill_tools=True)
         else:
@@ -3440,9 +3462,9 @@ def test_ios_codex_session_loads_native_interaction_tools(
 @pytest.mark.parametrize(
     ("mode", "status", "detail"),
     [
-        ("missing", "review", "No MCP server is approved"),
-        ("disabled", "review", "Workspace Capabilities are disabled"),
-        ("unverified", "review", "No approved MCP read confirmed"),
+        ("missing", "review", "No eligible Workspace MCP server"),
+        ("unavailable", "review", "MCP discovery failed"),
+        ("unverified", "review", "No read-only MCP tool confirmed"),
         ("mismatch", "review", "Draft"),
         ("matched", "passed", "Saved"),
     ],
@@ -3465,13 +3487,12 @@ def test_capability_checks_follow_ui_and_export_redacted_evidence(
             PlatformEnvironment(name="QA", kind="test", app_url="https://qa.example.test"),
         ),
     )
-    settings = before.auto_test.model_copy(
-        update={
-            "platforms": (profile,),
-            "use_capabilities": mode != "disabled",
-            "allowed_mcp_servers": ("qa-db",) if mode != "missing" else (),
-        }
+    settings = before.auto_test.model_copy(update={"platforms": (profile,)})
+    discovery = AsyncMock(
+        return_value=() if mode == "missing" else ("qa-db",),
+        side_effect=PreflightError("MCP discovery failed.") if mode == "unavailable" else None,
     )
+    monkeypatch.setattr(CodexTestRunner, "available_mcp_servers", discovery)
     service.settings_store.save(replace(before, auto_test=settings))
     expected = "Verify the QA article is published."
     case = _case("Publish").model_copy(
@@ -3498,7 +3519,10 @@ def test_capability_checks_follow_ui_and_export_redacted_evidence(
 
     async def turn(prompt: str, tool: AutoTestTool, *args: object, **kwargs: object) -> str:
         assert events == ["ui action", "ui recorded"] and tool.name == "capability_context"
-        assert "QA article 16" in prompt and "test" in prompt and secret not in prompt
+        assert "QA article 16" in prompt and secret not in prompt
+        assert json.loads(prompt)["qa_environments"] == [
+            {"platform": "web", "target": None, "name": "QA", "kind": "test"}
+        ]
         return json.dumps(
             {
                 "checks": [
@@ -3550,6 +3574,89 @@ def test_capability_checks_follow_ui_and_export_redacted_evidence(
     assert "TC-001 capability" in log and secret not in log and secret not in run.model_dump_json()
     if mode in {"matched", "mismatch"}:
         assert "[REDACTED]" in capability.actual
+
+
+@pytest.mark.parametrize("with_web", [False, True], ids=["ios", "web-ios"])
+def test_capability_checks_use_selected_ios_and_web_environments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_web: bool
+) -> None:
+    profiles = (
+        PlatformProfile(
+            name="Mobile",
+            platform="ios",
+            repository="app",
+            environments=(
+                PlatformEnvironment(name="Default", kind="test"),
+                PlatformEnvironment(name="Device QA", kind="uat"),
+            ),
+        ),
+        PlatformProfile(
+            name="Portal",
+            platform="web",
+            repository="app",
+            environments=(
+                PlatformEnvironment(
+                    name="Web QA", kind="staging", app_url="https://qa.example.test"
+                ),
+            ),
+        ),
+    )
+    target = "Mobile" if with_web else None
+    ios = Step(platform="ios", target=target, action="Check the saved draft.")
+    web = Step(platform="web", target="Portal", action="Save the draft.")
+    case = _case("Verify the draft", "ios", checked=False).model_copy(
+        update={
+            "steps": (web, ios) if with_web else (ios,),
+            "capability_checks": ("Draft exists.",),
+        }
+    )
+    build = IosBuild(tmp_path / "Fixture.app", "com.example.fixture", "fixture-ios")
+    monkeypatch.setattr(Runtime, "_build_ios", AsyncMock(return_value=(build, "fixture-build")))
+    monkeypatch.setattr(Runtime, "_chromium", AsyncMock(return_value=Mock(version="fixture")))
+    discovery = AsyncMock(return_value=("qa-db",))
+    turn = AsyncMock(
+        return_value='{"checks":[{"number":1,"server":"qa-db","status":"matched","actual":"Draft"}]}'
+    )
+
+    @asynccontextmanager
+    async def session(
+        *, allowed_mcp_servers: tuple[str, ...], workspace: Path
+    ) -> AsyncGenerator[CodexTestSession]:
+        assert allowed_mcp_servers == ("qa-db",) and workspace == tmp_path
+        yield Mock(spec=CodexTestSession, successful_mcp_servers={"qa-db"}, turn=turn)
+
+    codex = Mock(spec=CodexTestRunner, available_mcp_servers=discovery, session=session)
+
+    async def run() -> None:
+        async with AsyncExitStack() as stack:
+            runtime = Runtime(
+                AutoTestSettings(platforms=profiles),
+                Sources(tmp_path, "capability"),
+                tmp_path,
+                stack,
+            )
+            if with_web:
+                await runtime.build("web", target_name="Portal")
+            (missing,) = await compare_capabilities(runtime, codex, case, "TC-001", 1)
+            assert missing.status == "review" and "iOS QA build is unavailable" in missing.actual
+            discovery.assert_not_awaited()
+            await runtime.build(
+                "ios",
+                target_name=target,
+                choice=IosEnvironmentChoice(repository="app", environment_name="Device QA"),
+            )
+            (observation,) = await compare_capabilities(runtime, codex, case, "TC-001", 1)
+        assert observation.matched and observation.status == "passed"
+
+    asyncio.run(run())
+    discovery.assert_awaited_once_with(tmp_path)
+    (comparison,) = turn.await_args_list
+    expected = [{"platform": "ios", "target": target, "name": "Device QA", "kind": "uat"}]
+    if with_web:
+        expected.insert(
+            0, {"platform": "web", "target": "Portal", "name": "Web QA", "kind": "staging"}
+        )
+    assert json.loads(comparison.args[0])["qa_environments"] == expected
 
 
 def test_step_prompt_is_scoped_to_current_action(tmp_path: Path) -> None:
@@ -3719,6 +3826,164 @@ def test_app_url_allows_http_production_and_queries(url: str, endpoint: str) -> 
     environment = PlatformEnvironment(name="QA", kind="test", app_url=url)
     assert environment.app_url == url
     assert origin(environment.app_url) == endpoint
+
+
+def test_startup_command_rejects_null_and_is_hidden_from_repr() -> None:
+    with pytest.raises(ValidationError, match="invalid character"):
+        PlatformEnvironment(name="QA", kind="test", startup_command="bad\0command")
+    command_text = "private startup script"
+    environment = PlatformEnvironment(name="QA", kind="test", startup_command=command_text)
+    assert command_text not in repr(environment)
+
+
+@pytest.mark.parametrize("mode", ["ready", "early-exit", "timeout", "cancel"])
+def test_web_startup_uses_the_pinned_worktree_and_cleans_up(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    _, _, root, _, sha = workspace
+    canonical = root / "repos" / "app"
+    (canonical / "index.html").write_text("local edit")
+    before = _git(canonical, "worktree", "list", "--porcelain")
+    before_status = _git(canonical, "status", "--porcelain")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    app_url = f"http://127.0.0.1:{port}/index.html?qa=1"
+    password = "fixture-startup-password"
+    receipt = tmp_path / "startup-receipt"
+    child_receipt = tmp_path / "startup-child"
+    script = tmp_path / "startup.py"
+    script.write_text(
+        dedent(f"""\
+        import os
+        import subprocess
+        import sys
+        import time
+        from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+        from pathlib import Path
+
+        Path("generated.txt").write_text("build output")
+        Path({str(receipt)!r}).write_text(f"{{os.getpid()}}\\n{{Path.cwd()}}")
+        if {mode!r} == "early-exit":
+            child = (
+                "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "open('child-ready', 'w').close(); time.sleep(60)"
+            )
+            spawned = subprocess.Popen([sys.executable, "-c", child])
+            Path({str(child_receipt)!r}).write_text(str(spawned.pid))
+            while not Path("child-ready").exists():
+                time.sleep(0.01)
+            sys.exit({("Missing fixture dependency " + password)!r})
+        print("Startup fixture launched", {password!r}, flush=True)
+        if {mode!r} != "ready":
+            time.sleep(60)
+        class Handler(SimpleHTTPRequestHandler):
+            def do_GET(self):
+                if not Path("health-checked").exists():
+                    Path("health-checked").touch()
+                    self.send_error(503)
+                    return
+                super().do_GET()
+        ThreadingHTTPServer(("127.0.0.1", {port}), Handler).serve_forever()
+        """)
+    )
+    startup = f"exec {shlex.join((sys.executable, str(script)))}"
+
+    environment = PlatformEnvironment(
+        name="QA",
+        kind="test",
+        app_url=app_url,
+        startup_command=startup,
+        accounts=(
+            SavedLoginProfile(note="QA", username="qa.web.user", password=SecretStr(password)),
+        ),
+    )
+    settings = AutoTestSettings(
+        platforms=(
+            PlatformProfile(
+                name="Portal",
+                platform="web",
+                repository="app",
+                environments=(environment,),
+            ),
+        )
+    )
+    chromium = AsyncMock(return_value=Mock(version="fixture"))
+    monkeypatch.setattr(Runtime, "_chromium", chromium)
+    monkeypatch.setattr("lumon.auto_test.process._STOP_TIMEOUT", 0.3)
+    monkeypatch.setattr(
+        "lumon.auto_test.runtime._WEB_STARTUP_TIMEOUT", 1 if mode == "timeout" else 10
+    )
+    log = RunLog(tmp_path / "run.log", Redactor.from_settings(settings, {}))
+
+    async def run() -> None:
+        sources = Sources(root, "startup")
+        try:
+            async with AsyncExitStack() as stack:
+                runtime = Runtime(settings, sources, tmp_path / "build", stack, log=log)
+                if mode == "ready":
+                    identity = await runtime.build("web")
+                    assert sha in identity and runtime.web is not None
+                    assert runtime.web.start_url == app_url and not runtime.web.deployed
+                    assert await runtime.build("web", target_name="Portal") == identity
+                    _, directory = receipt.read_text().splitlines()
+                    checkout = Path(directory)
+                    assert checkout.is_relative_to(root / "lumon" / "worktrees")
+                    assert _git(checkout, "rev-parse", "HEAD") == sha
+                    assert _git(checkout, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+                    assert (checkout / "health-checked").is_file()
+                    async with httpx.AsyncClient(trust_env=False) as client:
+                        page = await client.get(app_url)
+                    assert page.text == "latest registered branch"
+                    chromium.assert_awaited_once()
+                elif mode == "cancel":
+                    task = asyncio.create_task(runtime.build("web"))
+                    async with asyncio.timeout(10):
+                        while not receipt.exists():
+                            await asyncio.sleep(0.05)
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                else:
+                    expected = (
+                        "exited before the App URL was ready"
+                        if mode == "early-exit"
+                        else "timed out"
+                    )
+                    with pytest.raises(PreflightError, match=expected) as failed:
+                        await runtime.build("web")
+                    if mode == "early-exit":
+                        assert "Missing fixture dependency [REDACTED]" in str(failed.value)
+                    chromium.assert_not_awaited()
+                if mode != "ready":
+                    _, directory = receipt.read_text().splitlines()
+                    assert not Path(directory).exists()
+        finally:
+            await sources.close()
+
+    asyncio.run(run())
+    pid, directory = receipt.read_text().splitlines()
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid), 0)
+    if mode == "early-exit":
+        child_state = subprocess.run(
+            ("ps", "-o", "stat=", "-p", child_receipt.read_text()),
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+        assert not child_state or child_state.startswith("Z")
+    assert not Path(directory).exists()
+    assert _git(canonical, "worktree", "list", "--porcelain") == before
+    assert _git(canonical, "status", "--porcelain") == before_status
+    assert (canonical / "index.html").read_text() == "local edit"
+    assert not (canonical / "generated.txt").exists()
+    if mode != "cancel":
+        assert "[REDACTED]" in log.read()
+    assert password not in log.path.read_text()
 
 
 def test_standard_build_requires_the_workspace_environment(tmp_path: Path) -> None:
@@ -3971,6 +4236,39 @@ def test_web_locators_wait_and_summarize_controls_without_qa_credentials() -> No
     asyncio.run(run())
 
 
+def test_web_password_requires_a_masked_field_and_is_masked_in_screenshots() -> None:
+    password = 'fixture-"password"'
+    locator = Mock(
+        count=AsyncMock(return_value=1),
+        evaluate=AsyncMock(side_effect=(False, True)),
+        fill=AsyncMock(),
+    )
+    frame = Mock(locator=Mock(return_value=locator))
+    page = Mock(spec=Page, frames=[frame])
+    page.locator.return_value = locator
+    page.is_closed.return_value = False
+    page.screenshot = AsyncMock(return_value=_PNG)
+    redact = Redactor(passwords=(password,))
+    screen = WebScreen(page, redactor=redact)
+
+    async def run() -> None:
+        request = ScreenRequest.model_validate(
+            {"action": {"type": "fill_locator", "selector": "#input", "text": password}}
+        )
+        assert request.action.type != "screenshot"
+        with pytest.raises(PreflightError, match="masked password field"):
+            await screen.perform(request.action)
+        locator.fill.assert_not_awaited()
+        await screen.perform(request.action)
+        locator.fill.assert_awaited_once_with(password, timeout=5000)
+        await screen.capture_png()
+        frame.locator.assert_any_call('input[type="password"]')
+        frame.get_by_text.assert_called_once_with(password)
+        assert redact(json.dumps(password)) == '"[REDACTED]"'
+
+    asyncio.run(run())
+
+
 def test_worker_records_the_redacted_driver_error_for_the_run_and_case(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4043,6 +4341,7 @@ def test_public_preflight_and_cli_report_only_credential_presence(
     )
     native = AsyncMock()
     monkeypatch.setattr(CodexTestRunner, "require_computer_use", native)
+    monkeypatch.setattr(CodexTestRunner, "available_mcp_servers", AsyncMock(return_value=()))
 
     def tool_path(name: str) -> str:
         assert name == "xcrun"
@@ -4068,8 +4367,7 @@ def test_public_preflight_and_cli_report_only_credential_presence(
         check.name == "Playwright Chromium" and check.status == "ready" for check in report.checks
     )
     assert any(
-        check.name == "Capability checks" and check.status == "restricted"
-        for check in report.checks
+        check.name == "Capability checks" and check.status == "skipped" for check in report.checks
     )
     monkeypatch.setenv("LUMON_QA_USER", "fixture-user-value")
     checked = CliRunner().invoke(
@@ -4083,6 +4381,13 @@ def test_public_preflight_and_cli_report_only_credential_presence(
     assert simulator.await_count == 2
     assert native.await_count == 2
     native.assert_awaited_with(root)
+    native.side_effect = PreflightError("Set up Codex Computer Use on the Auto Test worker.")
+    missing_native = asyncio.run(service.preflight(workspace_id))
+    assert not missing_native.ready
+    assert any(
+        check.name == "iOS" and check.status == "blocked" and "Computer Use" in check.detail
+        for check in missing_native.checks
+    )
     assert service.settings_store.raw_snapshot(workspace_id) == snapshot
     assert not service.store(workspace_id).list()
 
@@ -4536,7 +4841,7 @@ def test_saved_login_password_is_write_only_and_reused_for_qa_setup(
     assert renamed.status_code == 200 and password not in renamed.text
     settings = AutoTestSettings(platforms=store.load_test_platforms(workspace_id).platforms)
     planner_metadata = json.dumps(planner_platform_context(settings))
-    assert username not in planner_metadata and password not in planner_metadata
+    assert username in planner_metadata and password not in planner_metadata
 
     screen = FixtureScreen()
     fill = AsyncMock()
@@ -4564,9 +4869,11 @@ def test_saved_login_password_is_write_only_and_reused_for_qa_setup(
     assert password not in sidecar.read_text()
 
 
+@pytest.mark.parametrize("legacy_setup", [True, False])
 def test_web_cases_use_the_planner_account_choice_in_each_fresh_session(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
     monkeypatch: pytest.MonkeyPatch,
+    legacy_setup: bool,
 ) -> None:
     registry, workspace_id, _, _, _ = workspace
     service = _service(registry, workspace_id, FakeJira())
@@ -4575,7 +4882,12 @@ def test_web_cases_use_the_planner_account_choice_in_each_fresh_session(
         TargetSetup(action="fill", selector="#user", environment_variable=QA_USERNAME_VARIABLE),
         TargetSetup(action="fill", selector="#password", environment_variable=QA_PASSWORD_VARIABLE),
     )
-    target = WebTarget(repository="app", output="dist", environment="development", setup=steps)
+    target = WebTarget(
+        repository="app",
+        output="dist",
+        environment="development",
+        setup=steps if legacy_setup else (),
+    )
     settings = local.auto_test.model_copy(update={"web": target})
     service.settings_store.save(replace(local, auto_test=settings))
     manager = SavedLoginProfile(
@@ -4606,7 +4918,13 @@ def test_web_cases_use_the_planner_account_choice_in_each_fresh_session(
     turn = AsyncMock(return_value=reply.model_dump_json())
     monkeypatch.setattr(CodexTestRunner, "require_ready", AsyncMock())
     monkeypatch.setattr(CodexTestRunner, "turn", turn)
-    monkeypatch.setattr(auto_test, "_operate", AsyncMock())
+    step_turn = AsyncMock(return_value='{"status":"performed"}')
+
+    @asynccontextmanager
+    async def session(self: CodexTestRunner) -> AsyncGenerator[CodexTestSession]:
+        yield Mock(spec=CodexTestSession, turn=step_turn)
+
+    monkeypatch.setattr(CodexTestRunner, "session", session)
 
     async def build_web(
         self: Runtime, chosen: WebTarget, checkout: Path, sha: str
@@ -4646,17 +4964,35 @@ def test_web_cases_use_the_planner_account_choice_in_each_fresh_session(
         "blocked",
         "blocked",
     ]
-    assert logins == [("fixture.manager", "fixture-1"), ("fixture.viewer", "fixture-2"), ()]
+    assert logins == (
+        [("fixture.manager", "fixture-1"), ("fixture.viewer", "fixture-2"), ()]
+        if legacy_setup
+        else [(), (), ()]
+    )
     assert turn.await_count == 1
     prompt = turn.await_args_list[0].args[0]
     assert "Can approve drafts" in prompt and "Read-only access" in prompt
-    assert "fixture.manager" not in prompt and "fixture-1" not in prompt
-    assert "fixture.viewer" not in prompt and "fixture-2" not in prompt
+    assert "fixture.manager" in prompt and "fixture-1" not in prompt
+    assert "fixture.viewer" in prompt and "fixture-2" not in prompt
+    approver, viewer_call, guest = step_turn.await_args_list
+    for call, preferred in ((approver, "QA-1-1-1"), (viewer_call, "QA-1-1-2")):
+        context = json.loads(call.args[0].split("\nQA login context (JSON)\n")[1])
+        assert context["preferred_login_profile"] == preferred
+        assert {account["password"] for account in context["login_profiles"]} == {
+            "fixture-1",
+            "fixture-2",
+        }
+        assert {account["id"] for account in context["login_profiles"]} == {"QA-1-1-1", "QA-1-1-2"}
+    assert "QA login context" not in guest.args[0]
+    assert "fixture-1" not in run.model_dump_json()
+    assert "fixture-2" not in service.store(workspace_id).log(run.run_id).read()
 
 
+@pytest.mark.parametrize("legacy_setup", [True, False])
 def test_ios_cases_use_the_planner_account_choice_in_each_fresh_session(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
     monkeypatch: pytest.MonkeyPatch,
+    legacy_setup: bool,
 ) -> None:
     registry, workspace_id, _, _, _ = workspace
     service = _service(registry, workspace_id, FakeJira())
@@ -4667,7 +5003,10 @@ def test_ios_cases_use_the_planner_account_choice_in_each_fresh_session(
         TargetSetup(action="fill", selector="password", environment_variable=QA_PASSWORD_VARIABLE),
     )
     target = local.auto_test.ios.model_copy(
-        update={"build": (("cp", "config.dev.js", "config.js"),), "setup": setup}
+        update={
+            "build": (("cp", "config.dev.js", "config.js"),),
+            "setup": setup if legacy_setup else (),
+        }
     )
     settings = local.auto_test.model_copy(update={"ios": target})
     service.settings_store.save(replace(local, auto_test=settings))
@@ -4698,6 +5037,8 @@ def test_ios_cases_use_the_planner_account_choice_in_each_fresh_session(
     monkeypatch.setattr(CodexTestRunner, "turn", turn)
     monkeypatch.setattr(auto_test, "_operate", AsyncMock())
 
+    ios_turn = AsyncMock(return_value='{"status":"passed","detail":"Saved fixture-1"}')
+
     @asynccontextmanager
     async def session(
         self: CodexTestRunner, *, computer_use: bool, workspace: Path
@@ -4706,13 +5047,14 @@ def test_ios_cases_use_the_planner_account_choice_in_each_fresh_session(
         yield cast(
             CodexTestSession,
             Mock(
-                turn=AsyncMock(return_value='{"status":"passed","detail":"Saved"}'),
+                turn=ios_turn,
                 successful_mcp_servers={COMPUTER_USE_SERVER},
             ),
         )
 
     monkeypatch.setattr(CodexTestRunner, "session", session)
-    monkeypatch.setattr(IosRecording, "capture_png", AsyncMock(return_value=_PNG))
+    capture = AsyncMock(return_value=_PNG)
+    monkeypatch.setattr(IosRecording, "capture_png", capture)
 
     async def build_ios(
         self: Runtime,
@@ -4737,14 +5079,16 @@ def test_ios_cases_use_the_planner_account_choice_in_each_fresh_session(
         log: RunLog | None,
         setup: tuple[TargetSetup, ...],
         credentials: Mapping[str, str],
+        record_visuals: bool,
     ) -> AsyncGenerator[IosRecording]:
         screen = FixtureScreen()
         fill = AsyncMock()
         monkeypatch.setattr(screen, "setup_step", fill)
         await screen.setup(setup, credentials=credentials)
         logins.append(tuple(call.args[1] for call in fill.await_args_list))
-        yield IosRecording(build, path, time.monotonic())
-        path.write_bytes(b"fixture recording" * 20)
+        yield IosRecording(build, path, time.monotonic(), visual_evidence=record_visuals)
+        if record_visuals:
+            path.write_bytes(b"fixture recording" * 20)
 
     monkeypatch.setattr(Runtime, "_build_ios", build_ios)
     monkeypatch.setattr("lumon.auto_test.runtime._ios_recording", recording)
@@ -4752,11 +5096,29 @@ def test_ios_cases_use_the_planner_account_choice_in_each_fresh_session(
     assert receipt.run_id is not None
     run = service.store(workspace_id).load(receipt.run_id)
     assert [result.status for result in run.results] == ["passed", "passed", "passed", "blocked"]
-    assert logins == [("fixture.manager", "fixture-1"), ("fixture.viewer", "fixture-2"), ()]
+    assert logins == (
+        [("fixture.manager", "fixture-1"), ("fixture.viewer", "fixture-2"), ()]
+        if legacy_setup
+        else [(), (), ()]
+    )
     prompt = turn.await_args_list[0].args[0]
     assert "Can approve drafts" in prompt and "Read-only access" in prompt
-    assert "fixture.manager" not in prompt and "fixture-1" not in prompt
-    assert "fixture.viewer" not in prompt and "fixture-2" not in prompt
+    assert "fixture.manager" in prompt and "fixture-1" not in prompt
+    assert "fixture.viewer" in prompt and "fixture-2" not in prompt
+    approver, viewer_call, guest = ios_turn.await_args_list
+    for call, preferred in ((approver, "QA-1-1-1"), (viewer_call, "QA-1-1-2")):
+        context = json.loads(call.args[0])
+        assert context["preferred_login_profile"] == preferred
+        assert {account["password"] for account in context["login_profiles"]} == {
+            "fixture-1",
+            "fixture-2",
+        }
+    assert run.results[0].observations[0].actual == "Saved [REDACTED]"
+    assert all(not result.artifacts for result in run.results[:2])
+    assert "login_profiles" not in json.loads(guest.args[0])
+    assert {artifact.kind for artifact in run.results[2].artifacts} == {"video", "screenshot"}
+    capture.assert_awaited_once()
+    assert "fixture-1" not in run.model_dump_json()
 
 
 def test_ios_login_accounts_require_a_known_matching_environment() -> None:

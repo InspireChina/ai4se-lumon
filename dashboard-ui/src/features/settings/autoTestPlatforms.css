@@ -435,20 +435,6 @@ body:has(.at-dialog-accounts[open]) { overflow: hidden; }
   .at-dialog-heading, .at-dialog-body, .at-dialog-footer { padding-inline: 14px; }
 }
 
-.at-field-hint { margin: 0; color: var(--muted); font-size: 12px; font-weight: 400; }
-
-.at-capability-settings {
-  min-width: 0;
-  display: grid;
-  gap: 8px;
-  padding: 12px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-}
-
-.at-capability-settings legend { font-weight: 650; }
-.at-capability-settings label { display: flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }
-.at-capability-settings p { margin: 0; }
 .at-setup { display: grid; gap: 10px; }
 .at-setup-step {
   display: grid;

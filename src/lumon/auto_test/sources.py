@@ -6,8 +6,11 @@ import asyncio
 import os
 import re
 import shutil
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 from typing import Literal
 
 from lumon.auto_test.model import ISSUE_PATTERN, Revision
@@ -144,6 +147,45 @@ class Sources:
             raise PreflightError(f"Unable to pin the latest configured revision of {repository}.")
         self.pinned[repository] = source
         return source
+
+    @asynccontextmanager
+    async def build_worktree(self, source: Source) -> AsyncGenerator[Path]:
+        """Open a writable, detached worktree at the pinned revision."""
+        worktrees = WorkspaceLayout.from_root(self.workspace).control_dir / "worktrees"
+        if worktrees.resolve() != worktrees:
+            raise PreflightError("Auto Test worktree paths must not contain symlinks.")
+        worktrees.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with TemporaryDirectory(prefix="auto-test-web-", dir=worktrees) as directory:
+            checkout = Path(directory) / "source"
+            prepare = asyncio.create_task(
+                command(
+                    (
+                        "git",
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "worktree",
+                        "add",
+                        "--detach",
+                        "--",
+                        str(checkout),
+                        source.revision.sha,
+                    ),
+                    label="Create Web startup worktree",
+                    cwd=source.path,
+                )
+            )
+            try:
+                await asyncio.shield(prepare)
+                yield checkout
+            finally:
+                # Wait for Git to finish registration before trying to remove the worktree.
+                (prepared,) = await asyncio.gather(prepare, return_exceptions=True)
+                if isinstance(prepared, bytes) or checkout.exists():
+                    await command(
+                        ("git", "worktree", "remove", "--force", "--", str(checkout)),
+                        label="Remove Web startup worktree",
+                        cwd=source.path,
+                    )
 
     async def close(self) -> None:
         for source in self.pinned.values():

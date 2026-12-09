@@ -4,12 +4,18 @@ export type View = "overview" | "settings" | "repositories" | "agent" | "auto-de
 
 export type TestLoginProfile = {
   note: string;
+} & ({
+  username?: undefined;
+  password?: undefined;
+  credential_id?: undefined;
   username_variable: string;
   password_variable: string;
-} & ({ username?: undefined; password?: undefined; credential_id?: undefined } | {
+} | {
   username: string;
   password?: string | null;
   credential_id?: string | null;
+  username_variable?: string;
+  password_variable?: string;
 });
 
 export interface TestSetupStep {
@@ -49,8 +55,6 @@ export interface AutoTestSettings {
   trigger_jql: string;
   qa_status: string;
   blocked_status: string;
-  use_capabilities?: boolean;
-  allowed_mcp_servers?: string[];
 }
 
 export interface AutoTestWorkflow {

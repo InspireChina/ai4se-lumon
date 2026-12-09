@@ -112,7 +112,7 @@ it("merges history into Agent, moves global configuration to Settings and protec
     expect(container.querySelector(".settings-panel .status-pill")).toBeNull();
     expect(container.textContent).not.toContain("Global Agent settings");
     expect(container.textContent).not.toContain("Applies to the local Agent across all Workspaces.");
-    expect(container.querySelectorAll('[role="switch"]')).toHaveLength(8);
+    expect(container.querySelectorAll('[role="switch"]')).toHaveLength(7);
     expect(container.querySelector("#auto-delivery-hooks")).not.toBeNull();
     expect(container.querySelector("#auto-scan-lookback")).not.toBeNull();
     expect(container.querySelector("#auto-scan-create-jira-bugs")).not.toBeNull();
@@ -184,7 +184,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
   vi.spyOn(dashboardApi, "listScans").mockResolvedValue([]);
   const adminPortal: TestPlatformProfile = {
     name: "Admin Portal", platform: "web", repository: "admin",
-    environments: [{ name: "DEV", kind: "development", description: "", startup_command: "yarn start", accounts: [] }],
+    environments: [{ name: "DEV", kind: "development", description: "", startup_command: "yarn start", app_url: "http://localhost:3000", accounts: [] }],
   };
   let savedTestSettings: AutoTestSettings = {
     ...testSettings, platforms: [adminPortal], platforms_version: "saved-platforms",
@@ -306,6 +306,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     expect(container.querySelector(`${jira} textarea`)).toBeNull();
     expect(container.querySelector(".auto-delivery-settings-panel #auto-delivery-jql")).not.toBeNull();
     expect(container.querySelector("#auto-test-settings #auto-test-jql")).not.toBeNull();
+    expect(container.querySelector("#auto-test-settings .at-capability-settings")).toBeNull();
     expect(Array.from(container.querySelectorAll<HTMLInputElement>("#auto-test-settings #auto-test-schedule-form input"),
       (input) => input.name)).toEqual(["schedule_expression", "qa_status", "blocked_status"]);
     const deliveryToggle = ".auto-delivery-settings-panel .settings-toggle";

@@ -10,8 +10,6 @@ export function newEnvironment(name: string, kind: Environment["kind"]): Environ
 
 export type PlatformEditorMode = "add" | "edit" | "accounts";
 
-const defaultVariables = { username_variable: "LUMON_QA_USERNAME", password_variable: "LUMON_QA_PASSWORD" };
-
 function replaceAt<T>(items: T[], index: number, updated: T): T[] {
   return items.map((item, i) => i === index ? updated : item);
 }
@@ -40,7 +38,7 @@ function LoginAccountFields({ environment, labels: l, onChange }: {
 
   function addAccount(): void {
     pendingFocus.current = "username";
-    onChange({ accounts: [...accounts, { note: "", ...defaultVariables, username: "" }] });
+    onChange({ accounts: [...accounts, { note: "", username: "" }] });
   }
 
   function removeAccount(index: number): void {
@@ -131,13 +129,14 @@ export function PlatformEditor({ initial, mode, labels: l, names, repositories, 
 }): React.JSX.Element {
   const { t } = useI18n();
   const [profile, setProfile] = useState(initial);
+  const [environmentIndex, setEnvironmentIndex] = useState(0);
   const [error, setError] = useState("");
   const dialog = useRef<HTMLDialogElement>(null);
   const firstField = useRef<HTMLInputElement>(null);
   const titleHeading = useRef<HTMLHeadingElement>(null);
   const titleId = useId();
   const descriptionId = useId();
-  const environment = profile.environments[0];
+  const environment = profile.environments[environmentIndex];
   const accountsOnly = mode === "accounts";
   const title = accountsOnly ? l.loginAccounts : mode === "add" ? l.add : l.edit;
   const Icon = accountsOnly ? KeyRound : Monitor;
@@ -161,9 +160,8 @@ export function PlatformEditor({ initial, mode, labels: l, names, repositories, 
     setProfile(previous => ({ ...previous, ...patch }));
   }
 
-  function editEnvironment(index: number, patch: Partial<Environment>): void {
-    const environment = { ...profile.environments[index], ...patch };
-    change({ environments: replaceAt(profile.environments, index, environment) });
+  function editEnvironment(patch: Partial<Environment>): void {
+    change({ environments: replaceAt(profile.environments, environmentIndex, { ...environment, ...patch }) });
   }
 
   function save(): void {
@@ -175,6 +173,14 @@ export function PlatformEditor({ initial, mode, labels: l, names, repositories, 
     }
     if (duplicates([...names.map(name => ({ name })), profile]) || duplicates(environments)) {
       setError(l.duplicate);
+      return;
+    }
+    const missingUrl = profile.platform === "web"
+      ? environments.findIndex(env => env.startup_command.trim() && !env.app_url?.trim())
+      : -1;
+    if (missingUrl >= 0) {
+      setEnvironmentIndex(missingUrl);
+      setError(l.startupUrlRequired);
       return;
     }
     onSave(profile);
@@ -196,9 +202,14 @@ export function PlatformEditor({ initial, mode, labels: l, names, repositories, 
       </header>
       <div className="at-dialog-body">
         <fieldset disabled={saving} className="at-fields">
+          {profile.environments.length > 1 && <label><span>{l.environment}</span>
+            <select className="text-input" value={environmentIndex}
+              onChange={event => setEnvironmentIndex(Number(event.target.value))}>
+              {profile.environments.map((env, index) => <option key={env.name} value={index}>{env.name}</option>)}
+            </select>
+          </label>}
           {accountsOnly ? (
-            <LoginAccountFields environment={profile.environments[0]} labels={l}
-              onChange={patch => editEnvironment(0, patch)} />
+            <LoginAccountFields key={environmentIndex} environment={environment} labels={l} onChange={editEnvironment} />
           ) : <>
             <label><span>{l.app}</span>
               <input ref={firstField} className="text-input" required maxLength={80} value={profile.name}
@@ -223,33 +234,31 @@ export function PlatformEditor({ initial, mode, labels: l, names, repositories, 
                 <label><span>{l.appUrl}</span>
                   <input className="text-input mono" type="url" maxLength={2048} spellCheck={false}
                     placeholder="http://localhost:3000" value={environment.app_url ?? ""}
-                    onChange={event => editEnvironment(0, { app_url: event.target.value })} />
-                  <span className="at-field-hint">{l.urlHint}</span>
+                    onChange={event => editEnvironment({ app_url: event.target.value })} />
                 </label>
+                <StartupCommandField environment={environment} label={l.launch} onChange={editEnvironment} />
               </>
             ) : <>
               <label><span>{l.buildCommand}</span>
                 <textarea className="text-input text-area mono" rows={3} maxLength={2048} spellCheck={false}
                   value={environment.build_command ?? ""}
-                  onChange={event => editEnvironment(0, { build_command: event.target.value })} />
+                  onChange={event => editEnvironment({ build_command: event.target.value })} />
               </label>
               <div className="at-pair">
                 <label><span>{l.appPath}</span>
                   <input className="text-input mono" maxLength={500} spellCheck={false}
                     placeholder="build/App.app" value={environment.app_path ?? ""}
-                    onChange={event => editEnvironment(0, { app_path: event.target.value })} />
+                    onChange={event => editEnvironment({ app_path: event.target.value })} />
                 </label>
                 <label><span>{l.bundleId}</span>
                   <input className="text-input mono" maxLength={128} spellCheck={false}
                     placeholder="com.example.app" value={environment.bundle_id ?? ""}
-                    onChange={event => editEnvironment(0, { bundle_id: event.target.value })} />
+                    onChange={event => editEnvironment({ bundle_id: event.target.value })} />
                 </label>
               </div>
             </>}
             <SetupFields steps={environment.setup ?? []} labels={l}
-              onChange={setup => editEnvironment(0, { setup })} />
-            {(mode === "add" || environment.app_url || environment.build_command) && <StartupCommandField environment={profile.environments[0]} label={l.launch}
-              onChange={patch => editEnvironment(0, patch)} />}
+              onChange={setup => editEnvironment({ setup })} />
           </>}
         </fieldset>
       </div>

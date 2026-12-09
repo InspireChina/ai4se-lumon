@@ -88,9 +88,6 @@ export const dashboardApi = {
   autoTestSettings(workspaceId: string): Promise<AutoTestSettings> {
     return request(`/api/workspaces/${workspaceId}/auto-test/settings`, { cache: "no-store" });
   },
-  autoTestMcpServers(workspaceId: string): Promise<string[]> {
-    return request(`/api/workspaces/${workspaceId}/auto-test/mcp`, { cache: "no-store" });
-  },
   saveAutoTestSettings(workspaceId: string, settings: Partial<AutoTestSettings>): Promise<AutoTestSettings> {
     const { platforms_version: version, ...patch } = settings;
     return request(`/api/workspaces/${workspaceId}/auto-test/settings`, {

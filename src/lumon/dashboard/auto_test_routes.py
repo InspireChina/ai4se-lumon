@@ -217,8 +217,6 @@ def add_auto_test_routes(
             trigger_jql=settings.trigger_jql,
             qa_status=settings.qa_status,
             blocked_status=settings.blocked_status,
-            use_capabilities=settings.use_capabilities,
-            allowed_mcp_servers=settings.allowed_mcp_servers,
             platforms=profiles,
         )
 
@@ -291,20 +289,12 @@ def add_auto_test_routes(
         ):
             raise InvalidInputError("Change the shared Jira site and project in the Jira panel.")
         validate_auto_test_settings(effective)
-        added_servers = set(effective.allowed_mcp_servers) - set(
-            current.auto_test.allowed_mcp_servers
-        )
-        if added_servers and not added_servers.issubset(
-            await service.available_mcp_servers(workspace_id)
-        ):
-            raise InvalidInputError("Select an available QA MCP server.")
         check_jira = effective.enabled and any(
             getattr(current.auto_test, field) != getattr(effective, field)
             for field in ("enabled", "jira_site", "jira_project", "trigger_jql")
         )
         if check_jira:
             await service.jira(effective.jira_site).candidate(effective, frozenset())
-        if check_jira or added_servers:
             latest = service.settings_store.load(workspace_id)
             if latest.auto_test != current.auto_test:
                 raise PreflightError("Auto Test settings changed. Reload before saving again.")
@@ -327,11 +317,6 @@ def add_auto_test_routes(
         save_controls(registration.path, current, effective, platform_update)
         response.headers["Cache-Control"] = "no-store"
         return controls(effective, workspace_id, registration.path)
-
-    @router.get(path + "/mcp", response_model=tuple[str, ...])
-    async def mcp_servers(workspace_id: UUID, response: Response) -> tuple[str, ...]:
-        response.headers["Cache-Control"] = "no-store"
-        return await service.available_mcp_servers(workspace_id)
 
     @router.get(path + "/preflight", response_model=PreflightReport)
     async def preflight(workspace_id: UUID, response: Response) -> PreflightReport:

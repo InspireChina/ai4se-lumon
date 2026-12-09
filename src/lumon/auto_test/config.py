@@ -35,7 +35,6 @@ DEFAULT_QA_STATUS = "IN QA"
 DEFAULT_BLOCKED_STATUS = "Block"
 AUTO_TEST_TIMEOUT_SECONDS = 120 * 60
 PLATFORM_CREDENTIALS_STORAGE = object()
-_PRODUCTION_MARKER = re.compile(r"(?:^|[.:_-])(?:prod|production)(?:$|[.:_-])", re.I)
 
 
 class SettingsModel(BaseModel):
@@ -198,13 +197,20 @@ class PlatformEnvironment(SettingsModel):
     name: ProfileName
     kind: TestEnvironment
     description: str = Field(default="", max_length=240)
-    startup_command: str = Field(default="", max_length=1024)
+    startup_command: str = Field(default="", max_length=1024, repr=False)
     app_url: str = Field(default="", max_length=2048)
     build_command: str = Field(default="", max_length=2048, repr=False)
     app_path: str = Field(default="", max_length=500)
     bundle_id: str = Field(default="", max_length=128)
     setup: tuple[TargetSetup, ...] = Field(default=(), max_length=16)
     accounts: tuple[SavedLoginProfile | LoginProfile, ...] = Field(default=(), max_length=32)
+
+    @field_validator("startup_command")
+    @classmethod
+    def validate_startup_command(cls, value: str) -> str:
+        if "\0" in value:
+            raise ValueError("The Web startup command contains an invalid character.")
+        return value
 
     @field_validator("app_url")
     @classmethod
@@ -250,6 +256,12 @@ class PlatformProfile(SettingsModel):
     # The first environment is the platform default.
     environments: tuple[PlatformEnvironment, ...] = Field(min_length=1, max_length=32)
 
+    @property
+    def needs_startup_url(self) -> bool:
+        return self.platform == "web" and any(
+            env.startup_command and not env.app_url for env in self.environments
+        )
+
     @field_validator("environments")
     @classmethod
     def distinct_environments(
@@ -280,14 +292,6 @@ class AutoTestControls(AutoTestPlatformSettings):
     trigger_jql: str = Field(default="", max_length=8000)
     qa_status: JiraStatusName = DEFAULT_QA_STATUS
     blocked_status: JiraStatusName = DEFAULT_BLOCKED_STATUS
-    use_capabilities: StrictBool = True
-    allowed_mcp_servers: tuple[Identifier, ...] = Field(default=(), max_length=64)
-
-    @field_validator("allowed_mcp_servers")
-    @classmethod
-    def distinct_mcp_servers(cls, servers: tuple[str, ...]) -> tuple[str, ...]:
-        _unique_names(servers)
-        return servers
 
 
 class AutoTestSettings(AutoTestControls):
@@ -318,8 +322,6 @@ class AutoTestSettings(AutoTestControls):
             for origin in origins:
                 parsed = urlsplit(origin)
                 hostname = parsed.hostname or ""
-                if production_marker(hostname):
-                    raise ValueError("Production origins are unavailable in Auto Test.")
                 endpoint = (hostname.rstrip("."), parsed.port if parsed.port is not None else 443)
                 if endpoint in registered:
                     raise ValueError("Register each HTTPS origin in one test environment only.")
@@ -335,10 +337,6 @@ def jira_status_matches(value: object, target: str) -> bool:
     if expected in {DEFAULT_QA_STATUS.casefold(), DEFAULT_BLOCKED_STATUS.casefold()}:
         name = name.removesuffix(" (migrated)")
     return name == expected
-
-
-def production_marker(value: str) -> bool:
-    return _PRODUCTION_MARKER.search(value) is not None
 
 
 def _validate_origins(origins: ApprovedOrigins) -> None:

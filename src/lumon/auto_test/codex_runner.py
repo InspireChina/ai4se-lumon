@@ -13,14 +13,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
-from urllib.parse import unquote
 
 from pydantic import ValidationError
 
 from lumon.agents.agent.config import AgentConfig
 from lumon.agents.agent.runner import agent_codex_environment
-from lumon.auto_test.config import IDENTIFIER_PATTERN, production_marker
-from lumon.auto_test.ios_computer import IOS_TOOLS, IosComputerUse
+from lumon.auto_test.config import IDENTIFIER_PATTERN
 from lumon.auto_test.process import build_environment
 from lumon.errors import LumonError, PreflightError
 from lumon.tools.codex import CodexTool
@@ -29,7 +27,6 @@ from lumon.tools.codex_rpc import CodexRpc, CodexRpcError
 from lumon.version import __version__
 
 COMPUTER_USE_SERVER = "computer-use"
-SCOPED_IOS_SERVER = "lumon_ios_computer_use"
 SIMULATOR_APP_ID = "com.apple.iphonesimulator"
 _COMPUTER_USE_CLIENT = Path(
     "Codex Computer Use.app/Contents/SharedSupport/SkyComputerUseClient.app/"
@@ -97,6 +94,8 @@ class CodexTestRunner:
             )
 
     async def available_mcp_servers(self, workspace: Path) -> tuple[str, ...]:
+        if not self.cli.is_available():
+            return ()
         configs = await self._workspace_mcp_configs(workspace)
         return tuple(
             sorted(name for name, config in configs.items() if _qa_mcp_config(name, config))
@@ -122,7 +121,6 @@ class CodexTestRunner:
         allowed_mcp_servers: tuple[str, ...] = (),
         workspace: Path | None = None,
         computer_use: bool = False,
-        scoped_ios: IosComputerUse | None = None,
     ) -> AsyncGenerator[CodexTestSession]:
         configs = None
         if workspace is not None and (allowed_mcp_servers or computer_use):
@@ -140,7 +138,6 @@ class CodexTestRunner:
                 workspace_mcp_configs=configs,
                 workspace=workspace,
                 computer_use=computer_use,
-                scoped_ios=scoped_ios,
             )
             try:
                 yield session
@@ -158,7 +155,6 @@ class CodexTestSession:
         workspace_mcp_configs: dict[str, dict[str, object]] | None = None,
         workspace: Path | None = None,
         computer_use: bool = False,
-        scoped_ios: IosComputerUse | None = None,
     ) -> None:
         self.cli = cli
         self.scratch = scratch
@@ -171,14 +167,12 @@ class CodexTestSession:
         self.workspace_mcp_configs = workspace_mcp_configs
         self.workspace = workspace
         self.computer_use = computer_use
-        self.scoped_ios = scoped_ios
         self._mcp_tools: dict[str, frozenset[str]] = {}
         self.successful_mcp_servers: set[str] = set()
 
     async def close(self) -> None:
         await self.rpc.close(
             kill_tools=self.computer_use
-            or self.scoped_ios is not None
             or bool(self.allowed_mcp_servers)
             or not self.turn_completed
         )
@@ -290,9 +284,6 @@ class CodexTestSession:
             inherited = _fields(servers.get(COMPUTER_USE_SERVER))
             native = await self._native_server(disabled, inherited, workspace)
             approved[COMPUTER_USE_SERVER] = native
-        elif self.scoped_ios is not None:
-            approved[SCOPED_IOS_SERVER] = self.scoped_ios.server_config()
-            self._mcp_tools[SCOPED_IOS_SERVER] = frozenset(IOS_TOOLS)
         return {**disabled, **approved}
 
     async def _approved_read_only_servers(
@@ -305,14 +296,14 @@ class CodexTestSession:
             return {}
         candidates = _approved_mcp_configs(inherited, workspace, self.allowed_mcp_servers)
         if not candidates:
-            raise PreflightError("No approved QA MCP server is available on this worker.")
+            raise PreflightError("No eligible Workspace MCP server is available.")
         # Discover tools without starting a model turn on the discovery thread.
         probe = await self._open_thread({**disabled, **candidates}, "", None)
         for name in candidates:
             if tools := await self._read_only_tools(probe, name):
                 self._mcp_tools[name] = tools
         if not self._mcp_tools:
-            raise PreflightError("No approved MCP tool reports read-only access.")
+            raise PreflightError("No MCP tool reports read-only access.")
         return {
             name: {
                 **candidates[name],
@@ -414,17 +405,15 @@ def _qa_mcp_config(name: str, config: dict[str, object]) -> bool:
         name.casefold() == COMPUTER_USE_SERVER
         or not re.fullmatch(IDENTIFIER_PATTERN, name)
         or config.get("enabled") is False
-        or production_marker(name)
     ):
         return False
-    if not config.get("command") and not config.get("url"):
+    if not any(
+        isinstance(transport, str) and transport.strip()
+        for transport in (config.get("command"), config.get("url"))
+    ):
         return False
-    encoded = json.dumps(config)
     # The worker's Codex and its servers must never receive browser login variables.
-    if "LUMON_QA_" in encoded.upper():
-        return False
-    destination = " ".join(str(config.get(key, "")) for key in ("url", "args", "env"))
-    return not production_marker(unquote(destination))
+    return "LUMON_QA_" not in json.dumps(config).upper()
 
 
 def _computer_use_config(

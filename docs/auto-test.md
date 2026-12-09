@@ -29,7 +29,7 @@
 1. 在运行 Lumon 的账号下登录 TWG。确认可读取 Jira 卡片和评论、添加附件和更新评论。
 2. 使用运行 Lumon 的 Python 环境执行 `python -m playwright install chromium`。
 3. 安装 Codex CLI。Auto Test 使用 Agent 已登录的 Codex 配置。可在本机运行 `lumon agent codex-login`。
-4. 测试 iOS 时，安装 Xcode、Simulator 和可用的 iPhone runtime。使用本机 Codex Computer Use。若该工具不可用，Lumon 可通过 Node.js 和 npx 启动指定版本的 XcodeBuildMCP。
+4. 测试 iOS 时，安装 Xcode、Simulator 和可用的 iPhone runtime，并设置本机 Codex Computer Use。
 
 从 **检查环境** 查看 Codex 登录、Jira 连接、Chromium、iOS 工具和 QA 变量是否就绪。变量检查只显示是否已设置。
 
@@ -39,7 +39,7 @@ Agent 根据 Jira 验收条件、评论及可读取的 HTML 和 Excel 附件设�
 
 ### Web
 
-填写 **应用网址**可让本机 Chromium 直接访问测试站点。页面跳转、API 和 WebSocket 使用本机网络。应用网址留空时，Lumon 在临时源码副本中执行已登记的 QA 构建，或使用静态站点。构建使用本机网络。
+填写 **应用网址**可让本机 Chromium 直接访问测试站点。配置 **启动命令** 时也须填写应用网址。Lumon 在固定提交的独立 Git worktree 中启动服务，等待网址就绪后再打开页面。同一轮的用例共用服务。运行结束或取消时，Lumon 终止进程组并移除 worktree。两个字段都留空时，Lumon 在临时源码副本中执行 QA 构建，或使用静态站点。页面、服务和构建使用本机网络。
 
 在本机配置的 `backends` 中登记版本探针。每个 HTTPS 端点须返回与固定提交一致的完整 Git SHA。
 
@@ -47,11 +47,15 @@ Agent 根据 Jira 验收条件、评论及可读取的 HTML 和 Excel 附件设�
 
 填写能生成模拟器应用的 **构建命令**。Lumon 在固定版本的临时源码副本中运行命令。可以填写相对于副本根目录的 `.app` 路径和 Bundle ID。路径留空时，Lumon 查找唯一的模拟器应用。构建命令留空时，Lumon 使用已配置的 iOS 构建目标或 Agent 找到的共享 Xcode 方案。
 
-Lumon 创建临时 iPhone 模拟器，安装应用，运行配置的准备步骤并开始录制。Codex Computer Use 查看应用、执行场景并判断结果。依据可包括终态截图和 MP4 录屏。运行结束时，Lumon 清理临时设备。
+Lumon 创建临时 iPhone 模拟器并安装应用。Codex Computer Use 在 Simulator 窗口执行场景并判断结果。若执行上下文含有密码，Lumon 只保存脱敏文字结果，因为 Simulator 的原始画面可能显示输入内容。其他 iOS 用例可保存终态截图和 MP4 录屏。运行结束时，Lumon 清理临时设备。
+
+### 登录账号
+
+在 Web 或 iOS 平台卡片打开 **管理账号**，填写用户名、选填密码，并在备注说明适用角色。已保存的密码不会显示。修改账号时留空密码可保留已保存的值。规划器只能读取用户名和备注。需要登录或切换角色时，执行器把当前测试环境的账号交给 Codex，并在日志、Jira 和 Excel 中遮盖敏感值。现有的准备步骤和 QA 变量仍可用于旧配置。
 
 ## Workspace Capabilities 和 MCP
 
-**使用 Workspace Capabilities** 默认开启。规划器可读取已启用的 Capability 摘要和经过脱敏的说明。用户可以核准使用 QA 环境的 MCP 服务器。UI 检查结束后，Lumon 仅开放已核准服务器中声明为只读的工具。需对照的用例在缺少证据时进入待复核。结果显示在运行记录和 Excel 的 Evidence 页。
+规划器自动读取工作区已启用的 Capability 摘要和脱敏说明，并发现可用的 MCP 服务器。Web、iOS 和跨平台用例完成 UI 检查后，可使用标记为 `readOnlyHint: true` 的工具对照数据。MCP 与 `LUMON_QA_` 登录变量隔离。需对照的用例在缺少只读工具或证据时进入待复核。结果显示在运行记录和 Excel 的 Evidence 页。
 
 ## 用例生成流程
 

@@ -4,35 +4,21 @@ import { useI18n } from "../../shared/i18n";
 import { describeSchedule } from "../../shared/schedule";
 import type { AutoTestSettings } from "../../shared/types";
 import { AutoTestPlatforms } from "./AutoTestPlatforms";
-import { platformLabels } from "./platformLabels";
 
 type TestControls = Pick<AutoTestSettings,
   "enabled" | "schedule_expression" | "trigger_jql" | "qa_status" | "blocked_status">;
 
-export function AutoTestSettingsPanel({ settings, mcpServers, mcpListFailed, onDirtyChange, onSave }: {
+export function AutoTestSettingsPanel({ settings, onDirtyChange, onSave }: {
   settings?: AutoTestSettings;
-  mcpServers?: string[];
-  mcpListFailed?: boolean;
   onDirtyChange: (dirty: boolean) => void;
   onSave: (update: Partial<AutoTestSettings>) => Promise<boolean>;
 }): React.JSX.Element {
-  const { t, locale } = useI18n();
-  const labels = platformLabels[locale];
+  const { t } = useI18n();
   const { enabled = false, schedule_expression = "", trigger_jql = "", qa_status = "", blocked_status = "" } = settings ?? {};
   const [draft, setDraft] = useState<TestControls>({ enabled, schedule_expression, trigger_jql, qa_status, blocked_status });
   const [saving, setSaving] = useState(false);
   const [platformDirty, setPlatformDirty] = useState(false);
-  const [capabilityDraft, setCapabilityDraft] = useState<boolean>();
-  const [approvalsDraft, setApprovalsDraft] = useState<string[]>();
-  const savedCapabilities = settings?.use_capabilities ?? true;
-  const savedApprovals = settings?.allowed_mcp_servers ?? [];
-  const useCapabilities = capabilityDraft ?? savedCapabilities;
-  const approvedServers = approvalsDraft ?? savedApprovals;
-  const serverNames = Array.from(new Set([...(mcpServers ?? []), ...savedApprovals, ...approvedServers]));
-  const approvalsDirty = approvedServers.length !== savedApprovals.length
-    || approvedServers.some(name => !savedApprovals.includes(name));
   const controlsDirty = draft.enabled !== enabled || draft.schedule_expression !== schedule_expression
-    || useCapabilities !== savedCapabilities || approvalsDirty
     || draft.trigger_jql !== trigger_jql || draft.qa_status !== qa_status || draft.blocked_status !== blocked_status;
   const dirty = controlsDirty || platformDirty;
   const scheduleHint = describeSchedule(draft.schedule_expression, t);
@@ -51,14 +37,7 @@ export function AutoTestSettingsPanel({ settings, mcpServers, mcpListFailed, onD
     if (!settings || saving || !controlsDirty) return;
     setSaving(true);
     try {
-      if (await onSave({
-        ...draft,
-        ...(useCapabilities !== savedCapabilities ? { use_capabilities: useCapabilities } : {}),
-        ...(approvalsDirty ? { allowed_mcp_servers: approvedServers } : {}),
-      })) {
-        setCapabilityDraft(undefined);
-        setApprovalsDraft(undefined);
-      }
+      await onSave(draft);
     } finally {
       setSaving(false);
     }
@@ -117,29 +96,6 @@ export function AutoTestSettingsPanel({ settings, mcpServers, mcpListFailed, onD
             <AutoTestPlatforms profiles={settings.platforms ?? []} version={settings.platforms_version}
               repositories={settings.registered_repositories ?? []} onDirtyChange={setPlatformDirty}
               onSave={(platforms, platforms_version) => onSave({ platforms, platforms_version })} />
-            <fieldset className="at-capability-settings" disabled={saving} aria-describedby="at-mcp-hint">
-              <legend>{labels.capabilitySettings}</legend>
-              <label>
-                <input type="checkbox" role="switch" checked={useCapabilities}
-                  onChange={event => setCapabilityDraft(event.target.checked)} />
-                {labels.useCapabilities}
-              </label>
-              <p id="at-mcp-hint" className="at-field-hint">{labels.mcpHint}</p>
-              {serverNames.map(name => {
-                const approved = approvedServers.includes(name);
-                return <label key={name}>
-                  <input type="checkbox" checked={approved}
-                    disabled={!approved && (!useCapabilities || !mcpServers?.includes(name))}
-                    onChange={event => setApprovalsDraft(event.target.checked
-                      ? [...approvedServers, name]
-                      : approvedServers.filter(server => server !== name))} />
-                  <span>{name}</span>
-                </label>;
-              })}
-              {mcpListFailed && <p role="status" className="at-field-hint">{labels.mcpUnavailable}</p>}
-              {!mcpListFailed && serverNames.length === 0 &&
-                <p className="at-field-hint">{mcpServers ? labels.noMcp : labels.mcpLoading}</p>}
-            </fieldset>
           </div>
           <div className="settings-actions">
             {controlsDirty && <span className="unsaved-label">{t("settings.unsaved")}</span>}

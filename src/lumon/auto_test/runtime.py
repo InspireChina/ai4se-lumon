@@ -10,7 +10,7 @@ import signal
 import time
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -41,7 +41,9 @@ from lumon.auto_test.ios_computer import IosScreen, prepare_ios_computer_use
 from lumon.auto_test.isolation import local_chromium
 from lumon.auto_test.model import PlatformTarget
 from lumon.auto_test.platforms import (
-    platform_login_setup,
+    PlatformLogin,
+    ios_environment,
+    platform_login,
     select_ios_environment,
     select_web_environment,
 )
@@ -59,6 +61,7 @@ from lumon.auto_test.targets import (
 from lumon.errors import PreflightError
 
 SIMULATOR_NAME = "Lumon Auto Test"
+_WEB_STARTUP_TIMEOUT = 120
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +69,7 @@ class Recording:
     screen: Screen
     path: Path
     started: float
+    login: PlatformLogin | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +96,8 @@ class IosRecording:
     path: Path
     started: float
     app_pid: int | None = None
+    visual_evidence: bool = True
+    login: PlatformLogin | None = field(default=None, repr=False)
 
     async def scoped_screen(self) -> IosScreen:
         if self.app_pid is None:
@@ -115,6 +121,14 @@ class _SimulatorApp:
     path: Path
     bundle_id: str
     version: str
+
+
+@dataclass(frozen=True, slots=True)
+class SelectedEnvironment:
+    platform: Platform
+    target: str | None
+    name: str | None
+    kind: TestEnvironment | None
 
 
 class TestRuntime:
@@ -167,10 +181,10 @@ class TestRuntime:
         selection = select_web_environment(self.settings, choice, target_name=target_name)
         profile, environment = selection or (None, None)
         key = profile.name if profile is not None else "web"
-        deployed = bool(environment and environment.app_url)
+        configured = bool(environment and (environment.app_url or environment.startup_command))
         local = (
             choice.model_copy(update={"target": None, "environment_name": None})
-            if choice is not None and not deployed
+            if choice is not None and not configured
             else None
         )
         previous = self._web_choices.get(key)
@@ -179,8 +193,8 @@ class TestRuntime:
                 raise PreflightError("A Web platform cannot use two builds in the same run.")
             identity = previous[2]
         else:
-            if profile is not None and environment is not None and deployed:
-                build, identity = await self._deployed_web(profile, environment)
+            if profile is not None and environment is not None and configured:
+                build, identity = await self._configured_web(profile, environment)
             else:
                 build, identity = await self._prepare_local_web(local, profile, environment)
             self.webs[key] = build
@@ -281,13 +295,46 @@ class TestRuntime:
         build = WebBuild(browser, address + target.start_path, target.setup, environment)
         return build, f"{target.repository}@{sha} · {environment} · Chromium {browser.version}"
 
-    async def _deployed_web(
+    async def _configured_web(
         self, profile: PlatformProfile, env: PlatformEnvironment
     ) -> tuple[WebBuild, str]:
+        if env.startup_command:
+            return await self._start_web(profile, env)
         app_origin = origin(env.app_url)
         browser = await self._chromium()
         build = WebBuild(browser, env.app_url, env.setup, env.kind, deployed=True)
         return build, f"{profile.name} · {env.name} · {app_origin} · Chromium {browser.version}"
+
+    async def _start_web(
+        self, profile: PlatformProfile, env: PlatformEnvironment
+    ) -> tuple[WebBuild, str]:
+        if not env.app_url:
+            raise PreflightError("Set an App URL for the Web startup command.")
+        source = await self.sources.pin(profile.repository)
+        output = ProcessOutput(self.log, redact=self.redactor)
+        if self.log is not None:
+            self.log.append(f"Start {profile.name} · {env.name} at {source.revision.sha}\n")
+        try:
+            async with AsyncExitStack() as provision:
+                checkout = await provision.enter_async_context(self.sources.build_worktree(source))
+                process = await provision.enter_async_context(
+                    owned_process(
+                        ("/bin/sh", "-c", env.startup_command),
+                        cwd=checkout,
+                        environment=build_environment(),
+                        output=output,
+                    )
+                )
+                await _wait_for_web(env.app_url, process)
+                browser = await self._chromium()
+                self.stack.push_async_exit(provision.pop_all())
+        except PreflightError as exc:
+            raise PreflightError(output.detail(str(exc))) from exc
+        build = WebBuild(browser, env.app_url, env.setup, env.kind)
+        return (
+            build,
+            f"{profile.repository}@{source.revision.sha} · {env.name} · Chromium {browser.version}",
+        )
 
     async def _chromium(self) -> Browser:
         if self._browser is None:
@@ -385,11 +432,35 @@ class TestRuntime:
                 builds.append(self.webs[key])
         return tuple(builds)
 
-    def _web_build(self, target_name: str | None) -> WebBuild:
+    def selected_environments(
+        self, targets: tuple[PlatformTarget, ...]
+    ) -> tuple[SelectedEnvironment, ...]:
+        selected: list[SelectedEnvironment] = []
+        for platform, target in targets:
+            if platform == "web":
+                key = self._web_key(target)
+                environment = self._web_choices[key][0]
+                kind = self.webs[key].environment
+            else:
+                build = self.ios_builds.get(target)
+                if build is None:
+                    raise PreflightError("The selected iOS QA build is unavailable.")
+                environment = build.login_selection[1] if build.login_selection else None
+                kind = environment.kind if environment else None
+                if kind is None and self.settings.ios is not None:
+                    kind = ios_environment(self.settings.ios)
+            selected.append(
+                SelectedEnvironment(
+                    platform, target, environment.name if environment else None, kind
+                )
+            )
+        return tuple(selected)
+
+    def _web_key(self, target_name: str | None) -> str:
         key = target_name if target_name is not None else self._default_web
         if key is None or key not in self.webs:
             raise PreflightError("The selected Web QA build is unavailable.")
-        return self.webs[key]
+        return key
 
     async def verify_backends(
         self, repositories: tuple[str, ...], *, targets: tuple[PlatformTarget, ...] | None = None
@@ -427,35 +498,69 @@ class TestRuntime:
         login_account: str | None = None,
     ) -> AsyncGenerator[Recording | IosRecording]:
         if platform == "web":
-            web = self._web_build(target_name)
-            key = target_name or self._default_web
-            stored = self._web_choices.get(key) if key is not None else None
-            environment = stored[0] if stored else None
-            selection = (key, environment) if key is not None and environment is not None else None
-            setup, credentials = platform_login_setup(
-                self.settings, platform, selection, web.setup, login_account
-            )
+            key = self._web_key(target_name)
+            web = self.webs[key]
+            environment = self._web_choices[key][0]
+            selection = (key, environment) if environment is not None else None
+            login = platform_login(self.settings, platform, selection, web.setup, login_account)
             async with _web_recording(
-                replace(web, setup=setup),
+                replace(web, setup=login.setup),
                 path,
                 redactor=self.redactor,
                 log=self.log,
-                credentials=credentials,
+                credentials=login.credentials,
             ) as recording:
-                yield recording
+                yield replace(recording, login=login)
         else:
             build = self.ios_builds.get(target_name)
             if build is None:
                 raise PreflightError("The selected iOS build is unavailable.")
             reinstall = build.udid in self._started_ios
             self._started_ios.add(build.udid)
-            setup, credentials = platform_login_setup(
+            login = platform_login(
                 self.settings, platform, build.login_selection, build.setup, login_account
             )
             async with _ios_recording(
-                build, path, reinstall=reinstall, log=self.log, setup=setup, credentials=credentials
+                build,
+                path,
+                reinstall=reinstall,
+                log=self.log,
+                setup=login.setup,
+                credentials=login.credentials,
+                record_visuals=not login.has_password,
             ) as recording:
-                yield recording
+                yield replace(recording, login=login)
+
+
+async def _wait_for_web(url: str, process: asyncio.subprocess.Process) -> None:
+    probe = asyncio.create_task(_probe_web(url))
+    try:
+        async with asyncio.timeout(_WEB_STARTUP_TIMEOUT):
+            while process.returncode is None:
+                finished, _ = await asyncio.wait((probe,), timeout=0.25)
+                if finished and process.returncode is None:
+                    await probe
+                    return
+    except TimeoutError as exc:
+        raise PreflightError("Web startup timed out waiting for the App URL.") from exc
+    finally:
+        probe.cancel()
+        await asyncio.gather(probe, return_exceptions=True)
+    raise PreflightError(
+        f"Web startup exited before the App URL was ready (exit {process.returncode})."
+    )
+
+
+async def _probe_web(url: str) -> None:
+    async with httpx.AsyncClient(timeout=1, follow_redirects=False, trust_env=False) as client:
+        while True:
+            try:
+                async with client.stream("GET", url) as response:
+                    if 200 <= response.status_code < 400:
+                        return
+            except httpx.RequestError:
+                pass
+            await asyncio.sleep(0.25)
 
 
 async def _verify_backend(
@@ -522,6 +627,7 @@ async def _ios_recording(
     log: RunLog | None,
     setup: tuple[TargetSetup, ...] = (),
     credentials: Mapping[str, str] | None = None,
+    record_visuals: bool = True,
 ) -> AsyncGenerator[IosRecording]:
     try:
         await command(
@@ -554,6 +660,12 @@ async def _ios_recording(
     if setup:
         login = await IosRecording(build, path, time.monotonic(), app_pid).scoped_screen()
         await login.setup(setup, credentials=credentials)
+    # simctl captures raw frames, which can include a password reveal or key preview.
+    if not record_visuals:
+        if log is not None:
+            log.append("iOS visual evidence withheld for password entry.\n")
+        yield IosRecording(build, path, time.monotonic(), app_pid, visual_evidence=False)
+        return
     async with owned_process(
         ("xcrun", "simctl", "io", build.udid, "recordVideo", "--codec=h264", str(path)),
         stop_signal=signal.SIGINT,

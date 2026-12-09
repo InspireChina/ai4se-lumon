@@ -1,6 +1,7 @@
-"""Project named, non-production environments from legacy local build settings."""
+"""Resolve Auto Test environments and login accounts for each platform."""
 
 import re
+from dataclasses import dataclass, field
 from pathlib import PurePath
 
 from lumon.auto_test.config import (
@@ -17,7 +18,7 @@ from lumon.auto_test.config import (
     TestEnvironment,
     WebTarget,
 )
-from lumon.auto_test.diagnostics import Redact, TestRedactor
+from lumon.auto_test.diagnostics import Redact, TestRedactor, redact_diagnostic
 from lumon.auto_test.targets import IosEnvironmentChoice, WebChoice, web_environment
 from lumon.errors import PreflightError
 
@@ -76,10 +77,16 @@ def platform_profiles(settings: AutoTestSettings) -> tuple[PlatformProfile, ...]
 
 
 def planner_platform_context(
-    settings: AutoTestSettings, *, redact: Redact | None = None
+    settings: AutoTestSettings,
+    *,
+    redact: Redact | None = None,
+    redact_username: Redact | None = None,
 ) -> list[dict[str, object]]:
-    """Give the planner account references and notes without credential values."""
-    clean = redact or TestRedactor()
+    """Give the planner target details and account summaries."""
+    clean = redact or TestRedactor.from_settings(settings, {})
+    clean_username = redact_username or TestRedactor.from_settings(
+        settings, {}, include_usernames=False
+    )
     contexts: list[dict[str, object]] = []
     for profile_number, profile in enumerate(platform_profiles(settings), 1):
         default = profile.environments[0]
@@ -98,10 +105,23 @@ def planner_platform_context(
                         "name": clean(env.name),
                         "kind": env.kind,
                         "description": clean(env.description),
-                        "deployed": bool(env.app_url) and profile.platform == "web",
+                        "deployed": bool(env.app_url)
+                        and not env.startup_command
+                        and profile.platform == "web",
+                        "app_url": redact_diagnostic(env.app_url, clean),
+                        "has_startup_command": bool(env.startup_command)
+                        and profile.platform == "web",
                         "has_custom_build": bool(env.build_command) and profile.platform == "ios",
                         "login_accounts": [
-                            {"id": reference, "note": clean(account.note)}
+                            {
+                                "id": reference,
+                                "note": clean(account.note),
+                                **(
+                                    {"username": clean_username(account.username)}
+                                    if isinstance(account, SavedLoginProfile)
+                                    else {}
+                                ),
+                            }
                             for reference, account in _account_pool(
                                 profile_number, environment_number, env
                             ).items()
@@ -178,6 +198,8 @@ def _login_setup(
             f"The case's login account is unavailable for this {platform} environment."
         )
     if not has_login_steps:
+        if isinstance(account, SavedLoginProfile):
+            return setup, {}
         raise PreflightError(
             f"The {platform} test target needs login steps to use a saved account."
         )
@@ -192,13 +214,25 @@ def _login_setup(
     }
 
 
-def platform_login_setup(
+@dataclass(frozen=True, slots=True)
+class PlatformLogin:
+    setup: tuple[TargetSetup, ...]
+    credentials: dict[str, str] = field(repr=False)
+    accounts: tuple[tuple[str, SavedLoginProfile], ...] = field(repr=False)
+    reference: str | None
+
+    @property
+    def has_password(self) -> bool:
+        return any(account.password is not None for _, account in self.accounts)
+
+
+def platform_login(
     settings: AutoTestSettings,
     platform: Platform,
     selection: tuple[str, PlatformEnvironment] | None,
     setup: tuple[TargetSetup, ...],
     reference: str | None,
-) -> tuple[tuple[TargetSetup, ...], dict[str, str]]:
+) -> PlatformLogin:
     pool: dict[str, LoginProfile] = {}
     for profile_number, profile in enumerate(platform_profiles(settings), 1):
         if profile.platform != platform:
@@ -206,7 +240,13 @@ def platform_login_setup(
         for environment_number, environment in enumerate(profile.environments, 1):
             if selection == (profile.name, environment):
                 pool = _account_pool(profile_number, environment_number, environment)
-    return _login_setup(setup, pool, reference, "Web" if platform == "web" else "iOS")
+    steps, credentials = _login_setup(setup, pool, reference, "Web" if platform == "web" else "iOS")
+    if reference is None:
+        return PlatformLogin(steps, credentials, (), None)
+    accounts = tuple(
+        (key, account) for key, account in pool.items() if isinstance(account, SavedLoginProfile)
+    )
+    return PlatformLogin(steps, credentials, accounts, reference)
 
 
 def _bind_login_steps(
