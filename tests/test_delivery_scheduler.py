@@ -18,7 +18,7 @@ from lumon.agents.agent.model import (
 from lumon.agents.agent.runner import AgentEventCallback, ProgressCallback
 from lumon.cli.app import main
 from lumon.delivery.model import DeliveryRun, DeliveryState
-from lumon.delivery.scheduler import launchd_timing
+from lumon.delivery.scheduler import launchd_path, launchd_timing
 from lumon.delivery.service import DeliveryService
 from lumon.delivery.store import DeliveryRunStore
 from lumon.errors import AgentRuntimeError, InvalidInputError, PreflightError
@@ -295,6 +295,18 @@ def test_poll_requires_a_durable_story_outcome(
         assert main(["delivery", "poll", "--workspace", str(workspace), "--json"]) == 0
         assert '"status": "idle"' in capsys.readouterr().out
         assert service.run_store.list_polls(workspace)[0].state == "idle"
+
+
+def test_launchd_path_keeps_current_order_and_adds_missing_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", "/custom/bin:/usr/bin:/custom/bin:/opt/homebrew/bin")
+
+    assert launchd_path() == (
+        f"/custom/bin:/usr/bin:/opt/homebrew/bin:{tmp_path}/.local/bin:"
+        "/usr/local/bin:/bin:/usr/sbin:/sbin"
+    )
 
 
 def test_schedule_expression_supports_interval_and_weekdays() -> None:

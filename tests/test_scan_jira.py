@@ -1,4 +1,4 @@
-"""Verify Auto Scan publication against a fake TWG transport."""
+"""Verify TWG discovery and Auto Scan Jira publication."""
 
 from __future__ import annotations
 
@@ -11,8 +11,10 @@ from pathlib import Path
 
 import pytest
 
+from lumon.auto_test.jira import TestJira as AutoTestJira
 from lumon.scan.jira import ScanJiraPublisher
 from lumon.scan.model import JiraBugDraft, ScanFinding, ScanJiraResult, ScanRun
+from lumon.tools.twg_jira import resolve_twg_binary, run_twg_jira, verify_jira_connection
 from lumon.workspace.repository_worktree import PreparedWorktree
 from lumon.workspace.settings import JiraSettings
 
@@ -56,6 +58,76 @@ def _fields() -> dict[str, object]:
             {"key": _SPRINT_FIELD, "schema": {"custom": _SPRINT_SCHEMA}, "operations": ["set"]},
         ],
     }
+
+
+@pytest.fixture
+def local_twg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    executable = tmp_path / ".local" / "bin" / "twg"
+    executable.parent.mkdir(parents=True)
+    executable.write_text(
+        """#!/bin/sh
+case "$2 $3" in
+    'space get') printf '%s' '{"data":[{"key":"TEST"}]}' ;;
+    'board query') printf '%s' '{"data":{"boards":[],"startAt":0,"isLast":true}}' ;;
+    'workitem get') printf '%s' '{"data":[{"key":"TEST-1","status":{"name":"Ready"}}]}' ;;
+    *) exit 1 ;;
+esac
+""",
+        encoding="utf-8",
+    )
+    executable.chmod(0o700)
+    return executable
+
+
+def test_resolve_twg_binary_uses_local_install_and_preserves_explicit_path(local_twg: Path) -> None:
+    assert resolve_twg_binary() == str(local_twg)
+    assert resolve_twg_binary("/custom/bin/twg") == "/custom/bin/twg"
+
+
+@pytest.mark.usefixtures("local_twg")
+def test_run_twg_jira_uses_the_subprocess_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path_bin = tmp_path / "path-bin"
+    path_bin.mkdir()
+    path_twg = path_bin / "twg"
+    path_twg.write_text("#!/bin/sh\nprintf '%s' 'TWG on PATH'\n", encoding="utf-8")
+    path_twg.chmod(0o700)
+
+    arguments = ("twg", "space", "get", _JIRA.project)
+    assert asyncio.run(
+        run_twg_jira(*arguments, site=_JIRA.site, environment={"PATH": str(path_bin)})
+    ) == (0, b"TWG on PATH")
+
+    monkeypatch.setenv("PATH", str(path_bin))
+    assert asyncio.run(
+        run_twg_jira(*arguments, site=_JIRA.site, environment={"PATH": "/usr/bin:/bin"})
+    ) == (0, b'{"data":[{"key":"TEST"}]}')
+
+
+@pytest.mark.usefixtures("local_twg")
+def test_verify_jira_connection_uses_local_twg_with_minimal_path() -> None:
+    assert asyncio.run(verify_jira_connection(_JIRA)).success
+
+
+@pytest.mark.usefixtures("local_twg")
+def test_auto_scan_reads_jira_using_local_twg_with_minimal_path() -> None:
+    records: list[ScanJiraResult] = []
+    asyncio.run(
+        ScanJiraPublisher(_JIRA, None).publish(
+            _run(), {}, record=records.append, check_stop=lambda: None
+        )
+    )
+    assert len(records) == 1
+    assert records[0].status == "failed"
+    assert records[0].detail == "Jira returned 0 active sprints. Auto Scan needs exactly one."
+
+
+@pytest.mark.usefixtures("local_twg")
+def test_auto_test_reads_jira_using_local_twg_with_minimal_path() -> None:
+    assert asyncio.run(AutoTestJira(_JIRA.site).issue_status("TEST-1")) == "Ready"
 
 
 class _Twg:

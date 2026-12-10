@@ -21,6 +21,7 @@ from lumon.auto_test.store import RunStore
 from lumon.errors import PreflightError
 from lumon.tools.jira_delivery import split_jql
 from lumon.tools.safety import sanitize_output
+from lumon.tools.twg_jira import resolve_twg_binary
 
 _OBJECT_ID = re.compile(r"^[a-zA-Z0-9:/_.-]{1,240}$")
 _AUTH_ERRORS = {"AUTH_INVALID", "AUTH_REQUIRED", "AUTH_MISSING", "AUTH_EXPIRED"}
@@ -239,8 +240,9 @@ class TestJira:
         process: asyncio.subprocess.Process | None = None
         try:
             async with asyncio.timeout(timeout):
+                executable = resolve_twg_binary(self.binary)
                 process = await asyncio.create_subprocess_exec(
-                    self.binary,
+                    executable,
                     "jira",
                     "workitem",
                     *arguments,

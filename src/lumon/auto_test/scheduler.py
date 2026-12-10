@@ -11,7 +11,7 @@ from pathlib import Path
 from uuid import UUID
 
 from lumon.auto_test.config import AutoTestSettings
-from lumon.delivery.scheduler import launchd_timing
+from lumon.delivery.scheduler import launchd_path, launchd_timing
 from lumon.errors import PreflightError
 
 
@@ -45,7 +45,7 @@ class AutoTestScheduler:
             ],
             "WorkingDirectory": str(workspace),
             "EnvironmentVariables": {
-                "PATH": os.environ.get("PATH", os.defpath),
+                "PATH": launchd_path(),
                 "LUMON_HOME": str(self.state_root),
             },
             "StandardOutPath": str(logs / f"test-{workspace_id}.log"),

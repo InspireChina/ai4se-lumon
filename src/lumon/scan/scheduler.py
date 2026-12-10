@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Protocol
 from uuid import UUID
 
-from lumon.delivery.scheduler import launchd_timing
+from lumon.delivery.scheduler import launchd_path, launchd_timing
 from lumon.errors import PreflightError
 from lumon.workspace.registry import UserStateLayout
 from lumon.workspace.settings import AutoScanSettings, validate_schedule_expression
@@ -98,7 +98,7 @@ def _plist_bytes(
         "WorkingDirectory": str(workspace),
         "EnvironmentVariables": {
             "HOME": str(Path.home()),
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
+            "PATH": launchd_path(),
             "LUMON_HOME": str(state_root),
         },
         "StandardOutPath": str(log_dir / f"scan-{workspace_id}.log"),

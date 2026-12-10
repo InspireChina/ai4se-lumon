@@ -44,6 +44,8 @@ def test_scheduler_installs_private_plist_for_the_exact_flow(
         calls.append(arguments)
         return SimpleNamespace(returncode=0, stderr="")
 
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
     monkeypatch.setattr(
         scheduler_module,
         "sys",
@@ -68,6 +70,9 @@ def test_scheduler_installs_private_plist_for_the_exact_flow(
     assert payload["StartCalendarInterval"] == [
         {"Hour": 8, "Minute": 0, "Weekday": day} for day in range(1, 6)
     ]
+    assert payload["EnvironmentVariables"]["PATH"] == (
+        f"/usr/bin:/bin:/usr/sbin:/sbin:{tmp_path}/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+    )
     assert stat.S_IMODE(plist_path.stat().st_mode) == 0o600
     assert stat.S_IMODE(launch_agents.stat().st_mode) == 0o700
     assert [call[0] for call in calls] == ["launchctl", "launchctl"]

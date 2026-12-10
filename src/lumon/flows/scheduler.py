@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Protocol
 from uuid import UUID
 
-from lumon.delivery.scheduler import launchd_timing
+from lumon.delivery.scheduler import launchd_path, launchd_timing
 from lumon.errors import PreflightError
 from lumon.flows.catalog import FlowCatalog
 from lumon.workspace.registry import UserStateLayout
@@ -167,7 +167,7 @@ class LaunchdFlowScheduler:
                 "WorkingDirectory": str(workspace),
                 "EnvironmentVariables": {
                     "HOME": str(Path.home()),
-                    "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
+                    "PATH": launchd_path(),
                     "LUMON_HOME": str(self.state_root),
                 },
                 "StandardOutPath": str(log_dir / f"flow-{workspace_id}-{flow_id}.log"),

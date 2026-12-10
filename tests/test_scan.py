@@ -6,6 +6,7 @@ import asyncio
 import fcntl
 import json
 import os
+import plistlib
 import select
 import subprocess
 import sys
@@ -16,8 +17,9 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 from typing import cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -34,6 +36,7 @@ from lumon.scan.jira import ScanJiraPublisher
 from lumon.scan.model import IssueReviewStatus, ScanFinding, ScanJiraResult, ScanRun, ScanState
 from lumon.scan.notification import build_scan_card
 from lumon.scan.report import ReportResult, write_report
+from lumon.scan.scheduler import LaunchdScanScheduler
 from lumon.scan.service import ScanRepositories, ScanService
 from lumon.scan.store import ScanRunStore
 from lumon.skills.installer import SkillInstaller
@@ -53,6 +56,30 @@ from lumon.workspace.settings import (
     WorkspaceSettings,
     WorkspaceSettingsStore,
 )
+
+
+def test_scan_launch_agent_adds_tool_directories_to_minimal_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def skip_launchctl(*_arguments: object, **_options: object) -> None:
+        pass
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+    monkeypatch.setattr(
+        "lumon.scan.scheduler.sys", SimpleNamespace(platform="darwin", executable=sys.executable)
+    )
+    monkeypatch.setattr("lumon.scan.scheduler._launchctl", skip_launchctl)
+    scheduler = LaunchdScanScheduler(tmp_path / "state")
+    workspace_id = uuid4()
+
+    scheduler.apply(tmp_path / "workspace", workspace_id, AutoScanSettings(enabled=True))
+
+    payload = plistlib.loads(scheduler.plist_path(workspace_id).read_bytes())
+    assert payload["EnvironmentVariables"]["PATH"] == (
+        f"/usr/bin:/bin:/usr/sbin:/sbin:{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+    )
 
 
 class _FakeRunner:

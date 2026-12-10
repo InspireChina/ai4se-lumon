@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -33,6 +35,27 @@ class _ProjectReply(BaseModel):
     error: _Error | None = None
     errors: list[object] = Field(default_factory=list[object])
     ok: bool | None = None
+
+
+def resolve_twg_binary(binary: str = "twg", *, environment: Mapping[str, str] | None = None) -> str:
+    """Find TWG on PATH or in a standard installation directory."""
+
+    if binary != "twg":
+        return binary
+
+    search_path = environment.get("PATH", os.defpath) if environment is not None else None
+    located = shutil.which("twg", path=search_path)
+    if located:
+        return located
+
+    for candidate in (
+        Path.home() / ".local" / "bin" / "twg",
+        Path("/opt/homebrew/bin/twg"),
+        Path("/usr/local/bin/twg"),
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return binary
 
 
 async def verify_jira_connection(settings: JiraSettings) -> JiraConnectionResult:
@@ -84,8 +107,9 @@ async def run_twg_jira(
     site: str,
     environment: Mapping[str, str] | None = None,
 ) -> tuple[int, bytes]:
+    executable = resolve_twg_binary(binary, environment=environment)
     process = await asyncio.create_subprocess_exec(
-        binary,
+        executable,
         "jira",
         namespace,
         *arguments,

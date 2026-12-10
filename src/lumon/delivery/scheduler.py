@@ -128,6 +128,23 @@ class LaunchdDeliveryScheduler:
         return Path.home() / "Library" / "LaunchAgents" / f"com.lumon.delivery.{workspace_id}.plist"
 
 
+def launchd_path() -> str:
+    """Keep the current PATH order and add the standard tool directories."""
+
+    current = os.environ.get("PATH", "").split(os.pathsep)
+    fallback = (
+        str(Path.home() / ".local" / "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    )
+    directories = [directory for directory in (*current, *fallback) if directory]
+    return os.pathsep.join(dict.fromkeys(directories))
+
+
 def launchd_timing(
     expression: str,
     *,
@@ -199,7 +216,7 @@ def _plist_bytes(
         raise PreflightError(f"Unable to prepare Auto Delivery logs: {log_dir}") from exc
     environment = {
         "HOME": str(Path.home()),
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
+        "PATH": launchd_path(),
         "LUMON_HOME": str(state_root),
     }
     payload: dict[str, object] = {
