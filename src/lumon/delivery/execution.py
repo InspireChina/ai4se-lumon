@@ -35,6 +35,7 @@ from lumon.tools.jira_delivery import (
     JiraDeliveryTrigger,
     scope_delivery_query,
 )
+from lumon.usage import record_usage
 from lumon.workspace.config import load_workspace_config
 from lumon.workspace.registry import UserStateLayout, WorkspaceRegistry
 from lumon.workspace.settings import AutoDeliverySettings, WorkspaceSettingsStore
@@ -342,34 +343,44 @@ async def _execute_poll(
         )
 
     runner = runner_factory(config)
-    if resume_run is not None and resume_run.agent_session_id:
-        result = await runner.run(
-            workspace,
-            prompt,
-            agent_session_id=resume_run.agent_session_id,
-            on_progress=observe_progress,
-            on_event=observe_event,
-        )
-        if result.error_code == AgentErrorCode.SESSION_UNAVAILABLE:
-            current = service.run_store.load(workspace, resume_run.run_id)
-            service.run_store.save(workspace, replace(current, agent_session_id=None))
-            service.run_store.record_activity(
+    with record_usage(
+        state_layout.root,
+        workspace_id,
+        "auto-delivery",
+        run_id=poll.run_id,
+        issue_key=candidate.key,
+        model=config.agent_model,
+        effort=config.agent_reasoning_effort,
+    ) as usage:
+        if resume_run is not None and resume_run.agent_session_id:
+            result = await runner.run(
                 workspace,
-                current.run_id,
-                DeliveryActivity(
-                    datetime.now(UTC),
-                    current.phase,
-                    "Saved Agent session unavailable; continuing in a new session "
-                    "from the checkpoint.",
-                ),
+                prompt,
+                agent_session_id=resume_run.agent_session_id,
+                on_progress=observe_progress,
+                on_event=observe_event,
             )
+            if result.error_code == AgentErrorCode.SESSION_UNAVAILABLE:
+                current = service.run_store.load(workspace, resume_run.run_id)
+                service.run_store.save(workspace, replace(current, agent_session_id=None))
+                service.run_store.record_activity(
+                    workspace,
+                    current.run_id,
+                    DeliveryActivity(
+                        datetime.now(UTC),
+                        current.phase,
+                        "Saved Agent session unavailable; continuing in a new session "
+                        "from the checkpoint.",
+                    ),
+                )
+                result = await runner.run(
+                    workspace, prompt, on_progress=observe_progress, on_event=observe_event
+                )
+        else:
             result = await runner.run(
                 workspace, prompt, on_progress=observe_progress, on_event=observe_event
             )
-    else:
-        result = await runner.run(
-            workspace, prompt, on_progress=observe_progress, on_event=observe_event
-        )
+        usage.status = result.status
     if result.agent_session_id:
         for run in service.run_store.list(workspace):
             if run.poll_id == poll.run_id:

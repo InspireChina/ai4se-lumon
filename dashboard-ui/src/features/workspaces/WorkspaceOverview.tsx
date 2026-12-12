@@ -1,6 +1,7 @@
 import { ArrowUpRight, Bot, CheckCircle2, Clock3, FolderGit2, GitBranch, HardDrive, Puzzle, RefreshCw, Rocket, ScanSearch } from "lucide-react";
 import { useI18n } from "../../shared/i18n";
 import type { AgentSettings, View, WorkspaceSettings, WorkspaceOverview as WorkspaceOverviewData } from "../../shared/types";
+import { UsagePanel } from "../usage/UsagePanel";
 import { WorkspaceMap } from "./WorkspaceMap";
 import { VisualEnvironmentPanel } from "./VisualEnvironmentPanel";
 
@@ -44,6 +45,8 @@ export function WorkspaceOverview({
       </div>
 
       <WorkspaceMap overview={overview} settings={settings} agentSettings={agentSettings} onNavigate={onNavigate} onOpenWorkflow={onOpenWorkflow} />
+
+      <UsagePanel key={"usage-" + overview.workspace_id} workspaceId={overview.workspace_id} refreshToken={overview} />
 
       <VisualEnvironmentPanel key={overview.workspace_id} workspaceId={overview.workspace_id} refreshToken={overview} />
 

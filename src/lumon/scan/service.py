@@ -32,6 +32,7 @@ from lumon.scan.report import write_report
 from lumon.scan.store import ScanRunStore
 from lumon.tools.feishu_webhook import FeishuWebhookSender
 from lumon.tools.safety import sanitize_output
+from lumon.usage import record_usage
 from lumon.workspace.config import load_workspace_config
 from lumon.workspace.model import RepositoryRecord
 from lumon.workspace.registry import UserStateLayout, WorkspaceRegistry
@@ -287,7 +288,16 @@ class ScanService:
             ),
         )
         runner = self.runner or create_agent_runner(context_builder.config)
-        result = asyncio.run(self._run_agent(runner, workspace, prompt, run.run_id))
+        with record_usage(
+            self.state_root,
+            context.workspace_id,
+            "auto-scan",
+            run_id=run.run_id,
+            model=context_builder.config.agent_model,
+            effort=context_builder.config.agent_reasoning_effort,
+        ) as usage:
+            result = asyncio.run(self._run_agent(runner, workspace, prompt, run.run_id))
+            usage.status = result.status
         if result.status != "succeeded":
             detail = sanitize_output(
                 result.failure_diagnostic or "The Auto Scan Agent did not complete."

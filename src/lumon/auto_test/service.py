@@ -92,6 +92,7 @@ from lumon.auto_test.web_mock import WebMock
 from lumon.auto_test.workbook import export_workbook
 from lumon.errors import LumonError, PreflightError, WorkspaceNotFoundError
 from lumon.tools.safety import sanitize_output
+from lumon.usage import record_usage
 from lumon.workspace.registry import WorkspaceRegistry
 from lumon.workspace.settings import WorkspaceSettingsStore
 
@@ -314,7 +315,17 @@ class AutoTestService:
                 phase="planning",
                 jira=run.jira.model_copy(update={"qa_claim_status": "confirmed"}),
             )
-            run = await self._run(run, store, workspace, issue, settings, codex)
+            with record_usage(
+                self.registry.layout.root,
+                workspace_id,
+                "auto-test",
+                run_id=str(run.run_id),
+                issue_key=issue.key,
+                model=agent.agent_model,
+                effort=agent.agent_reasoning_effort,
+            ) as usage:
+                run = await self._run(run, store, workspace, issue, settings, codex)
+                usage.status = run.status
         if run.status == "blocked" or (
             run.status == "completed" and (not pilot or run.has_blockers)
         ):

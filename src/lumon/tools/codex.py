@@ -17,7 +17,9 @@ from pathlib import Path
 from typing import Literal, cast
 
 from lumon.errors import LumonError
+from lumon.tools.codex_usage import cli_usage
 from lumon.tools.safety import sanitize_command, sanitize_output
+from lumon.usage import Turn, start_turn
 
 CodexEventKind = Literal[
     "session",
@@ -263,8 +265,9 @@ class CodexTool:
             events: list[CodexEvent] = []
             final_text: str | None = None
             pending_failure: CodexEvent | None = None
+            usage = start_turn()
             async for raw_line in process.stdout:
-                event = parse_codex_line(raw_line)
+                event = parse_codex_line(raw_line, usage=usage)
                 if event is None:
                     continue
                 events.append(event)
@@ -409,7 +412,7 @@ def _diagnostic_text(text: str | None) -> str | None:
     return safe[: _CODEX_DIAGNOSTIC_LIMIT - 1] + "…"
 
 
-def parse_codex_line(raw_line: bytes | str) -> CodexEvent | None:
+def parse_codex_line(raw_line: bytes | str, *, usage: Turn | None = None) -> CodexEvent | None:
     """Parse one Codex JSONL line without exposing arbitrary event payloads."""
 
     try:
@@ -421,6 +424,8 @@ def parse_codex_line(raw_line: bytes | str) -> CodexEvent | None:
 
     payload = cast(dict[str, object], value)
     event_type = str(payload.get("type", ""))
+    if usage is not None:
+        cli_usage(usage, event_type, payload)
     item: object = payload.get("item")
     item_payload = cast(dict[str, object], item) if isinstance(item, dict) else None
     item_type = str(item_payload.get("type", "")) if item_payload is not None else ""

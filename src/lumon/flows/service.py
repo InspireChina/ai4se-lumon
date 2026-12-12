@@ -13,6 +13,7 @@ from lumon.errors import AgentRuntimeError, PreflightError
 from lumon.flows.catalog import FlowCatalog
 from lumon.flows.scheduler import flow_lock
 from lumon.tools.safety import sanitize_output
+from lumon.usage import record_usage
 from lumon.workspace.registry import WorkspaceRegistry
 
 
@@ -50,7 +51,16 @@ class FlowService:
         )
         runner = self.runner or create_agent_runner(config)
         with flow_lock(self.registry.layout.root, workspace_id, flow_id):
-            result = await runner.run(context.path, prompt)
+            with record_usage(
+                self.registry.layout.root,
+                workspace_id,
+                "workflow",
+                flow_id=flow_id,
+                model=config.agent_model,
+                effort=config.agent_reasoning_effort,
+            ) as usage:
+                result = await runner.run(context.path, prompt)
+                usage.status = result.status
         if result.status != "succeeded":
             diagnostic = sanitize_output(result.failure_diagnostic or "Workflow did not complete.")
             raise AgentRuntimeError(diagnostic)
