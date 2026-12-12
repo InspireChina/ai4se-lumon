@@ -1,23 +1,30 @@
 @startuml
-title 自动测试
+title Auto Test
 hide footbox
 participant Lumon
-participant "测试 Agent" as Agent
-participant "测试环境" as QA
+participant "測試 Agent" as Agent
+participant "測試環境" as QA
 
-Lumon -> Agent: 提供需求、验收标准与可用能力
-Agent -> Agent: 研究代码与历史变更，规划正常、异常和回归场景
-loop 每个场景
-  Agent -> QA: 核实入口、角色与测试数据
-  opt 前提不满足
-    Agent -> Agent: 根据证据换方法，必要时用隔离模拟验证界面
+Lumon -> Agent: 提供需求、原始碼與 Capabilities 摘要
+Agent -> Agent: 研究程式碼，依驗收條件規劃情境與資料需求
+loop 每個測試情境
+  Agent -> QA: 確認入口、角色與資料狀態
+  opt 前提不符
+    Agent -> Agent: 查閱 Capabilities，依證據嘗試其他授權途徑
   end
-  Agent -> QA: 操作应用，核对结果并清理测试数据
-  Agent --> Lumon: 提交观察与证据，标明模拟范围
+  alt 真實測試條件具備
+    Agent -> QA: 操作應用，按需核對後端
+  else 僅能使用 Mock
+    Agent -> QA: 隔離驗證介面，標記待複核
+  else 無法安全執行
+    Agent --> Lumon: 回報本案阻塞，繼續其他情境
+  end
+  Lumon -> Lumon: 保存證據，清理本輪建立的臨時資料
 end
-Agent -> Agent: 逐项核对验收标准
-opt 发现可安全验证的遗漏
-  Agent -> QA: 补测新场景并复核证据
+Agent -> Agent: 逐項複核驗收條件
+loop 仍有可補測的缺口
+  Agent -> Lumon: 提出一個唯讀新情境
+  Lumon -> Agent: 校驗通過後補測並再次複核
 end
-Agent --> Lumon: 汇报验证结果与剩余缺口
+Agent --> Lumon: 回報驗收結果與剩餘缺口
 @enduml

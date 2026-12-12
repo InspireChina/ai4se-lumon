@@ -9,10 +9,9 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
-from html import escape
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Literal, cast
+from typing import cast
 
 from lumon.auto_test.config import AutoTestSettings, jira_status_matches
 from lumon.auto_test.jira_reference import MAX_REFERENCE_BYTES, REFERENCE_SUFFIXES, read_reference
@@ -227,13 +226,24 @@ class TestJira:
         self,
         key: str,
         body: str,
-        comment_id: str | None,
         *,
-        body_format: Literal["markdown", "html"] = "markdown",
+        comment_id: str | None = None,
+        parent_id: str | None = None,
     ) -> None:
+        if parent_id is not None and comment_id is not None:
+            raise JiraError("A Jira reply cannot edit an existing comment.")
         command = ("update", "--id", comment_id) if comment_id else ("create",)
+        reply = ("--parent-id", parent_id) if parent_id else ()
         await self._call(
-            "comment", *command, "--issue-id", key, "--body-format", body_format, "--body", body
+            "comment",
+            *command,
+            "--issue-id",
+            key,
+            *reply,
+            "--body-format",
+            "markdown",
+            "--body",
+            body,
         )
 
     async def _call(self, *arguments: str, timeout: float = 30) -> dict[str, object]:
@@ -469,79 +479,99 @@ class JiraPublisher:
         body = comment_body(run, marker)
         comments = await self.gateway.comments(run.issue_key)
         existing, matched = self._read_comment(run, marker, body, comments)
-        if existing is not None:
-            _verify_blocker_prefix(run, marker, existing, comments)
         if not matched:
-            same_run = existing is not None
-            blocked = run.has_blockers
-            previous_text = ""
-            target = next((item for item in comments if str(item.get("id")) == existing), None)
-            if blocked and target is None:
-                target = _latest_blocker(comments, self.store.list(), run)
-                existing = _matching_id([target]) if target is not None else None
-            body_format: Literal["markdown", "html"] = "markdown"
-            outgoing = body
-            if blocked and target is not None:
-                refreshed = await self.gateway.comments(run.issue_key)
-                current = next(
-                    (item for item in refreshed if str(item.get("id")) == existing), None
-                )
-                if current is None or current.get("body") != target.get("body"):
-                    raise JiraError("The Jira blocker comment changed. Retry publication.")
-                if not same_run:
-                    latest = _latest_blocker(refreshed, self.store.list(), run)
-                    if latest is None or _matching_id([latest]) != existing:
-                        raise JiraError("A newer Jira blocker comment appeared. Retry publication.")
-                previous_text = " ".join(_text(target.get("body")).split())
-                body_format = "html"
-                outgoing = _append_blocker(target.get("body"), body)
-            elif blocked and existing is None:
-                outgoing = f"## {_BLOCKER_MARKER}\n\n{body}"
             self._require_first_write(run, "comment")
-            old_receipt = run.jira
-            changes: dict[str, object] = {
-                "uncertain_writes": (*run.jira.uncertain_writes, "comment")
-            }
-            if previous_text:
-                changes["blocker_comment_id"] = existing
-                changes["blocker_previous_sha256"] = sha256(previous_text.encode()).hexdigest()
-            run = self._save(run, **changes)
-            try:
-                await self.gateway.write_comment(
-                    run.issue_key, outgoing, existing, body_format=body_format
-                )
-            except JiraError as exc:
-                if exc.rejected:
-                    self._save(
-                        run,
-                        uncertain_writes=tuple(
-                            item for item in run.jira.uncertain_writes if item != "comment"
-                        ),
-                        blocker_comment_id=old_receipt.blocker_comment_id,
-                        blocker_previous_sha256=old_receipt.blocker_previous_sha256,
-                    )
-                raise
+            parent_id = None
+            outgoing = body
+            if run.has_blockers:
+                parent_id = await self._blocker_parent(run, comments, existing)
+                existing = None
+                if parent_id is None:
+                    outgoing = f"## {_BLOCKER_MARKER}\n\n{body}"
+            run = await self._write_comment(run, outgoing, existing, parent_id)
             comments = await self.gateway.comments(run.issue_key)
             existing, matched = self._read_comment(run, marker, body, comments)
         if existing is None or not matched:
             raise JiraError("The Auto Test comment could not be verified in Jira.")
-        _verify_blocker_prefix(run, marker, existing, comments)
         return self._save(
             run,
             comment_id=existing,
             uncertain_writes=tuple(item for item in run.jira.uncertain_writes if item != "comment"),
         )
 
+    async def _blocker_parent(
+        self, run: TestRun, comments: list[dict[str, object]], existing: str | None
+    ) -> str | None:
+        if existing is None:
+            target = _latest_blocker(comments, self.store.list(), run)
+        else:
+            target = next(item for item in comments if str(item.get("id")) == existing)
+        if target is None:
+            return None
+
+        identifier = _matching_id([target])
+        parent = _thread_root(target, comments)
+        refreshed = await self.gateway.comments(run.issue_key)
+        current = [item for item in refreshed if str(item.get("id")) == identifier]
+        if len(current) != 1 or current[0].get("body") != target.get("body"):
+            raise JiraError("The Jira blocker comment changed. Retry publication.")
+        if _thread_root(current[0], refreshed) != parent:
+            raise JiraError("The Jira blocker thread changed. Retry publication.")
+        if existing is None:
+            latest = _latest_blocker(refreshed, self.store.list(), run)
+            if latest is None or _matching_id([latest]) != identifier:
+                raise JiraError("A newer Jira blocker comment appeared. Retry publication.")
+        return parent
+
+    async def _write_comment(
+        self, run: TestRun, body: str, comment_id: str | None, parent_id: str | None
+    ) -> TestRun:
+        # Persist the intended thread before writing. An ambiguous response must be
+        # resolved by reading back the exact revision and parent, never by posting again.
+        pending = self._save(
+            run,
+            uncertain_writes=(*run.jira.uncertain_writes, "comment"),
+            comment_id=comment_id,
+            blocker_comment_id=parent_id,
+            blocker_previous_sha256=None,
+        )
+        try:
+            await self.gateway.write_comment(
+                run.issue_key, body, comment_id=comment_id, parent_id=parent_id
+            )
+        except JiraError as exc:
+            if exc.rejected:
+                self.store.save(run)
+            raise
+        return pending
+
     @staticmethod
     def _read_comment(
         run: TestRun, marker: str, body: str, comments: list[dict[str, object]]
     ) -> tuple[str | None, bool]:
+        # Jira renders Markdown as ADF. A blocker can have several immutable revisions.
+        revision = body.splitlines()[-1]
         matches = [item for item in comments if marker in _text(item.get("body"))]
+        if run.has_blockers:
+            current = [item for item in matches if revision in _text(item.get("body"))]
+            if current:
+                matches = current
+            elif run.jira.comment_id:
+                matches = [item for item in matches if str(item.get("id")) == run.jira.comment_id]
         comment_id = _matching_id(matches)
         if run.jira.comment_id is not None and comment_id != run.jira.comment_id:
             raise JiraError("The previously published Jira comment could not be verified.")
-        # Jira renders Markdown as ADF. Compare a version marker that survives rendering.
-        return comment_id, bool(matches and body.splitlines()[-1] in _text(matches[0].get("body")))
+        if comment_id is None:
+            return None, False
+        if run.jira.blocker_previous_sha256:
+            # Legacy receipts identify an in-place append. Only verify it.
+            _verify_blocker_prefix(run, marker, comment_id, comments)
+        elif run.has_blockers:
+            parent = matches[0].get("parentId")
+            actual_parent = str(parent) if parent is not None else None
+            if actual_parent != run.jira.blocker_comment_id or actual_parent == comment_id:
+                raise JiraError("The Jira blocker reply could not be verified in its thread.")
+        return comment_id, revision in _text(matches[0].get("body"))
 
     def _clear_intent(self, run: TestRun, item: str) -> None:
         self._save(
@@ -642,130 +672,21 @@ def _is_blocker_text(text: str) -> bool:
     )
 
 
-def _append_blocker(previous: object, body: str) -> str:
-    return f"{_comment_html(previous)}<hr>{_result_html(body)}"
-
-
-def _comment_html(value: object) -> str:
-    if isinstance(value, str):
-        return f"<p>{escape(value).replace(chr(10), '<br>')}</p>"
-    node = _object(value)
-    kind = node.get("type")
-    if not isinstance(kind, str):
-        raise JiraError("The existing Jira blocker comment cannot be preserved.")
-    if kind == "text":
-        if set(node) - {"type", "text", "marks"}:
-            raise JiraError("The existing Jira blocker text cannot be preserved.")
-        text = node.get("text")
-        if not isinstance(text, str):
-            raise JiraError("The existing Jira blocker comment cannot be preserved.")
-        return _marked_text(text, node.get("marks", []))
-    if kind == "mention":
-        attrs = _object(node.get("attrs"))
-        identifier, label = attrs.get("id"), attrs.get("text")
-        if (
-            set(node) != {"type", "attrs"}
-            or set(attrs) != {"id", "text"}
-            or not isinstance(identifier, str)
-            or not isinstance(label, str)
-        ):
-            raise JiraError("The existing Jira blocker mention cannot be preserved.")
-        return (
-            f'<span data-type="mention" data-user-id="{escape(identifier, quote=True)}">'
-            f"{escape(label)}</span>"
-        )
-    if kind == "hardBreak":
-        if set(node) != {"type"}:
-            raise JiraError("The existing Jira blocker break cannot be preserved.")
-        return "<br>"
-    if kind == "rule":
-        if set(node) != {"type"}:
-            raise JiraError("The existing Jira blocker separator cannot be preserved.")
-        return "<hr>"
-    children = node.get("content", [])
-    if not isinstance(children, list):
-        raise JiraError("The existing Jira blocker comment cannot be preserved.")
-    inner = "".join(_comment_html(child) for child in cast(list[object], children))
-    if kind == "doc":
-        if set(node) - {"type", "version", "content"} or node.get("version") != 1:
-            raise JiraError("The existing Jira blocker document cannot be preserved.")
-        return inner
-    if set(node) - {"type", "attrs", "content"}:
-        raise JiraError("The existing Jira blocker comment uses unsupported formatting.")
-    tags = {
-        "paragraph": "p",
-        "bulletList": "ul",
-        "orderedList": "ol",
-        "listItem": "li",
-        "blockquote": "blockquote",
-    }
-    if kind == "heading":
-        attrs = _object(node.get("attrs"))
-        level = attrs.get("level")
-        if not isinstance(level, int) or level not in range(1, 7) or set(attrs) != {"level"}:
-            raise JiraError("The existing Jira blocker heading cannot be preserved.")
-        return f"<h{level}>{inner}</h{level}>"
-    if kind == "orderedList" and node.get("attrs"):
-        attrs = _object(node["attrs"])
-        order = attrs.get("order")
-        if set(attrs) != {"order"} or not isinstance(order, int) or order < 1:
-            raise JiraError("The existing Jira blocker list cannot be preserved.")
-        return f'<ol start="{order}">{inner}</ol>'
-    if kind not in tags or node.get("attrs"):
-        raise JiraError("The existing Jira blocker comment uses unsupported formatting.")
-    tag = tags[kind]
-    return f"<{tag}>{inner}</{tag}>"
-
-
-def _marked_text(text: str, raw_marks: object) -> str:
-    if not isinstance(raw_marks, list):
-        raise JiraError("The existing Jira blocker comment cannot be preserved.")
-    rendered = escape(text)
-    tags = {"strong": "strong", "em": "em", "strike": "s", "underline": "u", "code": "code"}
-    for raw_mark in cast(list[object], raw_marks):
-        mark = _object(raw_mark)
-        kind = mark.get("type")
-        if kind == "link":
-            attrs = _object(mark.get("attrs"))
-            href = attrs.get("href")
-            if not isinstance(href, str) or set(attrs) != {"href"}:
-                raise JiraError("The existing Jira blocker link cannot be preserved.")
-            rendered = f'<a href="{escape(href, quote=True)}">{rendered}</a>'
-        elif kind in tags and not mark.get("attrs"):
-            tag = tags[cast(str, kind)]
-            rendered = f"<{tag}>{rendered}</{tag}>"
-        else:
-            raise JiraError("The existing Jira blocker comment uses unsupported formatting.")
-    return rendered
-
-
-def _result_html(body: str) -> str:
-    lines: list[str] = []
-    for line in body.splitlines():
-        if not line:
-            continue
-        if line.startswith("## "):
-            lines.append(f"<h2>{escape(line[3:])}</h2>")
-        else:
-            prefix = "• " if line.startswith("- ") else ""
-            content = line[2:] if prefix else line
-            lines.append(f"<p>{prefix}{_result_inline_html(content)}</p>")
-    return "".join(lines)
-
-
-def _result_inline_html(line: str) -> str:
-    pattern = r"\*\*([^*]+)\*\*|\[([^\]]+)\]\((https://[^\s)]+)\)"
-    parts: list[str] = []
-    start = 0
-    for match in re.finditer(pattern, line):
-        parts.append(escape(line[start : match.start()]))
-        if match.group(1) is not None:
-            parts.append(f"<strong>{escape(match.group(1))}</strong>")
-        else:
-            href = escape(match.group(3), quote=True)
-            parts.append(f'<a href="{href}">{escape(match.group(2))}</a>')
-        start = match.end()
-    return "".join((*parts, escape(line[start:])))
+def _thread_root(target: dict[str, object], comments: list[dict[str, object]]) -> str:
+    # Keep later retries alongside earlier replies, including replies to legacy blockers.
+    seen: set[str] = set()
+    while True:
+        identifier = _matching_id([target])
+        if identifier is None or identifier in seen:
+            raise JiraError("The Jira blocker thread is invalid.")
+        parent = target.get("parentId")
+        if parent is None:
+            return identifier
+        seen.add(identifier)
+        candidates = [item for item in comments if str(item.get("id")) == str(parent)]
+        if len(candidates) != 1:
+            raise JiraError("The Jira blocker parent could not be verified.")
+        target = candidates[0]
 
 
 def _artifact_lines(run: TestRun) -> list[str]:

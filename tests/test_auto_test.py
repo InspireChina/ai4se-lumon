@@ -19,7 +19,7 @@ from collections.abc import AsyncGenerator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from html.parser import HTMLParser
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from textwrap import dedent
@@ -139,15 +139,6 @@ _PNG = base64.b64decode(
 )
 
 
-class _CommentText(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__()
-        self.parts: list[str] = []
-
-    def handle_data(self, data: str) -> None:
-        self.parts.append(data)
-
-
 class FakeJira(Jira):
     def __init__(self) -> None:
         super().__init__(_JIRA)
@@ -157,6 +148,7 @@ class FakeJira(Jira):
         self.posts: dict[str, str] = {}
         self.rich_bodies: dict[str, dict[str, object]] = {}
         self.comment_writes: list[str] = []
+        self.parents: dict[str, str | int | None] = {}
         self.uploads: list[str] = []
         self.upload_failure: Literal["rejected", "unconfirmed"] | None = None
         self.comment_failure: Literal["rejected", "unconfirmed"] | None = None
@@ -251,6 +243,7 @@ class FakeJira(Jira):
                     {
                         "id": key,
                         "body": self.rich_bodies.get(key, body),
+                        "parentId": self.parents.get(key),
                         "created": "2026-10-12T10:00:00Z",
                     }
                     for key, body in self.posts.items()
@@ -261,13 +254,27 @@ class FakeJira(Jira):
                 "create",
                 "--issue-id",
                 "QADEMO-7",
+                *target,
                 "--body-format",
-                body_format,
+                "markdown",
                 "--body",
                 body,
-            ) if body_format in {"markdown", "html"}:
-                self.comment_writes.append("create")
-                self.posts[str(len(self.posts) + 100)] = body
+            ):
+                parent = None
+                if target:
+                    assert len(target) == 2 and target[0] == "--parent-id"
+                    parent = target[1]
+                    assert parent in self.posts
+                self.comment_writes.append(f"reply:{parent}" if parent else "create")
+                failure = self.comment_failure
+                self.comment_failure = None
+                if failure == "rejected":
+                    raise JiraError("Jira rejected the comment.", rejected=True)
+                identifier = str(max([99, *map(int, self.posts)]) + 1)
+                self.posts[identifier] = body
+                self.parents[identifier] = parent
+                if failure == "unconfirmed":
+                    raise JiraError("Jira did not confirm the comment.")
                 return {}
             case (
                 "comment",
@@ -277,33 +284,13 @@ class FakeJira(Jira):
                 "--issue-id",
                 "QADEMO-7",
                 "--body-format",
-                body_format,
+                "markdown",
                 "--body",
                 body,
-            ) if body_format in {"markdown", "html"}:
+            ):
                 self.comment_writes.append(comment_id)
-                failure = self.comment_failure
-                self.comment_failure = None
-                if failure == "rejected":
-                    raise JiraError("Jira rejected the comment update.", rejected=True)
                 self.posts[comment_id] = body
-                if body_format == "html":
-                    parser = _CommentText()
-                    parser.feed(body)
-                    self.rich_bodies[comment_id] = {
-                        "type": "doc",
-                        "version": 1,
-                        "content": [
-                            {
-                                "type": "paragraph",
-                                "content": [{"type": "text", "text": " ".join(parser.parts)}],
-                            }
-                        ],
-                    }
-                else:
-                    self.rich_bodies.pop(comment_id, None)
-                if failure == "unconfirmed":
-                    raise JiraError("Jira did not confirm the comment update.")
+                self.rich_bodies.pop(comment_id, None)
                 return {}
             case _:
                 raise AssertionError(arguments)
@@ -1902,11 +1889,12 @@ def test_old_question_allows_one_new_run_after_the_issue_matches_jql(
         resumed = await service.poll(workspace_id)
         assert resumed.run_id is not None and resumed.run_id != old_run.run_id
         result = store.load(resumed.run_id)
-        assert result.jira.comment_id == "80"
+        assert result.jira.comment_id == "100" and result.jira.blocker_comment_id == "80"
         assert result.clarification_run_id is None
         assert jira.posts["80"].count(question.question) == 1
-        assert str(result.run_id) in jira.posts["80"]
-        assert jira.comment_writes == ["80"]
+        assert str(result.run_id) not in jira.posts["80"]
+        assert str(result.run_id) in jira.posts["100"]
+        assert jira.comment_writes == ["reply:80"]
         assert store.load(old_run.run_id) == old_run
         assert (await service.poll(workspace_id)).status == "idle"
 
@@ -2186,7 +2174,15 @@ def test_pilot_moves_the_card_and_publishes_a_blocker(
         jira.eligible = [_KEY]
         following = await service.poll(workspace_id)
         assert following.run_id is not None and following.run_id != outcome.run_id
-        assert jira.comment_writes == ["create", "100"]
+        assert jira.comment_writes == ["create", "reply:100"]
+        assert jira.parents["101"] == "100"
+        assert str(following.run_id) not in jira.posts["100"]
+        assert str(following.run_id) in jira.posts["101"]
+        jira.status = "Ready for Test"
+        third = await service.poll(workspace_id, pilot_issue=_KEY)
+        assert third.run_id is not None
+        assert jira.comment_writes == ["create", "reply:100", "reply:100"]
+        assert jira.parents["102"] == "100" and str(third.run_id) in jira.posts["102"]
 
     asyncio.run(run())
 
@@ -2331,7 +2327,7 @@ def _legacy_blocker_document(run_id: UUID, description: str) -> dict[str, object
     }
 
 
-def test_preflight_failure_appends_a_blocker_before_starting(
+def test_preflight_failure_replies_to_a_blocker_without_transition(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2353,13 +2349,14 @@ def test_preflight_failure_appends_a_blocker_before_starting(
         result = service.store(workspace_id).load(outcome.run_id)
         assert result.status == "blocked" and result.jira.qa_claim_status == "none"
         assert jira.status == "Ready for Test" and not jira.transitions
-        assert result.jira.comment_id == "101" and jira.comment_writes == ["101"]
-        assert "The Agent login is unavailable." in jira.posts["101"]
+        assert result.jira.comment_id == "102" and jira.comment_writes == ["reply:101"]
+        assert "The Agent login is unavailable." in jira.posts["102"]
+        assert jira.posts["101"] == "Latest blocker"
 
     asyncio.run(run())
 
 
-def test_blocked_result_appends_to_the_latest_blocker_without_losing_content(
+def test_blocked_result_replies_to_the_latest_blocker_without_editing_it(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2378,14 +2375,16 @@ def test_blocked_result_appends_to_the_latest_blocker_without_losing_content(
         outcome = await service.poll(workspace_id)
         assert outcome.run_id is not None
         result = service.store(workspace_id).load(outcome.run_id)
-        assert result.status == "blocked" and result.jira.comment_id == "101"
-        assert jira.comment_writes == ["101"] and jira.posts["100"] == "Earlier blocker"
-        updated = jira.posts["101"]
-        assert "<strong>Questions blocking Auto Test</strong>" in updated
-        assert '<ol start="1">' in updated and "Existing question &lt;keep&gt;" in updated
-        assert "The QA fixture is unavailable." in updated and str(result.run_id) in updated
+        assert result.status == "blocked" and result.jira.comment_id == "102"
+        assert result.jira.blocker_comment_id == "101" and not result.jira.blocker_previous_sha256
+        assert jira.comment_writes == ["reply:101"] and jira.posts["100"] == "Earlier blocker"
+        assert "Existing question <keep>" in str(jira.rich_bodies["101"])
+        assert jira.posts["101"] == "Latest blocker" and jira.parents["102"] == "101"
+        reply = jira.posts["102"]
+        assert "Existing question" not in reply
+        assert "The QA fixture is unavailable." in reply and str(result.run_id) in reply
         await service.retry_publication(workspace_id, result.run_id)
-        assert jira.comment_writes == ["101"]
+        assert jira.comment_writes == ["reply:101"]
 
     asyncio.run(run())
 
@@ -2422,9 +2421,9 @@ def test_latest_blocker_is_found_across_jira_comment_pages(
         outcome = await service.poll(workspace_id)
         assert outcome.run_id is not None
         result = service.store(workspace_id).load(outcome.run_id)
-        assert result.jira.status == "published" and result.jira.comment_id == "200"
-        assert jira.comment_writes == ["200"] and len(jira.posts) == 51
-        assert "Latest question" in jira.posts["200"]
+        assert result.jira.status == "published" and result.jira.comment_id == "201"
+        assert jira.comment_writes == ["reply:200"] and len(jira.posts) == 52
+        assert jira.posts["200"] == "Latest blocker" and jira.parents["201"] == "200"
         assert jira.posts["100"] == "Earlier blocker"
 
     asyncio.run(run())
@@ -2466,15 +2465,17 @@ def test_latest_other_blocker_is_reused_with_its_mention(
         outcome = await service.poll(workspace_id)
         assert outcome.run_id is not None
         result = service.store(workspace_id).load(outcome.run_id)
-        assert result.jira.status == "published" and result.jira.comment_id == "102"
-        assert jira.comment_writes == ["102"] and jira.posts["101"] == "Earlier Auto Test blocker"
-        assert 'data-type="mention" data-user-id="fixture-account"' in jira.posts["102"]
-        assert "Existing blocker details." in jira.posts["102"]
+        assert result.jira.status == "published" and result.jira.comment_id == "103"
+        assert jira.comment_writes == ["reply:102"] and jira.parents["103"] == "102"
+        assert jira.posts["102"] == "Later blocker"
+        assert "fixture-account" in str(jira.rich_bodies["102"])
+        assert "fixture-account" not in jira.posts["103"]
+        assert "Existing blocker details." not in jira.posts["103"]
 
     asyncio.run(run())
 
 
-def test_unconfirmed_blocker_update_is_reconciled_before_retry(
+def test_unconfirmed_blocker_reply_is_reconciled_before_retry(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2492,37 +2493,29 @@ def test_unconfirmed_blocker_update_is_reconciled_before_retry(
         first = service.store(workspace_id).load(outcome.run_id)
         assert first.jira.status == "failed" and first.jira.uncertain_writes == ("comment",)
         retried = await service.retry_publication(workspace_id, first.run_id)
-        assert retried.jira.status == "published" and retried.jira.comment_id == "101"
-        assert not retried.jira.uncertain_writes and jira.comment_writes == ["101"]
+        assert retried.jira.status == "published" and retried.jira.comment_id == "102"
+        assert not retried.jira.uncertain_writes and jira.comment_writes == ["reply:101"]
 
     asyncio.run(run())
 
 
-def test_missing_previous_blocker_content_stays_unconfirmed_on_retry(
+@pytest.mark.parametrize("reported_parent", [None, "999", "102"])
+def test_misplaced_blocker_reply_stays_unconfirmed_without_reposting(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
     monkeypatch: pytest.MonkeyPatch,
+    reported_parent: str | None,
 ) -> None:
     registry, workspace_id, _, _, _ = workspace
 
-    class DroppingJira(FakeJira):
+    class MisplacedJira(FakeJira):
         async def _call(self, *arguments: str, timeout: float = 30) -> dict[str, object]:
             response = await super()._call(*arguments, timeout=timeout)
-            if arguments[:2] == ("comment", "update"):
-                comment_id = arguments[3]
-                parser = _CommentText()
-                parser.feed(self.posts[comment_id])
-                text = " ".join(parser.parts)
-                text = text[text.rfind("Lumon Auto Test run ") :]
-                self.rich_bodies[comment_id] = {
-                    "type": "doc",
-                    "version": 1,
-                    "content": [{"type": "paragraph", "content": [{"type": "text", "text": text}]}],
-                }
+            if arguments[:2] == ("comment", "create"):
+                self.parents["102"] = reported_parent
             return response
 
-    jira = DroppingJira()
-    jira.posts["101"] = "Latest blocker"
-    jira.rich_bodies["101"] = _legacy_blocker_document(uuid4(), "Existing question")
+    jira = MisplacedJira()
+    jira.posts["101"] = "Blocker: missing fixture"
     service = _service(registry, workspace_id, jira)
     _fixture_builds(monkeypatch, _plan())
 
@@ -2531,16 +2524,19 @@ def test_missing_previous_blocker_content_stays_unconfirmed_on_retry(
         assert outcome.run_id is not None
         first = service.store(workspace_id).load(outcome.run_id)
         assert first.jira.status == "failed" and first.jira.uncertain_writes == ("comment",)
-        assert first.jira.blocker_comment_id == "101" and first.jira.blocker_previous_sha256
-        assert "previous Jira blocker content" in first.jira.detail
-        retried = await service.retry_publication(workspace_id, first.run_id)
-        assert retried.jira.status == "failed" and retried.jira.uncertain_writes == ("comment",)
-        assert jira.comment_writes == ["101"]
+        assert first.jira.blocker_comment_id == "101" and first.jira.comment_id is None
+        assert "reply could not be verified" in first.jira.detail
+        retry = await service.retry_publication(workspace_id, first.run_id)
+        assert retry.jira.status == "failed" and retry.jira.uncertain_writes == ("comment",)
+        jira.parents["102"] = 101
+        confirmed = await service.retry_publication(workspace_id, first.run_id)
+        assert confirmed.jira.status == "published" and confirmed.jira.comment_id == "102"
+        assert jira.comment_writes == ["reply:101"]
 
     asyncio.run(run())
 
 
-def test_rejected_blocker_update_does_not_create_a_replacement(
+def test_rejected_blocker_reply_does_not_create_a_replacement(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2557,48 +2553,126 @@ def test_rejected_blocker_update_does_not_create_a_replacement(
         assert outcome.run_id is not None
         first = service.store(workspace_id).load(outcome.run_id)
         assert first.jira.status == "failed" and not first.jira.uncertain_writes
-        assert jira.posts["101"] == "Latest blocker" and jira.comment_writes == ["101"]
+        assert jira.posts["101"] == "Latest blocker" and jira.comment_writes == ["reply:101"]
         retried = await service.retry_publication(workspace_id, first.run_id)
-        assert retried.jira.status == "published" and retried.jira.comment_id == "101"
-        assert jira.comment_writes == ["101", "101"] and len(jira.posts) == 1
+        assert retried.jira.status == "published" and retried.jira.comment_id == "102"
+        assert jira.comment_writes == ["reply:101", "reply:101"] and len(jira.posts) == 2
 
     asyncio.run(run())
 
 
-def test_changed_result_cannot_hide_missing_earlier_blocker_content(
+@pytest.mark.parametrize("parent_id", ["404", "101"])
+def test_unresolved_blocker_thread_cannot_redirect_to_a_new_comment(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
-    monkeypatch: pytest.MonkeyPatch,
+    parent_id: str,
 ) -> None:
     registry, workspace_id, _, _, _ = workspace
     jira = FakeJira()
-    jira.posts["101"] = "Latest blocker"
-    jira.rich_bodies["101"] = _legacy_blocker_document(uuid4(), "Existing question")
+    jira.posts["101"] = "Blocker: missing fixture"
+    jira.parents["101"] = parent_id
     service = _service(registry, workspace_id, jira)
-    _fixture_builds(monkeypatch, _plan())
+    receipt = RunReceipt(
+        run_id=uuid4(),
+        workspace_id=workspace_id,
+        jira_site=_JIRA,
+        issue_key=_KEY,
+        issue_title="Save draft",
+        status="blocked",
+    )
+    service.store(workspace_id).save(receipt)
+    result = asyncio.run(service.retry_publication(workspace_id, receipt.run_id))
+    assert result.jira.status == "failed" and not result.jira.uncertain_writes
+    assert not jira.comment_writes and jira.posts == {"101": "Blocker: missing fixture"}
+
+
+@pytest.mark.parametrize("status", ["failed", "review"])
+def test_nonblocking_results_do_not_reply_to_old_blockers_or_move_to_block(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    status: Literal["failed", "review"],
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    jira = FakeJira()
+    jira.status = "IN QA"
+    jira.posts["101"] = "Blocker: prior environment issue"
+    service = _service(registry, workspace_id, jira)
+    receipt = RunReceipt(
+        run_id=uuid4(),
+        workspace_id=workspace_id,
+        jira_site=_JIRA,
+        issue_key=_KEY,
+        issue_title="Save draft",
+        status="completed",
+        results=(CaseResult(case_id="TC-001", status=status, detail="Check draft"),),
+        jira=JiraReceipt(qa_claim_status="confirmed"),
+    )
+    service.store(workspace_id).save(receipt)
+    result = asyncio.run(service.retry_publication(workspace_id, receipt.run_id))
+    assert result.jira.status == "published" and not result.jira.block_confirmed
+    assert jira.status == "IN QA" and not jira.transitions
+    assert jira.comment_writes == ["create"] and jira.parents["102"] is None
+
+
+def test_legacy_appended_result_still_verifies_the_original_blocker(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    jira = FakeJira()
+    service = _service(registry, workspace_id, jira)
+    prefix = "Existing blocker"
+    receipt = RunReceipt(
+        run_id=uuid4(),
+        workspace_id=workspace_id,
+        jira_site=_JIRA,
+        issue_key=_KEY,
+        issue_title="Save draft",
+        status="blocked",
+        jira=JiraReceipt(
+            comment_id="101",
+            blocker_comment_id="101",
+            blocker_previous_sha256=sha256(prefix.encode()).hexdigest(),
+        ),
+    )
+    service.store(workspace_id).save(receipt)
+    jira.posts["101"] = f"Edited prefix\nLumon Auto Test run {receipt.run_id}"
 
     async def run() -> None:
-        outcome = await service.poll(workspace_id)
-        assert outcome.run_id is not None
-        store = service.store(workspace_id)
-        first = store.load(outcome.run_id)
-        assert first.jira.status == "published" and first.jira.blocker_previous_sha256
-        jira.rich_bodies["101"] = {
-            "type": "doc",
-            "version": 1,
-            "content": [
-                {
-                    "type": "paragraph",
-                    "content": [{"type": "text", "text": f"Lumon Auto Test run {first.run_id}"}],
-                }
-            ],
-        }
-        store.save(first.model_copy(update={"detail": "A different QA error."}))
-        retried = await service.retry_publication(workspace_id, first.run_id)
-        assert (
-            retried.jira.status == "partial"
-            and "previous Jira blocker content" in retried.jira.detail
-        )
-        assert jira.comment_writes == ["101"]
+        retried = await service.retry_publication(workspace_id, receipt.run_id)
+        assert retried.jira.status == "partial"
+        assert "previous Jira blocker content" in retried.jira.detail
+        assert not jira.comment_writes
+
+    asyncio.run(run())
+
+
+def test_revised_blocker_evidence_gets_its_own_reply_only_once(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    jira = FakeJira()
+    service = _service(registry, workspace_id, jira)
+    store = service.store(workspace_id)
+    receipt = RunReceipt(
+        run_id=uuid4(),
+        workspace_id=workspace_id,
+        jira_site=_JIRA,
+        issue_key=_KEY,
+        issue_title="Save draft",
+        status="blocked",
+        detail="No QA environment.",
+    )
+    store.save(receipt)
+
+    async def run() -> None:
+        first = await service.retry_publication(workspace_id, receipt.run_id)
+        assert first.jira.comment_id == "100" and first.jira.status == "published"
+        original = jira.posts["100"]
+        store.save(first.model_copy(update={"detail": "QA build is unavailable."}))
+        revised = await service.retry_publication(workspace_id, receipt.run_id)
+        assert revised.jira.status == "published" and revised.jira.comment_id == "101"
+        assert jira.posts["100"] == original and "QA build is unavailable." in jira.posts["101"]
+        verified = await service.retry_publication(workspace_id, receipt.run_id)
+        assert verified.jira.status == "published" and verified.jira.comment_id == "101"
+        assert jira.comment_writes == ["create", "reply:100"]
 
     asyncio.run(run())
 
@@ -2640,7 +2714,7 @@ def test_blocker_changed_during_preparation_is_not_overwritten(
         assert not jira.comment_writes
         assert "New human edit" in str(jira.rich_bodies["101"])
         retried = await service.retry_publication(workspace_id, receipt.run_id)
-        assert retried.jira.status == "published" and jira.comment_writes == ["101"]
+        assert retried.jira.status == "published" and jira.comment_writes == ["reply:101"]
 
     asyncio.run(run())
 
@@ -2662,9 +2736,8 @@ def test_unsupported_blocker_format_is_left_intact(
         outcome = await service.poll(workspace_id)
         assert outcome.run_id is not None
         result = service.store(workspace_id).load(outcome.run_id)
-        assert result.jira.status == "failed"
-        assert "unsupported formatting" in result.jira.detail
-        assert jira.rich_bodies["101"] == original and not jira.comment_writes
+        assert result.jira.status == "published" and result.jira.comment_id == "102"
+        assert jira.rich_bodies["101"] == original and jira.comment_writes == ["reply:101"]
 
     asyncio.run(run())
 
@@ -2779,7 +2852,8 @@ def test_poll_pins_latest_branch_and_tests_once_until_an_eligible_retest(
         jira.eligible = [_KEY]
         retry = await service.poll(workspace_id, manual=True, retest=result.run_id)
         assert retry.status == "ran" and retry.run_id != result.run_id
-        assert len(jira.posts) == 1 and jira.comment_writes == ["create", "100"]
+        assert len(jira.posts) == 2 and jira.comment_writes == ["create", "reply:100"]
+        assert str(retry.run_id) in jira.posts["101"] and str(retry.run_id) not in jira.posts["100"]
         assert jira.transitions == ["qa", "block", "qa", "block"]
         assert all('status = "Ready for Test"' in query for query in jira.queries)
         assert 'status = "Block (migrated)"' in jira.queries[-1]
