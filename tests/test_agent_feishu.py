@@ -16,7 +16,7 @@ from lumon.agents.agent.feishu import (
     normalize_message,
     normalize_recalled_message,
 )
-from lumon.agents.agent.model import InboundImage, InboundMessage, RecalledMessage
+from lumon.agents.agent.model import InboundFile, InboundImage, InboundMessage, RecalledMessage
 from lumon.errors import AgentRuntimeError
 
 
@@ -61,7 +61,44 @@ def test_image_resources_are_normalized_without_persisting_opaque_keys() -> None
 
     assert message is not None
     assert message.text == "Review this [image attachment]"
+    assert message.user_text == "Review this"
+    assert not message.should_defer
     assert message.images == (InboundImage(file_key="img-1", file_name="screen.png"),)
+    assert message.files == (InboundFile(file_key="file-1"),)
+
+
+@pytest.mark.parametrize(
+    ("message_type", "body", "resources"),
+    [
+        ("image", "![image](img-1)", [{"type": "image", "file_key": "img-1"}]),
+        ("post", "![Screenshot](img-1)", [{"type": "image", "file_key": "img-1"}]),
+        (
+            "file",
+            '<file key="file-1" name="report.pdf"/>',
+            [{"type": "file", "file_key": "file-1", "file_name": "report.pdf"}],
+        ),
+        ("text", "https://example.feishu.cn/docx/Example123#section", []),
+        ("post", "[Launch checklist](https://example.feishu.cn/wiki/Example123)", []),
+    ],
+)
+def test_standalone_attachment_and_document_shares_have_no_request_text(
+    message_type: str, body: str, resources: list[dict[str, str]]
+) -> None:
+    message = normalize_message(
+        {**_raw("p2p", body), "raw_content_type": message_type, "resources": resources}
+    )
+
+    assert message is not None and message.should_defer
+    assert message.user_text == ""
+    assert "img-1" not in message.text and "file-1" not in message.text
+
+
+def test_document_link_with_user_text_is_a_request() -> None:
+    text = "Check https://example.feishu.cn/docx/Example123"
+    message = normalize_message({**_raw("p2p", text), "raw_content_type": "text"})
+
+    assert message is not None and not message.should_defer
+    assert message.user_text == text
 
 
 def test_reply_without_new_text_is_admitted_for_quoted_context() -> None:
@@ -74,6 +111,7 @@ def test_reply_without_new_text_is_admitted_for_quoted_context() -> None:
 
     assert message is not None
     assert message.text == ""
+    assert message.should_defer
 
 
 def test_group_thread_is_the_session_boundary() -> None:
@@ -158,6 +196,7 @@ class _FakeSdkChannel:
         self.quoted_messages: dict[str, object] = {}
         self.downloaded_message_ids: list[str] = []
         self.downloaded_file_names: list[str | None] = []
+        self.downloaded_resource_types: list[str] = []
         _FakeSdkChannel.instance = self
 
     def on(self, event: str, handler: Any) -> None:
@@ -192,10 +231,10 @@ class _FakeSdkChannel:
         dest_dir: Path,
         file_name: str | None,
     ) -> Path:
-        assert resource_type == "image"
+        self.downloaded_resource_types.append(resource_type)
         self.downloaded_message_ids.append(message_id)
         self.downloaded_file_names.append(file_name)
-        path = dest_dir / f"{file_key}.png"
+        path = dest_dir / (f"{file_key}.png" if resource_type == "image" else f"{file_key}.pdf")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"image")
         return path
@@ -390,7 +429,9 @@ def test_regular_text_with_card_payload_is_not_deferred() -> None:
     )
 
     assert message is not None
-    assert not message.card_only
+    assert not message.should_defer and not message.card_only
+    assert message.user_text == "請分析這封郵件"
+    assert "<feishu-shared-context>\nEmail preview\n</feishu-shared-context>" in message.text
 
 
 def test_document_card_preserves_original_link_without_the_preview_anchor() -> None:
@@ -501,9 +542,11 @@ def test_private_reply_is_sent_without_a_reply_target(
     assert sdk_channel.sent == [("oc_1", {"markdown": "answer"}, {})]
 
 
-def test_channel_downloads_an_inbound_image_to_the_requested_directory(
+@pytest.mark.parametrize("kind", ["image", "file"])
+def test_channel_downloads_an_attachment_to_the_requested_directory(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    kind: str,
 ) -> None:
     monkeypatch.setattr(
         feishu_module,
@@ -532,22 +575,27 @@ def test_channel_downloads_an_inbound_image_to_the_requested_directory(
             return None
 
         await channel.connect(handler)
-        path = await channel.download_image(
-            message,
-            InboundImage(file_key="img-1", file_name="screen.png"),
-            tmp_path,
-        )
+        if kind == "image":
+            path = await channel.download_image(
+                message, InboundImage("img-1", "screen.png"), tmp_path
+            )
+        else:
+            path = await channel.download_file(
+                message, InboundFile("file-1", "report.pdf", "om-file"), tmp_path
+            )
         await channel.disconnect()
         return path
 
     path = asyncio.run(run())
 
-    assert path == (tmp_path / "img-1.png").resolve()
+    expected_path = "img-1.png" if kind == "image" else "file-1.pdf"
+    assert path == (tmp_path / expected_path).resolve()
     assert path.read_bytes() == b"image"
     sdk_channel = _FakeSdkChannel.instance
     assert sdk_channel is not None
-    assert sdk_channel.downloaded_message_ids == ["om-1"]
-    assert sdk_channel.downloaded_file_names == ["screen.png"]
+    assert sdk_channel.downloaded_resource_types == [kind]
+    assert sdk_channel.downloaded_message_ids == ["om-1" if kind == "image" else "om-file"]
+    assert sdk_channel.downloaded_file_names == ["screen.png" if kind == "image" else "report.pdf"]
 
 
 def test_channel_enriches_a_reply_with_quoted_text_and_images(
@@ -609,6 +657,7 @@ def test_channel_enriches_a_reply_with_quoted_text_and_images(
             sender_id="ou_1",
             sender_type="user",
             thread_id="thread-1",
+            request_text="请评估这个问题",
             images=(
                 InboundImage(
                     file_key="img-parent",
@@ -676,6 +725,68 @@ def test_channel_keeps_a_question_batched_with_its_email_card(
     )
 
 
+def test_channel_keeps_each_image_id_in_a_batch_with_a_question(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        feishu_module,
+        "_sdk_module",
+        SimpleNamespace(
+            FeishuChannel=_FakeSdkChannel,
+            PolicyConfig=_FakePolicy,
+            InboundConfig=_FakeInbound,
+        ),
+    )
+    images = [
+        {
+            **_raw("p2p", f"![image](img-{index})"),
+            "id": f"om-image-{index}",
+            "raw_content_type": "image",
+            "create_time": 1000 + index,
+            "resources": [{"type": "image", "file_key": f"img-{index}"}],
+        }
+        for index in range(1, 4)
+    ]
+    question = {
+        **_raw("p2p", "Compare the screenshots"),
+        "id": "om-question",
+        "raw_content_type": "text",
+        "create_time": 1250,
+    }
+    batch = {
+        **question,
+        "body_text": "![image](img-1)\n\n![image](img-2)\n\n![image](img-3)\n\nCompare",
+        "batched_sources": [*images, question],
+    }
+    received: list[InboundMessage] = []
+    channel = AgentFeishuChannel(AgentConfig())
+
+    async def run() -> None:
+        async def handler(message: InboundMessage) -> None:
+            received.append(message)
+
+        await channel.connect(handler)
+        sdk = _FakeSdkChannel.instance
+        assert sdk is not None
+        await sdk.handlers["message"](batch)
+        await channel.disconnect()
+
+    asyncio.run(run())
+
+    assert [message.message_id for message in received] == [
+        "om-image-1",
+        "om-image-2",
+        "om-image-3",
+        "om-question",
+    ]
+    assert all(message.should_defer for message in received[:3])
+    assert [message.images for message in received[:3]] == [
+        (InboundImage(f"img-{index}"),) for index in range(1, 4)
+    ]
+    assert received[-1].user_text == "Compare the screenshots"
+    assert received[-1].images == ()
+
+
 def test_channel_enriches_first_group_thread_reply_from_raw_parent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -730,6 +841,7 @@ def test_channel_enriches_first_group_thread_reply_from_raw_parent(
             mentioned_agent=True,
             thread_id=None,
             root_id="om-parent",
+            request_text="@Agent 評估一下這個問題",
         )
     ]
 

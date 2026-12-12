@@ -24,6 +24,7 @@ from lumon.agents.agent.model import (
     AgentResult,
     AgentRunResult,
     AgentRunStatus,
+    InboundImage,
     InboundMessage,
     Message,
     ProgressPhase,
@@ -31,7 +32,11 @@ from lumon.agents.agent.model import (
     WorkspaceContext,
 )
 from lumon.agents.agent.prompt import feishu_source_rules_text, has_feishu_source_markers
-from lumon.agents.agent.reference_context import read_reference_context
+from lumon.agents.agent.reference_context import (
+    ChatAttachmentEvidence,
+    ReferenceContext,
+    read_reference_context,
+)
 from lumon.agents.agent.runner import (
     AgentEventCallback,
     AgentRunner,
@@ -214,25 +219,14 @@ class AgentService:
     async def handle_message(self, message: InboundMessage) -> None:
         """Admit one normalized message and enqueue it without duplicate work."""
 
-        if not message.admitted:
+        if not message.admitted or not (message.text.strip() or message.images or message.files):
             return
         self._ensure_runtime()
-        if message.should_defer:
-            self.session_store.defer_card(message)
+        policy = steering_policy(message.user_text)
+        accepted = self.session_store.accept_message(message, use_shared_context=policy is None)
+        if accepted is None or message.should_defer:
             return
-        if not self.session_store.claim_event(message.event_id, message):
-            return
-        deferred_cards = self.session_store.deferred_cards(message.conversation_key)
-        if deferred_cards:
-            merged_text = _merge_deferred_card_context(deferred_cards, message.text)
-            self.session_store.merge_deferred_cards(
-                event_id=message.event_id,
-                conversation_key=message.conversation_key,
-                merged_text=merged_text,
-            )
-            message = replace(message, text=merged_text)
-        session_id = self.session_store.get_or_create_session(message).session_id
-        policy = steering_policy(message.text)
+        message, session_id = accepted
         if policy is not None:
             # Persist the hold before any async work, so a crash cannot resume stale writes.
             self.session_store.request_write_control(
@@ -495,18 +489,18 @@ class AgentService:
                 )
                 run_started = True
                 reporter = _ProgressReporter(self._channel, message)
-                stage = "download_images"
-                with tempfile.TemporaryDirectory(prefix="lumon-feishu-images-") as image_directory:
+                stage = "read_reference_context"
+                with tempfile.TemporaryDirectory(prefix="lumon-feishu-inputs-") as image_directory:
                     image_root = Path(image_directory)
-                    image_paths = await self._download_images(message, image_root)
-                    stage = "read_reference_context"
-                    references = await read_reference_context(message, image_directory=image_root)
+                    references = ReferenceContext()
+                    if steering_policy(message.user_text) is None:
+                        references = await self._read_message_context(message, image_root)
                     agent_prompt = _append_reference_context(
                         prompt,
-                        references.text,
+                        references,
                         user_message=message.text,
                     )
-                    image_paths += references.images
+                    image_paths = references.images
                     stage = "run_agent"
                     async with trace.span(
                         "codex.exec",
@@ -766,7 +760,7 @@ class AgentService:
         on_progress: ProgressCallback,
         on_event: AgentEventCallback,
     ) -> AgentResult:
-        policy = steering_policy(message.text)
+        policy = steering_policy(message.user_text)
         if policy == "resume" and not self.session_store.is_current_write_control(
             session_id, message.event_id
         ):
@@ -815,7 +809,7 @@ class AgentService:
                 return
             builder = self._context_builder
             assert builder is not None
-            policy = steering_policy(message.text)
+            policy = steering_policy(message.user_text)
             if policy == "resume" and not self.session_store.is_current_write_control(
                 active.session_id, message.event_id
             ):
@@ -831,14 +825,13 @@ class AgentService:
             if policy is None:
                 destination = active.image_directory / uuid4().hex
                 destination.mkdir()
-                images = await self._download_images(message, destination)
-                references = await read_reference_context(message, image_directory=destination)
+                references = await self._read_message_context(message, destination)
                 prompt = _append_reference_context(
                     prompt,
-                    references.text,
+                    references,
                     user_message=message.text,
                 )
-                images += references.images
+                images = references.images
             receipt = active.control.submit(SteeringInput(prompt, images, policy))
             if receipt is None and policy is not None:
                 # Never let a saturated ordinary-input queue delay a stop request.
@@ -880,21 +873,39 @@ class AgentService:
             return False
         return True
 
-    async def _download_images(
+    async def _read_message_context(
         self,
         message: InboundMessage,
         destination: Path,
-    ) -> tuple[Path, ...]:
-        if not message.images:
-            return ()
+    ) -> ReferenceContext:
         if self._channel is None:
             raise AgentRuntimeError("Agent runtime is not ready.")
-        return tuple(
-            [
-                await self._channel.download_image(message, image, destination)
-                for image in message.images
-            ]
+        images: list[Path] = []
+        evidence: list[ChatAttachmentEvidence] = []
+        for index, attachment in enumerate((*message.images, *message.files), start=1):
+            # Distinct uploads can have the same filename.
+            directory = destination / str(index)
+            directory.mkdir()
+            is_image = isinstance(attachment, InboundImage)
+            try:
+                if is_image:
+                    path = await self._channel.download_image(message, attachment, directory)
+                else:
+                    path = await self._channel.download_file(message, attachment, directory)
+            except AgentRuntimeError:
+                path = None
+            if is_image and path is not None:
+                images.append(path)
+                continue
+            label = "Image" if is_image else "File"
+            name = attachment.file_name or (path.name if path is not None else f"{label} {index}")
+            kind = "chat_image" if is_image else "chat_file"
+            evidence.append(ChatAttachmentEvidence(kind, name, path))
+
+        references = await read_reference_context(
+            message, image_directory=destination, chat_attachments=tuple(evidence)
         )
+        return replace(references, images=(*images, *references.images))
 
     async def _add_typing_reaction(self, message: InboundMessage) -> str | None:
         if self._channel is None:
@@ -1314,31 +1325,13 @@ def _reply_metadata(delivered: bool) -> dict[str, str | bool]:
 
 def _append_reference_context(
     prompt: str,
-    reference_text: str,
+    references: ReferenceContext,
     *,
     user_message: str,
 ) -> str:
-    if not reference_text:
-        return prompt
-    if not has_feishu_source_markers(user_message):
-        return f"{prompt}\n\n{feishu_source_rules_text()}\n\n{reference_text}"
-    return f"{prompt}\n\n{reference_text}"
-
-
-def _merge_deferred_card_context(
-    cards: tuple[InboundMessage, ...],
-    user_text: str,
-) -> str:
-    """Keep a deferred card as data while treating the follow-up as the request."""
-
-    card_text = "\n\n".join(
-        f"<feishu-card-context>\n{card.text}\n</feishu-card-context>"
-        for card in cards
-        if card.text.strip()
-    )
-    if not card_text:
-        return user_text
-    return f"{card_text}\n\n{user_text}"
+    if (references.text or references.images) and not has_feishu_source_markers(user_message):
+        prompt = f"{prompt}\n\n{feishu_source_rules_text()}"
+    return f"{prompt}\n\n{references.text}" if references.text else prompt
 
 
 def _validated_flow_id(flow_id: str | None, context: WorkspaceContext) -> str | None:

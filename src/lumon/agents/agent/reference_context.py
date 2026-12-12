@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from email.utils import parseaddr, parsedate_to_datetime
 from html import unescape
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 from lumon.agents.agent.model import InboundMessage
 
@@ -21,7 +21,13 @@ _DOC_URL = re.compile(
     r"/(?:docx|wiki)/[a-z0-9]+(?=$|[\s?#)\]>.,\"'])",
     re.IGNORECASE,
 )
-_CARD_BLOCK = re.compile(r"<feishu-(quoted-message|card-context)>\n(.*?)\n</feishu-\1>", re.DOTALL)
+_SOURCE_BLOCK = re.compile(
+    r"<feishu-(quoted-message|card-context|shared-context)>\n(.*?)\n</feishu-\1>", re.DOTALL
+)
+_DOCUMENT_SHARE_LINK = re.compile(
+    r"\[[^\]\n]*\]\((https://[^\s)]+)\)|<(https://[^\s>]+)>|(https://[^\s<>]+)",
+    re.IGNORECASE,
+)
 _MAIL_SENDER = re.compile(
     r"^(?:sender|from|发件人|寄件人|發件人)\s*[:：]\s*(.+)$", re.IGNORECASE | re.MULTILINE
 )
@@ -67,6 +73,23 @@ class ReferenceContext:
 
 
 @dataclass(frozen=True, slots=True)
+class ChatAttachmentEvidence:
+    kind: Literal["chat_file", "chat_image"]
+    name: str
+    path: Path | None = None
+
+    def source_record(self) -> dict[str, object]:
+        if self.path is None:
+            return _unavailable(self.kind, self.name)
+        return {
+            "kind": self.kind,
+            "reference": self.name,
+            "status": "available",
+            "local_path": str(self.path),
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class MailPreview:
     subject: str
     sender: str
@@ -80,6 +103,17 @@ def document_links(text: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(match.group() for match in _DOC_URL.finditer(text)))
 
 
+def is_document_share(text: str) -> bool:
+    """Recognize a message that only shares Feishu documents."""
+
+    def remove_document_link(match: re.Match[str]) -> str:
+        url = next(url for url in match.groups() if url is not None)
+        base = re.split(r"[?#]", url, maxsplit=1)[0]
+        return "" if _DOC_URL.fullmatch(base) else match[0]
+
+    return bool(text.strip()) and not _DOCUMENT_SHARE_LINK.sub(remove_document_link, text).strip()
+
+
 def _references(text: str) -> tuple[tuple[MailPreview, ...], tuple[str, ...]]:
     previews: list[MailPreview] = []
 
@@ -90,7 +124,7 @@ def _references(text: str) -> tuple[tuple[MailPreview, ...], tuple[str, ...]]:
         previews.append(preview)
         return ""
 
-    document_text = _CARD_BLOCK.sub(keep_document_reference, text)
+    document_text = _SOURCE_BLOCK.sub(keep_document_reference, text)
     return tuple(dict.fromkeys(previews)), document_links(document_text)
 
 
@@ -100,25 +134,26 @@ async def read_reference_context(
     image_directory: Path,
     read: CliRead | None = None,
     download: AttachmentDownload | None = None,
+    chat_attachments: tuple[ChatAttachmentEvidence, ...] = (),
 ) -> ReferenceContext:
     """Fetch the original sources without altering the stored inbound message."""
 
     del image_directory, download  # Kept for callers of the former attachment prefetch.
+    sources = [attachment.source_record() for attachment in chat_attachments]
     previews, documents = _references(message.text)
     if not previews and not documents:
-        return ReferenceContext()
+        return _render(sources) if sources else ReferenceContext()
     if message.sender_type != "user":
-        return _render([], _LOOKUP_DENIED)
+        return _render(sources, _LOOKUP_DENIED)
 
     async def read_source(*args: str) -> Mapping[str, object]:
         return await asyncio.to_thread(read or _read_cli, *args)
 
-    sources: list[dict[str, object]] = []
     try:
         async with asyncio.timeout(30):
             profile = await read_source("contact", "+get-user")
             if not _same_user(message, _object(profile.get("user"))):
-                return _render([], _LOOKUP_DENIED)
+                return _render(sources, _LOOKUP_DENIED)
             await _read_sources(previews, documents, read_source, sources)
     except TimeoutError:
         return _render(sources, "Full-source lookup timed out. Some sources may be missing.")

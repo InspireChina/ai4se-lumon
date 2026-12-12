@@ -2,19 +2,26 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal, cast
 from uuid import UUID, uuid4
 
 from lumon.agents.agent.model import (
     AgentRunResult,
     AgentSession,
+    InboundFile,
+    InboundImage,
     InboundMessage,
     Message,
+    unique_attachments,
 )
+from lumon.agents.agent.prompt import render_feishu_source
 from lumon.errors import AgentRuntimeError
 from lumon.tools.safety import safe_trace_url, sanitize_output
 from lumon.workspace.registry import UserStateLayout
@@ -166,93 +173,63 @@ class AgentSessionStore:
             )
 
     def claim_event(self, event_id: str, message: InboundMessage | None = None) -> bool:
-        """Atomically claim an event ID, returning ``False`` for duplicates."""
+        """Queue an event by ID, returning ``False`` for duplicates."""
 
-        if not event_id.strip():
-            return False
-        item = message or _placeholder_message(event_id)
-        session = self.get_or_create_session(item)
+        message = replace(message, event_id=event_id) if message else _placeholder_message(event_id)
+        return self._claim_message(message, status="queued", use_shared_context=False) is not None
+
+    def accept_message(
+        self, message: InboundMessage, *, use_shared_context: bool
+    ) -> tuple[InboundMessage, str] | None:
+        """Hold a source or queue a request with the sender's waiting sources."""
+
+        if message.should_defer:
+            return self._claim_message(message, status="deferred", use_shared_context=False)
+        return self._claim_message(message, status="queued", use_shared_context=use_shared_context)
+
+    def _claim_message(
+        self,
+        message: InboundMessage,
+        *,
+        status: Literal["queued", "deferred"],
+        use_shared_context: bool,
+    ) -> tuple[InboundMessage, str] | None:
+        if not message.event_id.strip():
+            return None
+        session = self.get_or_create_session(message)
         with self._lock, self._connect() as connection:
             cursor = connection.execute(
                 """
                 INSERT OR IGNORE INTO events (
                     event_id, message_id, session_id, conversation_key, chat_id,
                     chat_type, thread_id, root_id, text, sender_id, sender_type, sender_union_id,
-                    received_at, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued')
+                    received_at, status, request_text, attachments
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    event_id,
-                    item.message_id,
+                    message.event_id,
+                    message.message_id,
                     session.session_id,
-                    item.conversation_key,
-                    item.chat_id,
-                    item.chat_type,
-                    item.thread_id,
-                    item.root_id,
-                    sanitize_output(item.text),
-                    item.sender_id,
-                    item.sender_type,
-                    item.sender_union_id,
+                    message.conversation_key,
+                    message.chat_id,
+                    message.chat_type,
+                    message.thread_id,
+                    message.root_id,
+                    sanitize_output(message.text),
+                    message.sender_id,
+                    message.sender_type,
+                    message.sender_union_id,
                     _timestamp(self._now()),
+                    status,
+                    _sanitized_request(message),
+                    _stored_attachments(message),
                 ),
             )
-            return cursor.rowcount == 1
-
-    def defer_card(self, message: InboundMessage) -> bool:
-        """Persist a standalone private card until its text follow-up arrives."""
-
-        if not self.claim_event(message.event_id, message):
-            return False
-        self.mark_event_status(message.event_id, "deferred")
-        return True
-
-    def deferred_cards(self, conversation_key: str) -> tuple[InboundMessage, ...]:
-        """Return standalone cards waiting in one direct-chat conversation."""
-
-        with self._lock, self._connect() as connection:
-            rows = connection.execute(
-                """
-                SELECT event_id, message_id, chat_id, chat_type, text, sender_id,
-                       sender_type, sender_union_id, thread_id, root_id
-                FROM events
-                WHERE conversation_key = ? AND status = 'deferred'
-                ORDER BY received_at ASC
-                """,
-                (conversation_key,),
-            ).fetchall()
-        return tuple(_inbound_from_row(row, card_only=True) for row in rows)
-
-    def merge_deferred_cards(
-        self,
-        *,
-        event_id: str,
-        conversation_key: str,
-        merged_text: str,
-    ) -> None:
-        """Attach deferred card context to a claimed follow-up event atomically."""
-
-        with self._lock, self._connect() as connection:
-            rows = connection.execute(
-                """
-                SELECT event_id
-                FROM events
-                WHERE conversation_key = ? AND status = 'deferred'
-                ORDER BY received_at ASC
-                """,
-                (conversation_key,),
-            ).fetchall()
-            if not rows:
-                return
-            connection.execute(
-                "UPDATE events SET text = ? WHERE event_id = ?",
-                (sanitize_output(merged_text), event_id),
-            )
-            placeholders = ", ".join("?" for _ in rows)
-            connection.execute(
-                f"UPDATE events SET status = 'merged' WHERE event_id IN ({placeholders})",
-                tuple(str(row["event_id"]) for row in rows),
-            )
+            if cursor.rowcount != 1:
+                return None
+            if use_shared_context:
+                message = _consume_shared_context(connection, message)
+        return message, session.session_id
 
     def record_message(self, message: Message) -> None:
         """Persist one transcript message without returning its content to callers."""
@@ -675,7 +652,7 @@ class AgentSessionStore:
             rows = connection.execute(
                 """
                 SELECT event_id, message_id, chat_id, chat_type, text, sender_id,
-                       sender_type, sender_union_id, thread_id, root_id
+                       sender_type, sender_union_id, thread_id, root_id, request_text, attachments
                 FROM events
                 WHERE status = 'queued'
                 ORDER BY received_at ASC
@@ -786,6 +763,8 @@ class AgentSessionStore:
                 _ensure_column(connection, "sessions", "agent_session_home", "TEXT")
                 _ensure_column(connection, "sessions", "write_control_event_id", "TEXT")
                 _ensure_column(connection, "events", "sender_union_id", "TEXT")
+                _ensure_column(connection, "events", "request_text", "TEXT")
+                _ensure_column(connection, "events", "attachments", "TEXT")
                 _ensure_column(
                     connection, "sessions", "writes_paused", "INTEGER NOT NULL DEFAULT 0"
                 )
@@ -898,7 +877,122 @@ def _message_from_row(row: sqlite3.Row) -> Message:
     )
 
 
-def _inbound_from_row(row: sqlite3.Row, *, card_only: bool = False) -> InboundMessage:
+def _consume_shared_context(
+    connection: sqlite3.Connection, message: InboundMessage
+) -> InboundMessage:
+    scope = (message.conversation_key, message.sender_id)
+    rows = connection.execute(
+        """
+        SELECT event_id, message_id, chat_id, chat_type, text, sender_id,
+               sender_type, sender_union_id, thread_id, root_id, request_text, attachments
+        FROM events
+        WHERE conversation_key = ? AND sender_id = ? AND status = 'deferred'
+        ORDER BY received_at, rowid
+        """,
+        scope,
+    ).fetchall()
+    if not rows:
+        return message
+
+    shared = tuple(_inbound_from_row(row) for row in rows)
+    message = _with_shared_context(message, shared)
+    connection.execute(
+        "UPDATE events SET text = ?, request_text = ?, attachments = ? WHERE event_id = ?",
+        (
+            sanitize_output(message.text),
+            _sanitized_request(message),
+            _stored_attachments(message),
+            message.event_id,
+        ),
+    )
+    connection.execute(
+        """
+        UPDATE events SET status = 'merged'
+        WHERE conversation_key = ? AND sender_id = ? AND status = 'deferred'
+        """,
+        scope,
+    )
+    return message
+
+
+def _with_shared_context(
+    message: InboundMessage, shared: tuple[InboundMessage, ...]
+) -> InboundMessage:
+    previews = tuple(
+        render_feishu_source("feishu-shared-context", source.text)
+        for source in shared
+        if source.text.strip()
+        and render_feishu_source("feishu-quoted-message", source.text) not in message.text
+    )
+    sources = (*shared, message)
+    images = unique_attachments(
+        replace(image, source_message_id=image.source_message_id or source.message_id)
+        for source in sources
+        for image in source.images
+    )
+    files = unique_attachments(
+        replace(file, source_message_id=file.source_message_id or source.message_id)
+        for source in sources
+        for file in source.files
+    )
+    return replace(
+        message,
+        text="\n\n".join((*previews, message.text)),
+        request_text=message.user_text,
+        images=images,
+        files=files,
+    )
+
+
+def _sanitized_request(message: InboundMessage) -> str | None:
+    request = message.user_text
+    return sanitize_output(request) if request != message.text else None
+
+
+def _stored_attachments(message: InboundMessage) -> str | None:
+    if not message.images and not message.files:
+        return None
+    return json.dumps(
+        {
+            "images": [asdict(image) for image in message.images],
+            "files": [asdict(file) for file in message.files],
+        },
+        ensure_ascii=False,
+    )
+
+
+def _restore_attachments[Attachment: (InboundImage, InboundFile)](
+    records: object, attachment_type: type[Attachment]
+) -> tuple[Attachment, ...]:
+    if not isinstance(records, list):
+        return ()
+    attachments: list[Attachment] = []
+    for record in cast(list[object], records):
+        if not isinstance(record, dict):
+            continue
+        fields = cast(Mapping[str, object], record)
+        file_key = fields.get("file_key")
+        if not isinstance(file_key, str) or not file_key:
+            continue
+        name = fields.get("file_name")
+        source_id = fields.get("source_message_id")
+        attachments.append(
+            attachment_type(
+                file_key,
+                name if isinstance(name, str) else None,
+                source_id if isinstance(source_id, str) else None,
+            )
+        )
+    return tuple(attachments)
+
+
+def _inbound_from_row(row: sqlite3.Row) -> InboundMessage:
+    encoded: object = row["attachments"]
+    decoded: object = json.loads(encoded) if isinstance(encoded, str) else None
+    attachments: Mapping[str, object] = (
+        cast(Mapping[str, object], decoded) if isinstance(decoded, dict) else {}
+    )
+    request_text: object = row["request_text"]
     return InboundMessage(
         event_id=str(row["event_id"]),
         message_id=str(row["message_id"]),
@@ -909,8 +1003,10 @@ def _inbound_from_row(row: sqlite3.Row, *, card_only: bool = False) -> InboundMe
         sender_type=str(row["sender_type"]),
         thread_id=str(row["thread_id"]) if row["thread_id"] else None,
         root_id=str(row["root_id"]) if row["root_id"] else None,
-        card_only=card_only,
         sender_union_id=str(row["sender_union_id"]) if row["sender_union_id"] else None,
+        request_text=request_text if isinstance(request_text, str) else None,
+        images=_restore_attachments(attachments.get("images"), InboundImage),
+        files=_restore_attachments(attachments.get("files"), InboundFile),
     )
 
 

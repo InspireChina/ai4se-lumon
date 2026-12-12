@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -87,6 +88,26 @@ class InboundImage:
 
 
 @dataclass(frozen=True, slots=True)
+class InboundFile:
+    """A downloadable file attached to one inbound Feishu message."""
+
+    file_key: str
+    file_name: str | None = None
+    source_message_id: str | None = None
+
+
+def unique_attachments[Attachment: (InboundImage, InboundFile)](
+    attachments: Iterable[Attachment],
+) -> tuple[Attachment, ...]:
+    """Keep the first reference to each resource on a source message."""
+
+    unique: dict[tuple[str | None, str], Attachment] = {}
+    for attachment in attachments:
+        unique.setdefault((attachment.source_message_id, attachment.file_key), attachment)
+    return tuple(unique.values())
+
+
+@dataclass(frozen=True, slots=True)
 class AgentChannelContext:
     """The minimum current-message routing context exposed to the Agent."""
 
@@ -117,6 +138,8 @@ class InboundMessage:
     images: tuple[InboundImage, ...] = ()
     card_only: bool = False
     sender_union_id: str | None = None
+    files: tuple[InboundFile, ...] = ()
+    request_text: str | None = None
 
     @property
     def is_group(self) -> bool:
@@ -126,9 +149,17 @@ class InboundMessage:
 
     @property
     def should_defer(self) -> bool:
-        """Return whether this private card should wait for a text follow-up."""
+        """Return whether the message only supplies context for a later request."""
 
-        return self.card_only and not self.is_group
+        return not self.user_text.strip()
+
+    @property
+    def user_text(self) -> str:
+        """Return the sender's own text for starting or controlling a turn."""
+
+        if self.card_only:
+            return ""
+        return self.text if self.request_text is None else self.request_text
 
     @property
     def conversation_key(self) -> str:

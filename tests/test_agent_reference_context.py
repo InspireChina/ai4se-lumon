@@ -44,8 +44,9 @@ _MATCH = {
 
 @pytest.mark.parametrize("chat_type", ["p2p", "group"])
 @pytest.mark.parametrize("localized_card", [False, True])
+@pytest.mark.parametrize("source_tag", ["feishu-quoted-message", "feishu-shared-context"])
 def test_reads_every_delivered_message_before_adding_context(
-    chat_type: str, localized_card: bool, tmp_path: Path
+    chat_type: str, localized_card: bool, source_tag: str, tmp_path: Path
 ) -> None:
     calls: list[tuple[str, ...]] = []
 
@@ -76,7 +77,8 @@ def test_reads_every_delivered_message_before_adding_context(
                 "时间：\n2026年11月18日\n（\n周三\n）\n11:39",
             ),
         )
-    message = replace(message, text=f"{message.text}\n\n{_DOC_URL}")
+    card = message.text.replace("feishu-quoted-message", source_tag)
+    message = replace(message, text=f"{card}\n\n{_DOC_URL}")
     context = asyncio.run(read_reference_context(message, image_directory=tmp_path, read=read)).text
 
     assert [call[1] for call in calls] == ["+get-user", "+triage", "+message", "+thread", "+fetch"]

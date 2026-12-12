@@ -8,7 +8,15 @@ from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
-from lumon.agents.agent.model import AgentRunResult, InboundMessage, Message
+import pytest
+
+from lumon.agents.agent.model import (
+    AgentRunResult,
+    InboundFile,
+    InboundImage,
+    InboundMessage,
+    Message,
+)
 from lumon.agents.agent.session_store import AgentSessionStore
 
 
@@ -78,7 +86,7 @@ def test_pending_reference_lookup_keeps_the_authenticated_sender_identity(tmp_pa
     assert AgentSessionStore(db_path=store.path).recover_pending() == (message,)
 
 
-def test_deferred_cards_are_merged_into_a_follow_up(tmp_path: Path) -> None:
+def test_previously_deferred_email_card_is_merged_into_a_follow_up(tmp_path: Path) -> None:
     store = AgentSessionStore(db_path=tmp_path / "agent.sqlite3")
     card = InboundMessage(
         event_id="card-event",
@@ -88,29 +96,74 @@ def test_deferred_cards_are_merged_into_a_follow_up(tmp_path: Path) -> None:
         text="Forwarded email preview",
         sender_id="user-1",
         sender_type="user",
-        card_only=True,
     )
     follow_up = _message("follow-up-event")
 
-    assert store.defer_card(card)
-    assert store.event_status(card.event_id) == "deferred"
-    assert store.deferred_cards(card.conversation_key) == (card,)
-    assert store.claim_event(follow_up.event_id, follow_up)
-    merged_text = "<feishu-card-context>\nForwarded email preview\n</feishu-card-context>\n\nhello"
-    store.merge_deferred_cards(
-        event_id=follow_up.event_id,
-        conversation_key=follow_up.conversation_key,
-        merged_text=merged_text,
+    assert store.claim_event(card.event_id, card)
+    store.mark_event_status(card.event_id, "deferred")
+    reopened = AgentSessionStore(db_path=store.path)
+    assert reopened.recover_pending() == ()
+    accepted = reopened.accept_message(follow_up, use_shared_context=True)
+    assert accepted is not None
+    message, _ = accepted
+    assert message.text == (
+        "<feishu-shared-context>\nForwarded email preview\n</feishu-shared-context>\n\nhello"
+    )
+    assert message.user_text == "hello"
+    assert store.event_status(card.event_id) == "merged"
+    assert store.recover_pending() == (message,)
+
+
+def test_held_resources_survive_restart_and_duplicate_delivery(tmp_path: Path) -> None:
+    store = AgentSessionStore(db_path=tmp_path / "agent.sqlite3")
+    image = replace(
+        _message("image"), text="[image attachment]", request_text="", images=(InboundImage("img"),)
+    )
+    file = replace(
+        _message("file"),
+        text="[file attachment]",
+        request_text="",
+        files=(InboundFile("file", "report.pdf"),),
+    )
+    question = replace(
+        _message("question"), images=(InboundImage("img", source_message_id=image.message_id),)
     )
 
-    assert store.deferred_cards(card.conversation_key) == ()
-    assert store.event_status(card.event_id) == "merged"
+    assert store.accept_message(image, use_shared_context=True) is not None
+    assert store.accept_message(image, use_shared_context=True) is None
+    assert store.accept_message(file, use_shared_context=True) is not None
+    reopened = AgentSessionStore(db_path=store.path)
+    assert reopened.recover_pending() == ()
+    accepted = reopened.accept_message(question, use_shared_context=True)
+    assert accepted is not None
+    message, _ = accepted
+    assert message.images == (InboundImage("img", source_message_id="image"),)
+    assert message.files == (InboundFile("file", "report.pdf", source_message_id="file"),)
+    assert reopened.accept_message(question, use_shared_context=True) is None
+    assert AgentSessionStore(db_path=store.path).recover_pending() == (message,)
+
+
+def test_shared_context_transfer_rolls_back_if_the_request_cannot_be_queued(tmp_path: Path) -> None:
+    store = AgentSessionStore(db_path=tmp_path / "agent.sqlite3")
+    image = replace(_message("image"), request_text="", images=(InboundImage("img"),))
+    question = _message("question")
+    assert store.accept_message(image, use_shared_context=True) is not None
     with sqlite3.connect(store.path) as connection:
-        row = connection.execute(
-            "SELECT text FROM events WHERE event_id = ?",
-            (follow_up.event_id,),
-        ).fetchone()
-    assert row == (merged_text,)
+        connection.executescript("""
+            CREATE TRIGGER fail_merge BEFORE UPDATE OF status ON events
+            WHEN NEW.status = 'merged'
+            BEGIN SELECT RAISE(ABORT, 'test merge failure'); END;
+        """)
+
+    with pytest.raises(sqlite3.IntegrityError, match="test merge failure"):
+        store.accept_message(question, use_shared_context=True)
+
+    assert store.event_status(question.event_id) is None
+    assert store.event_status(image.event_id) == "deferred"
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("DROP TRIGGER fail_merge")
+    assert store.accept_message(question, use_shared_context=True) is not None
+    assert store.event_status(image.event_id) == "merged"
 
 
 def test_sessions_are_stable_for_direct_chats_and_group_threads(tmp_path: Path) -> None:
@@ -312,7 +365,7 @@ def test_existing_legacy_database_is_used_before_new_indexes_are_created(
         run_columns = {row[1] for row in connection.execute("PRAGMA table_info(runs)")}
 
     assert {"session_id", "session_key"} <= session_columns
-    assert "session_id" in event_columns
+    assert {"session_id", "request_text", "attachments"} <= event_columns
     assert "session_id" in message_columns
     assert {
         "session_id",

@@ -4,19 +4,31 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from lumon.agents.agent.config import AgentConfig
-from lumon.agents.agent.model import InboundImage, InboundMessage, RecalledMessage
-from lumon.agents.agent.reference_context import document_links
+from lumon.agents.agent.model import (
+    InboundFile,
+    InboundImage,
+    InboundMessage,
+    RecalledMessage,
+    unique_attachments,
+)
+from lumon.agents.agent.prompt import render_feishu_source
+from lumon.agents.agent.reference_context import document_links, is_document_share
 from lumon.errors import AgentRuntimeError
 
 MessageHandler = Callable[[InboundMessage], Coroutine[object, object, None]]
 RecallHandler = Callable[[RecalledMessage], Coroutine[object, object, None]]
 _RECALL_EVENT_TYPE = "im.message.recalled_v1"
+_IMAGE_MARKER = re.compile(r"!\[[^\]\n]*\]\(([^)\n]+)\)")
+_FILE_MARKER = re.compile(r'<file key="[^"]+"(?: name="[^"]*")?\s*/>')
+_IMAGE_LABEL = "[image attachment]"
+_FILE_LABEL = "[file attachment]"
 
 # Load the SDK before ``asyncio.run`` creates Agent's runtime loop. The SDK's
 # WebSocket client captures a module-level loop during import and later runs
@@ -222,32 +234,52 @@ class AgentFeishuChannel:
     ) -> Path:
         """Download one inbound image into a temporary Agent input directory."""
 
+        return await self._download_attachment(message, image, destination, kind="image")
+
+    async def download_file(
+        self,
+        message: InboundMessage,
+        file: InboundFile,
+        destination: Path,
+    ) -> Path:
+        """Download one inbound file into a temporary Agent input directory."""
+
+        return await self._download_attachment(message, file, destination, kind="file")
+
+    async def _download_attachment(
+        self,
+        message: InboundMessage,
+        attachment: InboundImage | InboundFile,
+        destination: Path,
+        *,
+        kind: Literal["image", "file"],
+    ) -> Path:
         if self._channel is None:
             raise AgentRuntimeError("Feishu channel is not connected.")
         download = getattr(self._channel, "download_resource_to_file", None)
         if not callable(download):
-            raise AgentRuntimeError("Feishu image downloads are unavailable.")
+            raise AgentRuntimeError(f"Feishu {kind} downloads are unavailable.")
         try:
             download_call = cast(Callable[..., Awaitable[object]], download)
             downloaded = await download_call(
-                image.file_key,
-                resource_type="image",
-                message_id=image.source_message_id or message.message_id,
+                attachment.file_key,
+                resource_type=kind,
+                message_id=attachment.source_message_id or message.message_id,
                 dest_dir=destination,
-                file_name=image.file_name,
+                file_name=attachment.file_name,
             )
         except Exception as exc:
-            raise AgentRuntimeError("Feishu image download failed.") from exc
+            raise AgentRuntimeError(f"Feishu {kind} download failed.") from exc
         if not isinstance(downloaded, (str, Path)):
-            raise AgentRuntimeError("Feishu image download returned no file.")
+            raise AgentRuntimeError(f"Feishu {kind} download returned no file.")
         path = Path(downloaded)
         try:
             path = path.resolve()
             path.relative_to(destination.resolve())
         except (OSError, ValueError) as exc:
-            raise AgentRuntimeError("Feishu image download returned an unsafe path.") from exc
+            raise AgentRuntimeError(f"Feishu {kind} download returned an unsafe path.") from exc
         if not path.is_file():
-            raise AgentRuntimeError("Feishu image download returned no file.")
+            raise AgentRuntimeError(f"Feishu {kind} download returned no file.")
         return path
 
     async def reply(self, message: InboundMessage, text: str) -> None:
@@ -276,11 +308,9 @@ class AgentFeishuChannel:
         handler, loop = self._handler, self._loop
         if handler is None or loop is None:
             return
-        for source in _inbound_sources(raw_message):
-            message = normalize_message(source)
-            if message is not None:
-                message = await self._attach_quoted_message(message, source)
-                await _dispatch_to_agent(loop, handler(message))
+        for message, source in _inbound_sources(raw_message):
+            message = await self._attach_quoted_message(message, source)
+            await _dispatch_to_agent(loop, handler(message))
 
     async def _attach_quoted_message(
         self,
@@ -290,7 +320,7 @@ class AgentFeishuChannel:
         """Fetch the explicitly replied-to message and merge its context."""
 
         quoted_message_id = _reply_message_id(raw_message)
-        if not quoted_message_id or self._channel is None:
+        if message.should_defer or not quoted_message_id or self._channel is None:
             return message
         fetch = getattr(self._channel, "fetch_inbound_message", None)
         if not callable(fetch):
@@ -305,18 +335,24 @@ class AgentFeishuChannel:
         if quoted is None:
             return message
 
-        quoted_images = _image_references(
+        quoted_images, quoted_files = _attachment_references(
             _value(quoted, "resources", ()),
             source_message_id=quoted_message_id,
         )
-        quoted_text = _message_text(quoted)
-        quoted_text = _replace_image_markers(quoted_text, quoted_images)
-        if not quoted_text and not quoted_images:
+        quoted_text = _replace_attachment_markers(
+            _message_text(quoted), quoted_images, quoted_files
+        )
+        if not quoted_text and not quoted_images and not quoted_files:
             return message
+        text = message.text
+        if quoted_text:
+            text = f"{render_feishu_source('feishu-quoted-message', quoted_text)}\n\n{text}"
         return replace(
             message,
-            text=_prepend_quoted_text(message.text, quoted_text),
-            images=_merge_images(message.images, quoted_images),
+            text=text,
+            request_text=message.user_text,
+            images=unique_attachments((*message.images, *quoted_images)),
+            files=unique_attachments((*message.files, *quoted_files)),
         )
 
     async def _on_sdk_recalled(self, raw_message: Any) -> None:
@@ -362,19 +398,28 @@ async def _dispatch_to_agent(
         await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(callback, loop))
 
 
-def _inbound_sources(raw: object) -> tuple[object, ...]:
+def _inbound_sources(raw: object) -> tuple[tuple[InboundMessage, object], ...]:
     batch = _value(raw, "batched_sources", None)
     if isinstance(batch, list):
-        sources = cast(list[object], batch)
-        if any(_is_sdk_card(source) for source in sources):
-            # Fetching a card can finish after a later reply has been normalized.
-            return tuple(sorted(sources, key=_card_batch_order))
-    return (raw,)
+        sources = [
+            (message, source)
+            for source in cast(list[object], batch)
+            if (message := normalize_message(source)) is not None
+        ]
+        conversations = {(message.conversation_key, message.sender_id) for message, _ in sources}
+        if len(conversations) > 1 or any(
+            message.should_defer or message.images or message.files for message, _ in sources
+        ):
+            # The SDK's merged message carries only the last source's message ID.
+            return tuple(sorted(sources, key=_source_batch_order))
+    message = normalize_message(raw)
+    return ((message, raw),) if message is not None else ()
 
 
-def _card_batch_order(raw: object) -> tuple[int, bool]:
+def _source_batch_order(source: tuple[InboundMessage, object]) -> tuple[int, bool]:
+    message, raw = source
     timestamp = _value(raw, "create_time", 0)
-    return (timestamp if isinstance(timestamp, int) else 0, not _is_sdk_card(raw))
+    return (timestamp if isinstance(timestamp, int) else 0, not message.should_defer)
 
 
 def _is_sdk_card(raw: object) -> bool:
@@ -389,15 +434,14 @@ def normalize_message(raw: object) -> InboundMessage | None:
     sender = _value(raw, "sender", {})
     chat_id = _text(_value(raw, "chat_id", _value(conversation, "chat_id", "")))
     chat_type = _text(_value(raw, "chat_type", _value(conversation, "chat_type", "unknown")))
-    images = _image_references(_value(raw, "resources", ()))
-    plain_text = _plain_message_text(raw)
-    text = _replace_image_markers(_message_text(raw), images)
+    images, files = _attachment_references(_value(raw, "resources", ()))
+    text, card_only, request_text = _normalize_content(raw, images, files)
     reply_message_id = _reply_message_id(raw)
     sender_id = _text(_value(raw, "sender_id", _value(sender, "open_id", "")))
     sender_type = _text(_value(raw, "sender_type", _value(sender, "sender_type", "unknown")))
     if not sender_type:
         sender_type = "unknown"
-    if not message_id or not chat_id or (not text and not reply_message_id):
+    if not message_id or not chat_id or not (text or images or files or reply_message_id):
         return None
 
     mentioned_bot = bool(_value(raw, "mentioned_bot", False))
@@ -439,13 +483,40 @@ def normalize_message(raw: object) -> InboundMessage | None:
         thread_id=thread_id,
         root_id=root_id,
         images=images,
-        card_only=_is_sdk_card(raw)
-        or (
-            _has_interactive_card(_value(raw, "content", None))
-            and (not plain_text or plain_text.casefold() in {"[interactive]", "[card]"})
-        ),
+        card_only=card_only,
         sender_union_id=_optional_text(_value(sender, "union_id", None)),
+        files=files,
+        request_text=request_text,
     )
+
+
+def _normalize_content(
+    raw: object,
+    images: tuple[InboundImage, ...],
+    files: tuple[InboundFile, ...],
+) -> tuple[str, bool, str | None]:
+    content = _value(raw, "content", None)
+    plain_text = _plain_message_text(raw)
+    preview = _interactive_card_text(content)
+    card_only = _is_sdk_card(raw) or (
+        _interactive_card_payload(content) is not None
+        and (not plain_text or plain_text.casefold() in {"[interactive]", "[card]"})
+    )
+    if card_only:
+        return _replace_attachment_markers(preview or plain_text, images, files), True, None
+
+    body = _replace_attachment_markers(plain_text, images, files)
+    if _value(raw, "raw_content_type", None) in {"image", "file", "merge_forward"}:
+        return body, False, ""
+    request = body
+    if images or files:
+        request = body.replace(_IMAGE_LABEL, "").replace(_FILE_LABEL, "").strip()
+    if is_document_share(request):
+        request = ""
+    if preview and preview != body:
+        card = render_feishu_source("feishu-shared-context", preview)
+        body = f"{card}\n\n{body}"
+    return body, False, request if request != body else None
 
 
 def normalize_recalled_message(raw: object) -> RecalledMessage | None:
@@ -564,10 +635,6 @@ def _interactive_card_text(content: object) -> str:
     return "\n".join(deduplicated).strip()
 
 
-def _has_interactive_card(content: object) -> bool:
-    return _interactive_card_payload(content) is not None
-
-
 def _interactive_card_payload(content: object) -> Mapping[str, object] | None:
     card = _mapping(_value(content, "card", None))
     if card is not None:
@@ -616,52 +683,37 @@ def _raw_message_value(raw_message: object, name: str) -> object | None:
     return _value(nested_message, name, None)
 
 
-def _replace_image_markers(text: str, images: tuple[InboundImage, ...]) -> str:
-    for image in images:
-        text = text.replace(f"![image]({image.file_key})", "[image attachment]")
+def _replace_attachment_markers(
+    text: str, images: tuple[InboundImage, ...], files: tuple[InboundFile, ...]
+) -> str:
+    if images:
+        image_keys = {image.file_key for image in images}
+        text = _IMAGE_MARKER.sub(
+            lambda match: _IMAGE_LABEL if match[1] in image_keys else match[0], text
+        )
+    if files:
+        text = _FILE_MARKER.sub(_FILE_LABEL, text)
     return text.strip()
 
 
-def _prepend_quoted_text(message_text: str, quoted_text: str) -> str:
-    quoted_block = f"<feishu-quoted-message>\n{quoted_text}\n</feishu-quoted-message>"
-    return f"{quoted_block}\n\n{message_text}" if message_text else quoted_block
-
-
-def _merge_images(
-    current: tuple[InboundImage, ...], quoted: tuple[InboundImage, ...]
-) -> tuple[InboundImage, ...]:
-    images: list[InboundImage] = []
-    seen_keys: set[str] = set()
-    for image in (*current, *quoted):
-        if image.file_key in seen_keys:
-            continue
-        seen_keys.add(image.file_key)
-        images.append(image)
-    return tuple(images)
-
-
-def _image_references(
+def _attachment_references(
     resources: object,
     *,
     source_message_id: str | None = None,
-) -> tuple[InboundImage, ...]:
+) -> tuple[tuple[InboundImage, ...], tuple[InboundFile, ...]]:
     if not isinstance(resources, (list, tuple)):
-        return ()
+        return (), ()
     images: list[InboundImage] = []
-    seen_keys: set[str] = set()
+    files: list[InboundFile] = []
     resource_values = cast(list[object] | tuple[object, ...], resources)
     for resource in resource_values:
-        if _text(_value(resource, "type", "")).casefold() != "image":
-            continue
+        kind = _text(_value(resource, "type", "")).casefold()
         file_key = _text(_value(resource, "file_key", "")).strip()
-        if not file_key or file_key in seen_keys:
+        if not file_key:
             continue
-        seen_keys.add(file_key)
-        images.append(
-            InboundImage(
-                file_key=file_key,
-                file_name=_optional_text(_value(resource, "file_name", None)),
-                source_message_id=source_message_id,
-            )
-        )
-    return tuple(images)
+        file_name = _optional_text(_value(resource, "file_name", None))
+        if kind == "image":
+            images.append(InboundImage(file_key, file_name, source_message_id))
+        elif kind == "file":
+            files.append(InboundFile(file_key, file_name, source_message_id))
+    return unique_attachments(images), unique_attachments(files)
