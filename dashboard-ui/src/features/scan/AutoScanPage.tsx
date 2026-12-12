@@ -1,4 +1,5 @@
-import { FileText, LoaderCircle, Play } from "lucide-react";
+import { SectionTabs } from "../../shared/SectionTabs";
+import { FileText, History, ListChecks, LoaderCircle, Play, Settings } from "lucide-react";
 import { useEffect, useState } from "react";
 import { ApiError, dashboardApi } from "../../app/api";
 import { useI18n } from "../../shared/i18n";
@@ -8,14 +9,17 @@ import { ScanProgressPanel, ScanStatus } from "./ScanProgressPanel";
 
 interface AutoScanPageProps {
   workspaceId: string;
+  onSettings?: () => void;
   onError: (message: string | null) => void;
 }
 
 export function AutoScanPage({
   workspaceId,
+  onSettings,
   onError,
 }: AutoScanPageProps): React.JSX.Element {
   const { formatDate, t } = useI18n();
+  const [tab, setTab] = useState<"issues" | "history">("issues");
   const [runs, setRuns] = useState<ScanRun[]>([]);
   const [starting, setStarting] = useState(false);
   const [stopping, setStopping] = useState<string | null>(null);
@@ -105,52 +109,59 @@ export function AutoScanPage({
     }
   }
 
+  const issues = <ScanFindingsPanel runs={runs} loading={historyLoading} unavailable={historyUnavailable} onIgnore={async (runId, findingIndex) => {
+    const next = await dashboardApi.ignoreScanFinding(workspaceId, runId, findingIndex);
+    setRuns(next);
+  }} />;
+
+  const history = <section className="panel scan-history-panel">
+    <h2 className="sr-only">{t("autoScan.historyTitle")}</h2>
+    {historyLoading ? <div className="loading-inline"><LoaderCircle size={18} className="spin" />{t("autoScan.loadingHistory")}</div> : (
+      <div className="table-scroll scan-history-scroll" tabIndex={0} role="region" aria-label={t("autoScan.historyTitle")}>
+        <table className="scan-history-table">
+          <thead><tr><th>{t("autoScan.started")}</th><th>{t("autoScan.status")}</th><th>{t("autoScan.findings")}</th><th>{t("autoScan.duration")}</th><th>{t("autoScan.artifacts")}</th></tr></thead>
+          <tbody>
+            {runs.length ? visibleRuns.map((run) => <tr key={run.run_id}>
+              <td><span className="mono">{formatDate(run.started_at)}</span></td>
+              <td><ScanStatus run={run} /></td>
+              <td><SeverityBreakdown findings={run.findings} /></td>
+              <td>{run.duration_seconds === null ? "—" : `${Math.floor(run.duration_seconds / 60)}m${run.duration_seconds % 60}s`}</td>
+              <td className="scan-artifacts">
+                {run.html_available && <a href={`/api/workspaces/${workspaceId}/scans/${encodeURIComponent(run.run_id)}/artifacts/html`} target="_blank" rel="noreferrer"><FileText size={14} />HTML</a>}
+                {run.pdf_available && <a href={`/api/workspaces/${workspaceId}/scans/${encodeURIComponent(run.run_id)}/artifacts/pdf`} target="_blank" rel="noreferrer"><FileText size={14} />PDF</a>}
+                {!run.html_available && !run.pdf_available && "—"}
+              </td>
+            </tr>) : <tr><td colSpan={5} className="empty-table">{t("autoScan.noHistory")}</td></tr>}
+          </tbody>
+        </table>
+      </div>
+    )}
+    {pageCount > 1 && <div className="scan-history-pagination">
+      <button className="button button-secondary" type="button" disabled={historyPage === 0} onClick={() => setHistoryPage((page) => page - 1)}>{t("autoScan.previous")}</button>
+      <span className="muted">{t("autoScan.pageOf", { current: historyPage + 1, total: pageCount })}</span>
+      <button className="button button-secondary" type="button" disabled={historyPage >= pageCount - 1} onClick={() => setHistoryPage((page) => page + 1)}>{t("autoScan.next")}</button>
+    </div>}
+  </section>;
+
   return (
-    <div className="page-stack">
-      <div className="page-heading">
-        <div>
-          <h1>{t("autoScan.title")}</h1>
+    <div className="page-stack automation-page">
+      <div className="automation-heading">
+        <div className="page-heading"><h1>{t("autoScan.title")}</h1></div>
+        <div className="panel-actions">
+          {onSettings && <button className="button button-secondary" type="button" onClick={onSettings}>
+            <Settings size={16} />{t("app.settings")}
+          </button>}
+          <button className="button button-primary scan-start" type="button" onClick={() => void startScan()} disabled={starting || hasRunningScan}>
+            {starting ? <LoaderCircle size={15} className="spin" /> : <Play size={15} />}{t("autoScan.start")}
+          </button>
         </div>
       </div>
 
       <ScanProgressPanel run={current} loading={historyLoading} unavailable={historyUnavailable} stopping={stopping === current?.run_id} onStop={() => { if (current) void stopScan(current); }} onRefresh={() => setRefresh((value) => value + 1)} />
-      <section className="panel scan-history-panel">
-        <div className="panel-heading">
-          <h2>{t("autoScan.historyTitle")}</h2>
-          <button className="button button-secondary" type="button" onClick={() => void startScan()} disabled={starting || hasRunningScan}>
-            {starting ? <LoaderCircle size={15} className="spin" /> : <Play size={15} />}{t("autoScan.start")}
-          </button>
-        </div>
-        {historyLoading ? <div className="loading-inline"><LoaderCircle size={18} className="spin" />{t("autoScan.loadingHistory")}</div> : (
-          <div className="table-scroll scan-history-scroll" tabIndex={0} role="region" aria-label={t("autoScan.historyTitle")}>
-            <table className="scan-history-table">
-              <thead><tr><th>{t("autoScan.started")}</th><th>{t("autoScan.status")}</th><th>{t("autoScan.findings")}</th><th>{t("autoScan.duration")}</th><th>{t("autoScan.artifacts")}</th></tr></thead>
-              <tbody>
-                {runs.length ? visibleRuns.map((run) => <tr key={run.run_id}>
-                  <td><span className="mono">{formatDate(run.started_at)}</span></td>
-                  <td><ScanStatus run={run} /></td>
-                  <td><SeverityBreakdown findings={run.findings} /></td>
-                  <td>{run.duration_seconds === null ? "—" : `${Math.floor(run.duration_seconds / 60)}m${run.duration_seconds % 60}s`}</td>
-                  <td className="scan-artifacts">
-                    {run.html_available && <a href={`/api/workspaces/${workspaceId}/scans/${encodeURIComponent(run.run_id)}/artifacts/html`} target="_blank" rel="noreferrer"><FileText size={14} />HTML</a>}
-                    {run.pdf_available && <a href={`/api/workspaces/${workspaceId}/scans/${encodeURIComponent(run.run_id)}/artifacts/pdf`} target="_blank" rel="noreferrer"><FileText size={14} />PDF</a>}
-                    {!run.html_available && !run.pdf_available && "—"}
-                  </td>
-                </tr>) : <tr><td colSpan={5} className="empty-table">{t("autoScan.noHistory")}</td></tr>}
-              </tbody>
-            </table>
-          </div>
-        )}
-        {pageCount > 1 && <div className="scan-history-pagination">
-          <button className="button button-secondary" type="button" disabled={historyPage === 0} onClick={() => setHistoryPage((page) => page - 1)}>{t("autoScan.previous")}</button>
-          <span className="muted">{t("autoScan.pageOf", { current: historyPage + 1, total: pageCount })}</span>
-          <button className="button button-secondary" type="button" disabled={historyPage >= pageCount - 1} onClick={() => setHistoryPage((page) => page + 1)}>{t("autoScan.next")}</button>
-        </div>}
-      </section>
-      <ScanFindingsPanel runs={runs} loading={historyLoading} unavailable={historyUnavailable} onIgnore={async (runId, findingIndex) => {
-        const next = await dashboardApi.ignoreScanFinding(workspaceId, runId, findingIndex);
-        setRuns(next);
-      }} />
+      <SectionTabs<"issues" | "history"> label={t("autoScan.title")} selected={tab} onChange={setTab} items={[
+        { id: "issues", label: t("autoScan.issuesTitle"), icon: ListChecks, content: issues },
+        { id: "history", label: t("autoScan.historyTitle"), icon: History, count: runs.length, content: history },
+      ]} />
     </div>
   );
 }

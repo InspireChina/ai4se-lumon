@@ -27,7 +27,8 @@ import { AutoTestPage } from "../features/autoTest/AutoTestPage";
 import { CapabilitiesPage } from "../features/capabilities/CapabilitiesPage";
 import { SkillsPage } from "../features/skills/SkillsPage";
 import { FlowsPage } from "../features/flows/FlowsPage";
-import { WorkspaceSettingsPanels } from "../features/settings/WorkspaceSettingsPanels";
+import { useAccent, Appearance } from "../features/settings/Appearance";
+import { WorkspaceSettingsPanels, type SettingsSection } from "../features/settings/WorkspaceSettingsPanels";
 import { WorkspaceOnboarding } from "../features/workspaces/WorkspaceOnboarding";
 import { WorkspaceOverview } from "../features/workspaces/WorkspaceOverview";
 import { RepositoriesPage } from "../features/workspaces/RepositoriesPage";
@@ -45,10 +46,21 @@ import type {
   WorkspaceSettings,
 } from "../shared/types";
 
-const autoTestSettingsHash = "#auto-test-settings";
+function initialSection(): SettingsSection {
+  switch (window.location.hash) {
+    case "#auto-test-platforms":
+    case "#auto-test-settings": return "auto-test";
+    case "#auto-delivery-settings": return "auto-delivery";
+    case "#auto-scan-settings": return "auto-scan";
+    case "#agent-settings": return "agent";
+    default: return "general";
+  }
+}
 
 export function App(): React.JSX.Element {
   const { t } = useI18n();
+  const appearance = useAccent();
+  const [settingsSection, setSettingsSection] = useState(initialSection);
   const initialNavigation = readNavigation(window.location.search);
   const [workspaces, setWorkspaces] = useState<WorkspaceListItem[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(initialNavigation.workspaceId);
@@ -73,6 +85,7 @@ export function App(): React.JSX.Element {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [addingWorkspace, setAddingWorkspace] = useState(false);
   const focusAutoTestSettings = useRef(false);
+  const navigation = useRef<HTMLElement>(null);
   const workspaceSettingsVisible = view === "settings" && !loading && !addingWorkspace
     && workspaces.length > 0 && selectedId !== null && settings?.workspace_id === selectedId;
   const hasUnsavedWorkspaceChanges = settingsDirty || agentSettingsDirty || flowsDirty || capabilitiesDirty || repositoriesDirty;
@@ -135,19 +148,23 @@ export function App(): React.JSX.Element {
   }, [selectedId, view, t]);
 
   useEffect(() => {
-    const hash = window.location.hash;
-    const autoTestLink = hash === autoTestSettingsHash || hash === "#auto-test-platforms";
-    const section = view === "settings" && (autoTestLink || focusAutoTestSettings.current) ? autoTestSettingsHash : "";
-    window.history.replaceState(null, "", writeNavigation({ workspaceId: selectedId, view }) + section);
-  }, [selectedId, view]);
+    const nav = navigation.current;
+    const active = nav?.querySelector<HTMLElement>('[aria-current="page"]');
+    if (nav && active && nav.scrollWidth > nav.clientWidth) {
+      nav.scrollLeft = active.offsetLeft - (nav.clientWidth - active.offsetWidth) / 2;
+    }
+  }, [view, loading, addingWorkspace, t]);
 
   useEffect(() => {
-    if (!workspaceSettingsVisible || window.location.hash !== autoTestSettingsHash) return;
-    const section = document.getElementById("auto-test-settings");
-    if (focusAutoTestSettings.current) section?.focus({ preventScroll: true });
+    const section = view === "settings" && settingsSection !== "general" ? "#" + settingsSection + "-settings" : "";
+    window.history.replaceState(null, "", writeNavigation({ workspaceId: selectedId, view }) + section);
+  }, [selectedId, view, settingsSection]);
+
+  useEffect(() => {
+    if (!workspaceSettingsVisible || !focusAutoTestSettings.current) return;
+    document.getElementById("auto-test-settings")?.focus({ preventScroll: true });
     focusAutoTestSettings.current = false;
-    section?.scrollIntoView?.({ block: "start" });
-  }, [selectedId, workspaceSettingsVisible]);
+  }, [workspaceSettingsVisible]);
 
   useEffect(() => {
     if (!notice) return;
@@ -182,7 +199,7 @@ export function App(): React.JSX.Element {
     setAddingWorkspace(false);
   }
 
-  function changeView(nextView: View): void {
+  function changeView(nextView: View, section: SettingsSection = "general"): void {
     if (nextView === view) return;
     const currentViewDirty = view === "settings"
       ? settingsDirty || agentSettingsDirty
@@ -199,6 +216,7 @@ export function App(): React.JSX.Element {
     setFlowsDirty(false);
     setCapabilitiesDirty(false);
     setRepositoriesDirty(false);
+    setSettingsSection(section);
     setView(nextView);
   }
 
@@ -316,7 +334,7 @@ export function App(): React.JSX.Element {
             </div>
           </div>
         </div>
-        <nav className="side-nav" aria-label={t("app.dashboardSections")}>
+        <nav ref={navigation} className="side-nav" aria-label={t("app.dashboardSections")}>
           <p className="nav-group-label">{t("app.workspaceGroup")}</p>
           <button className={view === "overview" ? "active" : ""} title={viewLabels.overview} aria-label={viewLabels.overview} aria-current={view === "overview" ? "page" : undefined} type="button" onClick={() => changeView("overview")}><LayoutDashboard size={17} /><span>{viewLabels.overview}</span></button>
           <button className={view === "settings" ? "active" : ""} title={viewLabels.settings} aria-label={viewLabels.settings} aria-current={view === "settings" ? "page" : undefined} type="button" onClick={() => changeView("settings")}><Settings size={17} /><span>{viewLabels.settings}</span></button>
@@ -344,7 +362,7 @@ export function App(): React.JSX.Element {
         aria-controls="dashboard-navigation"
         aria-label={sidebarCollapsed ? t("app.expandNavigation") : t("app.collapseNavigation")}
         title={sidebarCollapsed ? t("app.expandNavigation") : t("app.collapseNavigation")}
-      >{sidebarCollapsed ? <ChevronRight size={15} /> : <ChevronLeft size={15} />}</button>
+      ><ChevronLeft size={15} aria-hidden="true" /></button>
 
       <div className="main-shell">
         <header className="topbar">
@@ -358,19 +376,22 @@ export function App(): React.JSX.Element {
         </header>
         {error && <Notice type="error" message={error} onClose={() => setError(null)} closeLabel={t("app.close")} />}
         <main className="content-area">
-          {selectedId && view === "overview" && overview && <WorkspaceOverview overview={overview} settings={settings} agentSettings={agentSettings} onNavigate={changeView} onOpenWorkflow={openWorkflow} onRefresh={() => void refreshCurrent()} refreshing={refreshing} />}
+          {selectedId && view === "overview" && overview?.workspace_id === selectedId && <WorkspaceOverview key={selectedId} overview={overview} settings={settings} agentSettings={agentSettings} onNavigate={changeView} onOpenWorkflow={openWorkflow} onRefresh={() => void refreshCurrent()} refreshing={refreshing} />}
           {selectedId && view === "repositories" && overview?.workspace_id === selectedId && <RepositoriesPage key={selectedId} overview={overview} onRefresh={refreshCurrent} onDirtyChange={setRepositoriesDirty} onNotice={(message) => { if (selectedWorkspace.current === workspaceSelection) setNotice(message); }} />}
           {selectedId && view === "repositories" && overview?.workspace_id !== selectedId && !error && <div className="loading-inline"><LoaderCircle className="spin" size={22} />{t("app.readingWorkspace")}</div>}
-          {selectedId && view === "settings" && settings?.workspace_id === selectedId && <div className="page-stack">
+          {selectedId && view === "settings" && settings?.workspace_id === selectedId && <div className="page-stack settings-home">
             <WorkspaceSettingsPanels key={`workspace-settings-${selectedId}`} settings={settings} onSave={saveSettings} onSaveAutoTest={saveAutoTestSettings}
-              onTest={testSettings} onDirtyChange={setSettingsDirty} onError={setError} />
-            {agentSettings && <AgentSettingsPage key={selectedId} workspaceId={selectedId ?? undefined} settings={agentSettings} workspaces={workspaces} onSave={saveAgentSettings} onDirtyChange={setAgentSettingsDirty} />}
+              onTest={testSettings} onDirtyChange={setSettingsDirty} onError={setError}
+              section={settingsSection} onSelect={setSettingsSection} agentDirty={agentSettingsDirty}
+              appearance={<Appearance {...appearance} />}>
+              {agentSettings && <AgentSettingsPage key={selectedId} workspaceId={selectedId ?? undefined} settings={agentSettings} workspaces={workspaces} onSave={saveAgentSettings} onDirtyChange={setAgentSettingsDirty} />}
+            </WorkspaceSettingsPanels>
           </div>}
           {selectedId && view === "agent" && <ChatHistoryPage key={selectedId} workspaceId={selectedId} />}
-          {selectedId && view === "auto-delivery" && <AutoDeliveryPage key={selectedId} workspaceId={selectedId} onError={setError} />}
-          {selectedId && view === "auto-scan" && <AutoScanPage key={selectedId} workspaceId={selectedId} onError={setError} />}
+          {selectedId && view === "auto-delivery" && <AutoDeliveryPage key={selectedId} workspaceId={selectedId} onSettings={() => changeView("settings", "auto-delivery")} onError={setError} />}
+          {selectedId && view === "auto-scan" && <AutoScanPage key={selectedId} workspaceId={selectedId} onSettings={() => changeView("settings", "auto-scan")} onError={setError} />}
           {selectedId && view === "auto-test" && <AutoTestPage key={selectedId} workspaceId={selectedId}
-            onSettings={() => { focusAutoTestSettings.current = true; changeView("settings"); }} onError={setError} />}
+            onSettings={() => { focusAutoTestSettings.current = true; changeView("settings", "auto-test"); }} onError={setError} />}
           {selectedId && view === "flows" && <FlowsPage workspaceId={selectedId} initialDocumentId={workflowId} onDirtyChange={setFlowsDirty} onNotice={setNotice} onError={setError} />}
           {selectedId && view === "capabilities" && <CapabilitiesPage workspaceId={selectedId} onDirtyChange={setCapabilitiesDirty} onNotice={setNotice} onError={setError} />}
           {selectedId && view === "skills" && <SkillsPage key={selectedId} workspaceId={selectedId} />}

@@ -1,0 +1,180 @@
+.auto-test-case-view { overflow-wrap: anywhere; }
+.auto-test-case-view .auto-test-detail-meta > strong { color: var(--ink); font-size: 13px; }
+.auto-test-case-pager {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 4px;
+  margin-inline-start: auto;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.auto-test-case-pager span { min-width: 42px; text-align: center; }
+.auto-test-case-pager button {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--ink);
+  background: var(--panel);
+}
+.auto-test-case-pager button:disabled { color: var(--muted); }
+.auto-test-case-heading { margin: 12px 0 24px; }
+.auto-test-case-heading h1 {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 500;
+  line-height: 1.4;
+  letter-spacing: -.025em;
+  text-wrap: balance;
+  outline: none;
+}
+.auto-test-case-facts, .auto-test-case-facts > span {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.auto-test-case-facts {
+  margin-top: 12px;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.auto-test-case-facts > span + span { border-inline-start: 1px solid var(--line); padding-inline-start: 14px; }
+.auto-test-case-view .auto-test-feedback.is-failed { color: #943c35; border-color: #f3d1ca; background: #fff6f3; }
+.auto-test-case-view .auto-test-feedback.is-failed .auto-test-message svg { color: inherit; }
+.auto-test-case-view .auto-test-report-main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 22px; }
+.auto-test-case-view .auto-test-report-main > * { min-width: 0; }
+.auto-test-case-view h2 { display: flex; align-items: center; gap: 8px; }
+.auto-test-case-view section p {
+  margin: 8px 0 0;
+  white-space: pre-wrap;
+  line-height: 1.75;
+  color: #484941;
+}
+.auto-test-case-setup {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 20px;
+  padding: 18px 20px;
+  background: #f8f8f6;
+  border-radius: 12px;
+}
+.auto-test-case-setup section + section { border-inline-start: 1px solid #e5e5df; padding-inline-start: 20px; }
+.auto-test-case-setup section h2 { font-size: 14px; }
+.auto-test-case-setup section p { font-size: 13px; }
+.auto-test-observations { margin-top: 20px; }
+.auto-test-observations > div { margin-top: 12px; border-left: 2px solid var(--line); padding-left: 14px; }
+.auto-test-observations strong { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.auto-test-observations .is-matched { color: #22744e; }
+.auto-test-observations .is-unmatched { color: #ad4037; }
+.auto-test-observations strong span { margin-inline-start: auto; }
+.auto-test-case-view .auto-test-observations .auto-test-check-expected { color: var(--muted); font-size: 13px; }
+.auto-test-case-steps ol {
+  margin: 16px 0 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: step;
+}
+.auto-test-case-steps li {
+  position: relative;
+  padding-inline-start: 38px;
+  counter-increment: step;
+  min-height: 25px;
+}
+.auto-test-case-steps li:not(:last-child) { padding-bottom: 18px; }
+.auto-test-case-steps li::before {
+  content: counter(step);
+  position: absolute;
+  left: 0;
+  display: grid;
+  place-items: center;
+  width: 25px;
+  height: 25px;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  background: #f4f3ef;
+  border-radius: 50%;
+  color: #585950;
+}
+.auto-test-case-steps li:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  inset: 28px auto 3px 12px;
+  width: 1px;
+  background: var(--line);
+}
+.auto-test-case-steps li strong { font-size: 13px; line-height: 25px; }
+.auto-test-case-view .auto-test-case-steps li p { margin: 0; }
+
+
+.auto-test-case-context nav { padding: 17px 10px 10px; }
+.auto-test-case-context nav h2 { margin-inline: 10px; }
+.auto-test-case-index {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  margin-top: 10px;
+  max-height: max(320px, 42dvh);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.auto-test-case-index button {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  text-align: start;
+  padding: 10px;
+  border-radius: 8px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.auto-test-case-index .auto-test-case-status { margin-top: 2px; }
+.auto-test-case-index small { display: block; color: var(--muted); font-size: 12px; margin-bottom: 2px; }
+.auto-test-case-index button[aria-current] { background: var(--accent-soft); color: var(--accent); font-weight: 500; }
+.auto-test-case-index button[aria-current] small { color: inherit; }
+.auto-test-case-index button:focus-visible { outline-offset: -3px; }
+.auto-test-case-criteria { border-top: 1px solid var(--line-soft); padding-top: 18px; }
+.auto-test-case-criteria dl { margin: 12px 0 0; }
+.auto-test-case-criteria dl > div { display: grid; grid-template-columns: 48px minmax(0, 1fr); line-height: 1.65; gap: 8px; }
+.auto-test-case-criteria dl > div + div { margin-top: 12px; }
+.auto-test-case-criteria dt { font-weight: 500; color: var(--copper); }
+.auto-test-case-criteria dd { margin: 0; white-space: pre-wrap; }
+.auto-test-case-view .auto-test-case-criteria p { margin-top: 3px; font-size: 13px; color: var(--copper); }
+@media (hover: hover) and (pointer: fine) {
+  .auto-test-case-index button:not([aria-current]):hover,
+  .auto-test-case-pager button:enabled:hover { background: #f6f6f3; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .auto-test-case-pager button, .auto-test-case-index button { transition: background-color 150ms ease-out; }
+}
+@container auto-test (max-width: 720px) {
+  .auto-test-case-heading h1 { font-size: 22px; }
+  .auto-test-case-heading { margin-bottom: 18px; }
+}
+@container auto-test (max-width: 540px) {
+  .auto-test-case-heading h1 { font-size: 20px; }
+  .auto-test-case-facts { gap: 8px; font-size: 12px; }
+  .auto-test-case-facts > span + span { padding-inline-start: 8px; }
+  .auto-test-case-view .auto-test-report-main { gap: 20px; }
+  .auto-test-case-setup { grid-auto-flow: row; padding: 15px; gap: 14px; }
+  .auto-test-case-setup section + section { border-inline-start: 0; padding: 0; }
+  .auto-test-case-view .auto-test-detail-meta { gap: 6px; }
+  .auto-test-case-view .auto-test-detail-meta > strong,
+  .auto-test-case-view .auto-test-detail-meta > svg:last-of-type { display: none; }
+}
+@container auto-test (max-width: 400px) {
+  .auto-test-case-view .auto-test-detail-meta .auto-test-issue-link { display: none; }
+  .auto-test-case-view .auto-test-detail-meta > strong { display: inline; }
+  .auto-test-case-pager button { width: 32px; }
+  .auto-test-case-pager span { min-width: 32px; }
+}

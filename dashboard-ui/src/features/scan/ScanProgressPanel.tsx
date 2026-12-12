@@ -46,7 +46,7 @@ export function ScanProgressPanel({ run, loading, unavailable, stopping = false,
     <div className="panel-heading">
       <h2>{t("autoScan.progress")}</h2>
       <div className="panel-actions">
-        {live && <span className="status-pill status-warning"><Clock3 size={13} aria-hidden="true" />{t("autoDelivery.live")}</span>}
+        {live && <span className="status-pill status-live"><Clock3 size={13} aria-hidden="true" />{t("autoDelivery.live")}</span>}
         {live && <button className="button button-secondary" type="button" onClick={onStop} disabled={loading || unavailable || stopping || run.stopping !== false} title={run.stopping == null ? t("autoScan.stopUnavailable") : undefined}>
           {stopping || run.stopping ? <LoaderCircle size={15} className="spin" aria-hidden="true" /> : <Square size={15} aria-hidden="true" />}{t(stopping || run.stopping ? "autoScan.stopping" : "autoScan.stop")}
         </button>}
@@ -59,6 +59,8 @@ export function ScanProgressPanel({ run, loading, unavailable, stopping = false,
         <div className="delivery-facts">
           <div><span>{t("autoScan.status")}</span><ScanStatus run={run} /></div>
           <div><span>{t("autoScan.currentStage")}</span><strong>{successful ? t("autoScan.completed") : labels[stages[stageIndex]] ?? run.phase}</strong></div>
+          <div><span>{t("overview.repositories")}</span><strong>{run.repositories_scanned}</strong></div>
+          <div><span>{t("autoScan.findings")}</span><strong>{run.findings.length}</strong></div>
           <div><span>{t("autoScan.started")}</span><strong>{new Date(run.started_at).toLocaleString(locale, { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</strong></div>
           <div><span>{t("autoScan.duration")}</span><strong className="scan-progress-duration">{scanDuration(run, now)}</strong></div>
         </div>
@@ -85,7 +87,7 @@ export function ScanProgressPanel({ run, loading, unavailable, stopping = false,
 
 export function ScanStatus({ run }: { run: ScanRun }): React.JSX.Element {
   const { t } = useI18n();
-  const tone = run.state === "completed" ? "status-ready" : run.state === "failed" ? "status-danger" : run.state === "stopped" ? "status-neutral" : "status-warning";
+  const tone = run.state === "running" ? "status-live" : run.state === "completed" ? "status-ready" : run.state === "failed" ? "status-danger" : run.state === "stopped" ? "status-neutral" : "status-warning";
   const labels: Record<string, string> = {
     running: t("autoScan.running"), completed: t("autoScan.completed"),
     completed_with_findings: t("autoScan.completed_with_findings"),

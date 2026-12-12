@@ -1,16 +1,47 @@
-import { FlaskConical, LoaderCircle, Save } from "lucide-react";
+import { ChevronDown, FlaskConical, LoaderCircle, Save } from "lucide-react";
 import { useEffect, useState } from "react";
-import { ApiError } from "../../app/api";
+import { ApiError, dashboardApi } from "../../app/api";
 import { useI18n } from "../../shared/i18n";
 import { describeSchedule } from "../../shared/schedule";
-import type { AutoTestSettings } from "../../shared/types";
+import type { AutoTestSettings, JiraColumn, JiraSettings } from "../../shared/types";
 import { AutoTestPlatforms } from "./AutoTestPlatforms";
 import { platformLabels } from "./platformLabels";
 
 type TestControls = Pick<AutoTestSettings,
   "enabled" | "schedule_expression" | "trigger_jql" | "qa_status" | "blocked_status">;
 
-export function AutoTestSettingsPanel({ settings, onDirtyChange, onSave }: {
+function useJiraColumns(workspaceId: string, site: string, project: string) {
+  const [revision, reload] = useState(0);
+  const [lookup, setLookup] = useState<{ scope: string; columns: JiraColumn[] | null }>();
+  const scope = site && project ? `${workspaceId}/${site}/${project}/${revision}` : "";
+  useEffect(() => {
+    if (!scope) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void dashboardApi.autoTestJiraColumns(workspaceId, signal).then(columns => {
+      if (!signal.aborted) setLookup({ scope, columns });
+    }).catch(() => {
+      if (!signal.aborted) setLookup({ scope, columns: null });
+    });
+    return () => controller.abort();
+  }, [scope, workspaceId]);
+  return {
+    configured: Boolean(scope),
+    columns: lookup?.scope === scope ? lookup.columns : undefined,
+    retry: () => reload(value => value + 1),
+  };
+}
+
+function resolveColumn(columns: JiraColumn[] | null | undefined, saved: string): string {
+  const normalized = saved.trim().replace(/\s+/g, " ").toLowerCase();
+  return columns?.find(column => [column.status, ...column.aliases].some(
+    name => name.toLowerCase() === normalized,
+  ))?.status ?? "";
+}
+
+export function AutoTestSettingsPanel({ workspaceId, jira, settings, onDirtyChange, onSave }: {
+  workspaceId: string;
+  jira?: JiraSettings;
   settings?: AutoTestSettings;
   onDirtyChange: (dirty: boolean) => void;
   onSave: (update: Partial<AutoTestSettings>) => Promise<boolean>;
@@ -26,6 +57,21 @@ export function AutoTestSettingsPanel({ settings, onDirtyChange, onSave }: {
     || draft.trigger_jql !== trigger_jql || draft.qa_status !== qa_status || draft.blocked_status !== blocked_status;
   const dirty = controlsDirty || platformDirty;
   const scheduleHint = describeSchedule(draft.schedule_expression, t);
+  const { configured, columns, retry } = useJiraColumns(
+    workspaceId, jira?.site ?? settings?.jira_site ?? "", jira?.project ?? settings?.jira_project ?? "",
+  );
+  const qa = resolveColumn(columns, draft.qa_status);
+  const blocked = resolveColumn(columns, draft.blocked_status);
+  const needsColumns = draft.qa_status !== qa_status || draft.blocked_status !== blocked_status
+    || (draft.enabled && !enabled);
+  const canSave = !saving && controlsDirty && (!needsColumns || Boolean(qa && blocked && qa !== blocked));
+  const loading = configured && columns === undefined;
+  const duplicate = Boolean(qa && qa === blocked);
+  let columnNotice = "";
+  if (columns === null) columnNotice = labels.columnsFailed;
+  else if (columns?.length === 0) columnNotice = labels.noColumns;
+  else if (columns && (!qa || !blocked)) columnNotice = labels.missingColumn;
+  else if (duplicate) columnNotice = labels.distinctColumns;
 
   useEffect(() => {
     setDraft({ enabled, schedule_expression, trigger_jql, qa_status, blocked_status });
@@ -39,7 +85,7 @@ export function AutoTestSettingsPanel({ settings, onDirtyChange, onSave }: {
   }
 
   async function save(): Promise<void> {
-    if (!settings || saving || !controlsDirty) return;
+    if (!settings || !canSave) return;
     setSaving(true);
     setSaveError(undefined);
     try {
@@ -84,16 +130,32 @@ export function AutoTestSettingsPanel({ settings, onDirtyChange, onSave }: {
                   aria-labelledby="auto-test-schedule-label" aria-describedby={scheduleHint ? "auto-test-schedule-hint" : undefined}
                   onChange={(event) => edit("schedule_expression", event.target.value)} />
               </label>
-              <label>
-                <span className="field-label">{t("settings.autoTestQaStatus")}</span>
-                <input name="qa_status" className="text-input" value={draft.qa_status} required maxLength={100}
-                  onChange={(event) => edit("qa_status", event.target.value)} />
-              </label>
-              <label>
-                <span className="field-label">{t("settings.autoTestBlockedStatus")}</span>
-                <input name="blocked_status" className="text-input" value={draft.blocked_status} required maxLength={100}
-                  onChange={(event) => edit("blocked_status", event.target.value)} />
-              </label>
+              {(["qa_status", "blocked_status"] as const).map(field => {
+                const isQa = field === "qa_status";
+                const selected = isQa ? qa : blocked;
+                const saved = draft[field];
+                let placeholder = saved || labels.chooseColumn;
+                if (!configured) placeholder = labels.connectJira;
+                else if (loading) placeholder = labels.loadingColumns;
+                return <label key={field}>
+                  <span className="field-label">{t(isQa ? "settings.autoTestQaStatus" : "settings.autoTestBlockedStatus")}</span>
+                  <span className="at-jira-column">
+                    <select name={field} className="text-input" value={selected} disabled={!columns?.length}
+                      aria-busy={loading} aria-describedby={columnNotice ? "at-jira-notice" : undefined}
+                      onChange={event => edit(field, event.target.value)}>
+                      {!selected && <option value="" disabled>{placeholder}</option>}
+                      {columns?.map(column => <option key={column.status} value={column.status}>
+                        {column.label}
+                      </option>)}
+                    </select>
+                    <ChevronDown size={15} aria-hidden="true" />
+                  </span>
+                </label>;
+              })}
+              {columnNotice && <div className="at-jira-notice">
+                <span id="at-jira-notice" role="status">{columnNotice}</span>
+                {!duplicate && <button type="button" className="button button-secondary" onClick={retry}>{labels.retryColumns}</button>}
+              </div>}
               <label className="at-jql">
                 <span className="field-label">{t("settings.jiraQuery")}</span>
                 <textarea id="auto-test-jql" className="text-input text-area mono" rows={2} maxLength={8000}
@@ -108,7 +170,7 @@ export function AutoTestSettingsPanel({ settings, onDirtyChange, onSave }: {
                 onClick={() => setDraft({ enabled, schedule_expression, trigger_jql, qa_status, blocked_status })}>
                 {labels.revert}
               </button>
-              <button type="submit" className="button button-primary" disabled={saving}>
+              <button type="submit" className="button button-primary" disabled={!canSave}>
                 {saving ? <LoaderCircle size={15} className="spin" aria-hidden="true" /> : <Save size={15} aria-hidden="true" />}
                 {labels.saveTriggers}
               </button>

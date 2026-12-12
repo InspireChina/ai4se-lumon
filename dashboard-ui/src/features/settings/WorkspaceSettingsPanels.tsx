@@ -1,3 +1,5 @@
+import { Bot, FlaskConical, Rocket, ScanSearch, SlidersHorizontal } from "lucide-react";
+import { SectionTabs } from "../../shared/SectionTabs";
 import { useEffect, useRef, useState } from "react";
 import { ApiError, dashboardApi } from "../../app/api";
 import { useI18n } from "../../shared/i18n";
@@ -8,7 +10,16 @@ import { AutoTestSettingsPanel } from "./AutoTestSettingsPanel";
 import { JiraSettingsPanel } from "./JiraSettingsPanel";
 import { SettingsPage } from "./SettingsPage";
 
-export function WorkspaceSettingsPanels({ settings, onSave, onSaveAutoTest, onTest, onDirtyChange, onError }: {
+export type SettingsSection = "general" | "auto-test" | "auto-delivery" | "auto-scan" | "agent";
+
+export function WorkspaceSettingsPanels({
+  settings, onSave, onSaveAutoTest, onTest, onDirtyChange, onError, section, onSelect, appearance, agentDirty, children,
+}: {
+  section: SettingsSection;
+  onSelect: (section: SettingsSection) => void;
+  appearance: React.ReactNode;
+  agentDirty: boolean;
+  children: React.ReactNode;
   settings: WorkspaceSettings;
   onSave: (update: SettingsUpdate) => Promise<boolean>;
   onSaveAutoTest: (update: Partial<AutoTestSettings>) => Promise<AutoTestSettings | undefined>;
@@ -58,12 +69,36 @@ export function WorkspaceSettingsPanels({ settings, onSave, onSaveAutoTest, onTe
   }
 
   return <>
-    <SettingsPage settings={settings} onSave={saveSettings} onTest={onTest} onDirtyChange={setWebhookDirty} />
-    <JiraSettingsPanel workspaceId={settings.workspace_id} settings={settings.jira} onSave={saveSettings}
-      onDirtyChange={setJiraDirty} />
-    <AutoDeliverySettingsPanel settings={settings} onSave={saveSettings} onDirtyChange={setDeliveryDirty} />
-    <AutoScanSettingsPanel settings={settings} onSave={saveSettings} onDirtyChange={setScanDirty} />
-    <AutoTestSettingsPanel settings={tests}
-      onSave={saveAutoTest} onDirtyChange={setTestDirty} />
+    <div className="page-heading">
+      <h1>{t("settings.title")}</h1>
+      {(dirty || agentDirty) && <span className="unsaved-label">{t("settings.unsaved")}</span>}
+    </div>
+    <SectionTabs<SettingsSection> label={t("settings.title")} selected={section} onChange={onSelect} items={[
+      {
+        id: "general", label: t("settings.general"), icon: SlidersHorizontal, dirty: webhookDirty || jiraDirty,
+        content: <>
+          {appearance}
+          <div className="integration-grid">
+            <SettingsPage settings={settings} onSave={saveSettings} onTest={onTest} onDirtyChange={setWebhookDirty} />
+            <JiraSettingsPanel workspaceId={settings.workspace_id} settings={settings.jira} onSave={saveSettings}
+              onDirtyChange={setJiraDirty} />
+          </div>
+        </>,
+      },
+      {
+        id: "auto-delivery", label: t("app.autoDelivery"), icon: Rocket, dirty: deliveryDirty,
+        content: <AutoDeliverySettingsPanel settings={settings} onSave={saveSettings} onDirtyChange={setDeliveryDirty} />,
+      },
+      {
+        id: "auto-scan", label: t("app.autoScan"), icon: ScanSearch, dirty: scanDirty,
+        content: <AutoScanSettingsPanel settings={settings} onSave={saveSettings} onDirtyChange={setScanDirty} />,
+      },
+      {
+        id: "auto-test", label: t("app.autoTest"), icon: FlaskConical, dirty: testDirty,
+        content: <AutoTestSettingsPanel workspaceId={settings.workspace_id} jira={settings.jira} settings={tests}
+          onSave={saveAutoTest} onDirtyChange={setTestDirty} />,
+      },
+      { id: "agent", label: t("app.agentSettings"), icon: Bot, dirty: agentDirty, content: children },
+    ]} />
   </>;
 }

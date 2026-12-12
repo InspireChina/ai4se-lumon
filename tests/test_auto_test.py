@@ -5196,14 +5196,69 @@ def test_dashboard_groups_jira_issues_before_limiting_history(
 
 
 def test_jira_status_settings_round_trip_and_reject_overlapping_targets(
-    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     registry, workspace_id, _, _, _ = workspace
     service = DashboardService(registry=registry, state_root=registry.layout.root)
     client = TestClient(create_app(service))
-    path = f"/api/workspaces/{workspace_id}/auto-test/settings"
+    prefix = f"/api/workspaces/{workspace_id}/auto-test"
+    path = prefix + "/settings"
     defaults = client.get(path).json()
     assert (defaults["qa_status"], defaults["blocked_status"]) == ("IN QA", "Block")
+    fetch = AsyncMock()
+    monkeypatch.setattr("lumon.auto_test.jira_columns.run_twg_jira", fetch)
+    assert client.get(prefix + "/jira-columns").status_code == 409
+    assert client.put(path, json={"qa_status": "Custom"}).is_error
+    fetch.assert_not_awaited()
+    _service(registry, workspace_id, FakeJira())
+
+    def jira_metadata(
+        binary: str, namespace: str, *args: str, site: str, environment: Mapping[str, str]
+    ) -> tuple[int, bytes]:
+        assert binary == "twg" and site == _JIRA and environment["TWG_AGENT_DEFAULTS"] == "1"
+        if namespace == "space":
+            assert args == ("status", "query", "--id-or-key", "QADEMO")
+            reply = {
+                "statuses": [
+                    {"id": "2", "name": "Waiting on QA"},
+                    {"id": "1", "name": "Verifying"},
+                    {"id": "3", "name": "Block (migrated)"},
+                    {"id": "4", "name": "Unmapped"},
+                ]
+            }
+        elif args[0] == "query":
+            assert args[1:3] == ("--project", "QADEMO")
+            offset = int(args[4])
+            reply = {"boards": [{"id": 11 + offset}], "startAt": offset, "isLast": offset == 1}
+        else:
+            assert namespace == "board" and args[:3] == ("scope", "query", "--id")
+            assert args[4:] == ("--project", "QADEMO")
+            board = int(args[3])
+            columns = (
+                [
+                    {"name": "In QA", "statuses": [{"id": "1"}]},
+                    {"name": "Block", "statuses": [{"id": "3"}]},
+                    {"name": "Other project", "statuses": [{"id": "999"}]},
+                ]
+                if board == 11
+                else [
+                    {"name": "In QA", "statuses": [{"id": "1"}]},
+                    {"name": "Waiting", "statuses": [{"id": "2"}]},
+                ]
+            )
+            reply = {"id": board, "columnConfig": {"columns": columns}}
+        return 0, json.dumps({"data": reply}).encode()
+
+    fetch.side_effect = jira_metadata
+    columns = client.get(prefix + "/jira-columns")
+    assert columns.headers["cache-control"] == "no-store"
+    assert columns.json() == [
+        {"label": "In QA", "status": "Verifying", "aliases": []},
+        {"label": "Block", "status": "Block (migrated)", "aliases": ["Block"]},
+        {"label": "Waiting", "status": "Waiting on QA", "aliases": []},
+    ]
+    assert client.put(path, json={"qa_status": "In QA"}).status_code == 422
+    assert client.put(path, json={"qa_status": "Verifying"}).status_code == 200
     saved = client.put(path, json={"qa_status": " Verifying ", "blocked_status": "Waiting on QA"})
     assert saved.status_code == 200
     assert client.get(path).json() == saved.json()
@@ -5212,10 +5267,49 @@ def test_jira_status_settings_round_trip_and_reject_overlapping_targets(
         "Verifying",
         "Waiting on QA",
     )
+    assert client.put(path, json={"qa_status": "Unmapped"}).status_code == 422
     assert client.put(path, json={"blocked_status": "verifying"}).is_error
     assert client.put(path, json={"qa_status": ""}).status_code == 422
     assert client.put(path, json={"blocked_status": "Needs\nInput"}).status_code == 422
     assert client.get(path).json() == saved.json()
+    fetch.side_effect = TimeoutError("private details")
+    failed = client.get(prefix + "/jira-columns")
+    assert failed.status_code == 409 and "private details" not in failed.text
+    assert client.put(path, json={"blocked_status": "Block (migrated)"}).status_code == 409
+    assert client.get(path).json() == saved.json()
+    fetch.reset_mock()
+    assert client.put(path, json={"enabled": False}).status_code == 200
+    fetch.assert_not_awaited()
+
+
+def test_jira_columns_distinguish_multiple_statuses_and_reject_wrong_board(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    _service(registry, workspace_id, FakeJira())
+    board = 15
+
+    async def read(*args: str, **kwargs: object) -> tuple[int, bytes]:
+        if args[1] == "space":
+            return (
+                0,
+                b'{"data":{"statuses":[{"id":"1","name":"Queued"},{"id":"2","name":"Testing"}]}}',
+            )
+        if args[2] == "query":
+            return 0, b'{"data":{"boards":[{"id":15}],"startAt":0,"isLast":true}}'
+        group = {"name": "QA", "statuses": [{"id": "1"}, {"id": "2"}]}
+        return 0, json.dumps({"data": {"id": board, "columnConfig": {"columns": [group]}}}).encode()
+
+    monkeypatch.setattr("lumon.auto_test.jira_columns.run_twg_jira", read)
+    dashboard = DashboardService(registry=registry, state_root=registry.layout.root)
+    path = f"/api/workspaces/{workspace_id}/auto-test/jira-columns"
+    with TestClient(create_app(dashboard)) as client:
+        assert [item["label"] for item in client.get(path).json()] == [
+            "QA · Queued",
+            "QA · Testing",
+        ]
+        board = 16
+        assert client.get(path).status_code == 409
 
 
 def test_login_profile_without_password_round_trips_and_supplies_qa_username(

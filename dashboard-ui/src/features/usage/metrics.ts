@@ -37,7 +37,7 @@ export const featureNames: Record<Feature, string> = {
 };
 
 export const colors: Record<Feature, string> = {
-  agent: "#9081c6", "auto-scan": "#eaa341", "auto-test": "#4aa48e",
+  agent: "#9081c6", "auto-scan": "#4d9ab5", "auto-test": "#4aa48e",
   "auto-delivery": "#688bcf", workflow: "#cc788a",
 };
 
@@ -84,7 +84,7 @@ export function groupBy(page: UsagePage, dimension: Dimension): Group[] {
   function include(key: string, label: string, row: UsageRecord) {
     let group = groups.get(key);
     if (!group) {
-      group = { key, label, color: dimension === "feature" ? colors[row.feature] : "#ca963d", rows: [] };
+      group = { key, label, color: dimension === "feature" ? colors[row.feature] : "var(--accent)", rows: [] };
       groups.set(key, group);
     }
     group.rows.push(row);

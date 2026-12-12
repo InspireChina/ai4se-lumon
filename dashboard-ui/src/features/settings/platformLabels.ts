@@ -2,6 +2,10 @@ import type { TestPlatform } from "../../shared/types";
 import type { Locale } from "../../shared/i18n";
 
 const en = {
+  loadingColumns: "Loading Jira columns…", connectJira: "Configure Jira first", chooseColumn: "Select a column",
+  columnsFailed: "Couldn’t load Jira columns. Check the Jira connection.", noColumns: "No board columns match this Jira project.",
+  distinctColumns: "Select two different Jira statuses.",
+  missingColumn: "A saved status is no longer on the board. Select a new column.", retryColumns: "Retry",
   title: "Test platforms", add: "Add platform", edit: "Edit platform", app: "Application name",
   platform: "Platform", repo: "Workspace repository", selectRepo: "Select a repository",
   launch: "Startup command", loginAccounts: "Login accounts", noAccounts: "No accounts",
@@ -19,6 +23,10 @@ const en = {
 export type PlatformLabels = typeof en;
 
 const zhTW: PlatformLabels = {
+  loadingColumns: "正在載入 Jira 欄位…", connectJira: "請先設定 Jira", chooseColumn: "選擇看板欄位",
+  columnsFailed: "無法載入看板欄位，請檢查 Jira 連線。", noColumns: "此 Jira 專案沒有可用的看板欄位。",
+  distinctColumns: "請選擇兩個不同的 Jira 狀態。",
+  missingColumn: "已儲存的狀態已不在看板上，請重新選擇欄位。", retryColumns: "重試",
   title: "測試平台", add: "新增平台", edit: "編輯平台", app: "應用名稱", platform: "平台", repo: "工作區儲存庫",
   selectRepo: "選擇儲存庫", launch: "啟動命令", loginAccounts: "登入帳號", noAccounts: "沒有帳號",
   addAccount: "新增帳號", note: "備註", legacyAccount: "既有帳號", manage: "管理帳號", remove: "移除",
@@ -33,6 +41,10 @@ const zhTW: PlatformLabels = {
   click: "點擊", fill: "填入", wait: "等待顯示", capability: "能力對照",
 };
 const zhCN: PlatformLabels = {
+  loadingColumns: "正在加载 Jira 看板列…", connectJira: "请先配置 Jira", chooseColumn: "选择看板列",
+  columnsFailed: "无法加载看板列，请检查 Jira 连接。", noColumns: "此 Jira 项目没有可用的看板列。",
+  distinctColumns: "请选择两个不同的 Jira 状态。",
+  missingColumn: "已保存的状态已不在看板上，请重新选择看板列。", retryColumns: "重试",
   title: "测试平台", add: "添加平台", edit: "编辑平台", app: "应用名称", platform: "平台", repo: "工作区仓库",
   selectRepo: "选择仓库", launch: "启动命令", loginAccounts: "登录账号", noAccounts: "没有账号",
   addAccount: "添加账号", note: "备注", legacyAccount: "已有账号", manage: "管理账号", remove: "移除",

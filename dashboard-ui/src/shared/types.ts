@@ -46,6 +46,12 @@ export interface TestPlatformProfile {
   environments: TestPlatformEnvironment[];
 }
 
+export interface JiraColumn {
+  label: string;
+  status: string;
+  aliases: string[];
+}
+
 export interface AutoTestSettings {
   platforms?: TestPlatformProfile[] | null;
   registered_repositories?: string[];

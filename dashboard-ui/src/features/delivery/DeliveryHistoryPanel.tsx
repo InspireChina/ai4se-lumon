@@ -1,5 +1,6 @@
-import { Check, Clock3, LoaderCircle, RefreshCw, RotateCcw, Trash2, Play, Square } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Activity, Check, ChevronDown, Clock3, History, LoaderCircle, Play, RefreshCw, RotateCcw, Square, Trash2 } from "lucide-react";
+import { SectionTabs } from "../../shared/SectionTabs";
+import { Fragment, useEffect, useState } from "react";
 import { ApiError, dashboardApi } from "../../app/api";
 import { useI18n, type Translator } from "../../shared/i18n";
 import type { DeliveryActivity, DeliveryHistory, DeliveryPoll, DeliveryRun } from "../../shared/types";
@@ -11,6 +12,7 @@ export function DeliveryHistoryPanel({ workspaceId, onError }: {
   workspaceId: string; onError: (message: string | null) => void;
 }): React.JSX.Element {
   const { locale, t } = useI18n();
+  const [tab, setTab] = useState<"runs" | "polls">("runs");
   const [history, setHistory] = useState<DeliveryHistory>({ runs: [], polls: [] });
   const [activities, setActivities] = useState<Record<string, DeliveryActivity[]>>({});
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -53,8 +55,6 @@ export function DeliveryHistoryPanel({ workspaceId, onError }: {
   }, [workspaceId, selectedId, refresh, onError, t, deleting, controlling]);
 
   const current = latestDeliveryRun(history.runs);
-  const inspectedRun = history.runs.find((item) => item.run_id === selectedId);
-  const inspectedPoll = history.polls.find((item) => item.run_id === selectedId);
   const phase = current?.phase === "publish" ? "handoff" : current?.phase ?? "discover";
   const stageIndex = stages.findIndex((stage) => stage === phase);
   const reworks = deliveryReworks(current ? activities[current.run_id] ?? [] : []);
@@ -73,8 +73,20 @@ export function DeliveryHistoryPanel({ workspaceId, onError }: {
     });
   }
 
-  function select(runId: string | null): void {
-    setSelectedId(runId);
+  function inspection(item: DeliveryRun | DeliveryPoll, columns: number) {
+    if (item.run_id !== selectedId) return null;
+    return <tr className="inspection-row"><td colSpan={columns}>
+      <DeliveryInspection run={item} activity={activities[item.run_id] ?? []} timeLabel={timeLabel}
+        onClose={() => setSelectedId(null)} />
+    </td></tr>;
+  }
+
+  function inspectButton(item: DeliveryRun | DeliveryPoll, label: string) {
+    const expanded = item.run_id === selectedId;
+    return <button type="button" className="delivery-inspect" aria-expanded={expanded}
+      aria-label={t("autoDelivery.inspect") + " " + label} onClick={() => setSelectedId(expanded ? null : item.run_id)}>
+      <DeliveryStatus state={item.state} /><ChevronDown size={14} />
+    </button>;
   }
 
   async function control(item: DeliveryRun, action: "resume" | "stop"): Promise<void> {
@@ -107,13 +119,42 @@ export function DeliveryHistoryPanel({ workspaceId, onError }: {
     try {
       await dashboardApi.deleteDeliveryHistory(workspaceId, item.run_id);
       setHistory((current) => ({ ...current, runs: current.runs.filter((run) => run.run_id !== item.run_id) }));
-      if (selectedId === item.run_id) select(null);
+      if (selectedId === item.run_id) setSelectedId(null);
     } catch (reason: unknown) {
       onError(reason instanceof ApiError && reason.status !== 404 ? reason.message : t("autoDelivery.deleteFailed"));
     } finally {
       setDeleting(null);
     }
   }
+
+  const runTable = <section className="panel run-table" aria-label={t("autoDelivery.history")}>
+    <div className="table-scroll scan-history-scroll delivery-history-scroll" tabIndex={0} role="region" aria-label={t("autoDelivery.history")}>
+      <table className="scan-history-table delivery-history-table">
+        <thead><tr><th scope="col">{t("autoDelivery.story")}</th><th scope="col">{t("autoScan.started")}</th><th scope="col">{t("autoScan.status")}</th><th scope="col">{t("autoScan.duration")}</th><th scope="col">{t("autoDelivery.actions")}</th></tr></thead>
+        <tbody>{history.runs.length ? history.runs.map((item) => <Fragment key={item.run_id}><tr>
+          <td className="delivery-story-cell"><StoryLink run={item} className="delivery-story-line" showKey={false} /><small className="muted delivery-story-metadata">{item.story_key}</small></td>
+          <td>{timeLabel(item.started_at)}</td>
+          <td>{inspectButton(item, item.story_key)}</td>
+          <td>{duration(item, now)}</td>
+          <td><div className="panel-actions">{item.state !== "running" && controlButton(item)}<button className="button button-secondary delivery-history-delete" title={t("autoDelivery.delete")} type="button" aria-label={`${t("autoDelivery.delete")} ${item.story_key}`} disabled={deleting !== null || controlling !== null || item.state === "running" || history.polls.some((poll) => poll.state === "running")} onClick={() => void deleteHistory(item)}>
+            {deleting === item.run_id ? <LoaderCircle size={14} className="spin" /> : <Trash2 size={15} />}<span className="sr-only">{t("autoDelivery.delete")}</span>
+          </button></div></td>
+        </tr>{inspection(item, 5)}</Fragment>) : <tr><td colSpan={5} className="empty-table">{t("autoDelivery.noHistory")}</td></tr>}</tbody>
+      </table>
+    </div>
+  </section>;
+
+  const pollTable = <section className="panel poll-table" aria-label={t("autoDelivery.schedulerActivity")}>
+    <div className="table-scroll scan-history-scroll delivery-history-scroll" tabIndex={0} role="region" aria-label={t("autoDelivery.schedulerActivity")}>
+      <table className="scan-history-table delivery-history-table">
+        <thead><tr><th scope="col">{t("autoScan.started")}</th><th scope="col">{t("autoScan.status")}</th><th scope="col">{t("autoScan.duration")}</th></tr></thead>
+        <tbody>{history.polls.length ? history.polls.map((item) => <Fragment key={item.run_id}><tr>
+          <td>{timeLabel(item.started_at)}</td><td>{inspectButton(item, timeLabel(item.started_at))}</td>
+          <td>{duration(item, now)}</td>
+        </tr>{inspection(item, 3)}</Fragment>) : <tr><td colSpan={3} className="empty-table">{t("autoDelivery.noActivity")}</td></tr>}</tbody>
+      </table>
+    </div>
+  </section>;
 
   return <>
     <section className="panel delivery-progress-panel" aria-label={t("autoDelivery.progress")}>
@@ -149,38 +190,10 @@ export function DeliveryHistoryPanel({ workspaceId, onError }: {
         </div> : <p className="delivery-empty">{t("autoDelivery.noProgress")}</p>}
     </section>
 
-    <section className="panel" aria-label={t("autoDelivery.history")}>
-      <div className="panel-heading"><h2>{t("autoDelivery.history")}</h2><span className="muted">{history.runs.length}</span></div>
-      <div className="table-scroll scan-history-scroll delivery-history-scroll" tabIndex={0} role="region" aria-label={t("autoDelivery.history")}>
-        <table className="scan-history-table delivery-history-table">
-          <thead><tr><th scope="col">{t("autoDelivery.story")}</th><th scope="col">{t("autoScan.started")}</th><th scope="col">{t("autoScan.status")}</th><th scope="col">{t("autoScan.duration")}</th><th scope="col">{t("autoDelivery.actions")}</th></tr></thead>
-          <tbody>{history.runs.length ? history.runs.map((item) => <tr key={item.run_id}>
-            <td className="delivery-story-cell"><StoryLink run={item} className="delivery-story-line" showKey={false} /><small className="muted delivery-story-metadata">{item.story_key}</small></td>
-            <td>{timeLabel(item.started_at)}</td>
-            <td><button type="button" className="delivery-inspect" aria-label={`${t("autoDelivery.inspect")} ${item.story_key}`} onClick={() => select(item.run_id)}><DeliveryStatus state={item.state} /></button></td>
-            <td>{duration(item, now)}</td>
-            <td><div className="panel-actions">{item.state !== "running" && controlButton(item)}<button className="button button-secondary delivery-history-delete" type="button" aria-label={`${t("autoDelivery.delete")} ${item.story_key}`} disabled={deleting !== null || controlling !== null || item.state === "running" || history.polls.some((poll) => poll.state === "running")} onClick={() => void deleteHistory(item)}>
-              {deleting === item.run_id ? <LoaderCircle size={14} className="spin" /> : <Trash2 size={14} />}{t("autoDelivery.delete")}
-            </button></div></td>
-          </tr>) : <tr><td colSpan={5} className="empty-table">{t("autoDelivery.noHistory")}</td></tr>}</tbody>
-        </table>
-      </div>
-      {inspectedRun && <DeliveryInspection run={inspectedRun} activity={activities[inspectedRun.run_id] ?? []} timeLabel={timeLabel} onClose={() => select(null)} />}
-    </section>
-
-    <section className="panel" aria-label={t("autoDelivery.schedulerActivity")}>
-      <div className="panel-heading"><h2>{t("autoDelivery.schedulerActivity")}</h2></div>
-      <div className="table-scroll scan-history-scroll delivery-history-scroll" tabIndex={0} role="region" aria-label={t("autoDelivery.schedulerActivity")}>
-        <table className="scan-history-table delivery-history-table">
-          <thead><tr><th scope="col">{t("autoScan.started")}</th><th scope="col">{t("autoScan.status")}</th><th scope="col">{t("autoScan.duration")}</th></tr></thead>
-          <tbody>{history.polls.length ? history.polls.map((item) => <tr key={item.run_id}>
-            <td>{timeLabel(item.started_at)}</td><td><button className="delivery-inspect" type="button" aria-label={`${t("autoDelivery.inspect")} ${timeLabel(item.started_at)}`} onClick={() => select(item.run_id)}><DeliveryStatus state={item.state} /></button></td>
-            <td>{duration(item, now)}</td>
-          </tr>) : <tr><td colSpan={3} className="empty-table">{t("autoDelivery.noActivity")}</td></tr>}</tbody>
-        </table>
-      </div>
-      {inspectedPoll && <DeliveryInspection run={inspectedPoll} activity={activities[inspectedPoll.run_id] ?? []} timeLabel={timeLabel} onClose={() => select(null)} />}
-    </section>
+    <SectionTabs<"runs" | "polls"> label={t("autoDelivery.title")} selected={tab} onChange={setTab} items={[
+      { id: "runs", label: t("autoDelivery.history"), count: history.runs.length, icon: History, content: runTable },
+      { id: "polls", label: t("autoDelivery.schedulerActivity"), count: history.polls.length, icon: Activity, content: pollTable },
+    ]} />
   </>;
 }
 
@@ -201,7 +214,7 @@ function DeliveryInspection({ run, activity, timeLabel, onClose }: {
     </div>
     <div className="delivery-progress-body">
       {"story_key" in run && <DeliveryRework run={run} reworks={deliveryReworks(activity)} timeLabel={timeLabel} />}
-      <DeliveryActivityDetails activity={activity} live={run.state === "running"} timeLabel={timeLabel} />
+      <DeliveryActivityList activity={activity} timeLabel={timeLabel} />
     </div>
   </div>;
 }
@@ -211,25 +224,32 @@ function DeliveryActivityDetails({ activity, live, timeLabel }: {
 }): React.JSX.Element {
   const { t } = useI18n();
   return <details className="delivery-activity-details">
-    <summary>{t("autoDelivery.activity")}{live && <span className="status-pill status-warning"><Clock3 size={11} />{t("autoDelivery.live")}</span>}</summary>
-    <ol className="delivery-activity-list" aria-label={t("autoDelivery.activity")}>
-      {activity.length ? activity.map((event, index) => <li key={`${event.at}-${index}`}>
-        <time dateTime={event.at}>{timeLabel(event.at)}</time><span>{stageLabel(event.phase, t)}</span>
-        <div className="delivery-event-content">
-          <p>{event.detail}</p>
-          {event.command ? <details className="delivery-command-details">
-            <summary>{t("autoDelivery.commandDetails")}</summary>
-            <pre><code>{event.command}</code></pre>
-            <dl>
-              {event.operation_id && <><dt>{t("autoDelivery.operationId")}</dt><dd>{event.operation_id}</dd></>}
-              {event.exit_code != null && <><dt>{t("autoDelivery.exitCode")}</dt><dd>{event.exit_code}</dd></>}
-            </dl>
-            <small className="muted">{t("autoDelivery.commandPrivacy")}</small>
-          </details> : event.detail.startsWith("command execution:") && <small className="muted">{t("autoDelivery.commandUnavailable")}</small>}
-        </div>
-      </li>) : <li className="muted">{t("autoDelivery.noActivity")}</li>}
-    </ol>
+    <summary>{t("autoDelivery.activity")}{live && <span className="status-pill status-live"><Clock3 size={11} />{t("autoDelivery.live")}</span>}</summary>
+    <DeliveryActivityList activity={activity} timeLabel={timeLabel} />
   </details>;
+}
+
+function DeliveryActivityList({ activity, timeLabel }: {
+  activity: DeliveryActivity[]; timeLabel: (timestamp: string) => string;
+}): React.JSX.Element {
+  const { t } = useI18n();
+  return <ol className="delivery-activity-list" aria-label={t("autoDelivery.activity")}>
+    {activity.length ? activity.map((event, index) => <li key={`${event.at}-${index}`}>
+      <time dateTime={event.at}>{timeLabel(event.at)}</time><span>{stageLabel(event.phase, t)}</span>
+      <div className="delivery-event-content">
+        <p>{event.detail}</p>
+        {event.command ? <details className="delivery-command-details">
+          <summary>{t("autoDelivery.commandDetails")}</summary>
+          <pre><code>{event.command}</code></pre>
+          <dl>
+            {event.operation_id && <><dt>{t("autoDelivery.operationId")}</dt><dd>{event.operation_id}</dd></>}
+            {event.exit_code != null && <><dt>{t("autoDelivery.exitCode")}</dt><dd>{event.exit_code}</dd></>}
+          </dl>
+          <small className="muted">{t("autoDelivery.commandPrivacy")}</small>
+        </details> : event.detail.startsWith("command execution:") && <small className="muted">{t("autoDelivery.commandUnavailable")}</small>}
+      </div>
+    </li>) : <li className="muted">{t("autoDelivery.noActivity")}</li>}
+  </ol>;
 }
 
 function StoryLink({ run, className, showKey = true }: {
@@ -241,7 +261,8 @@ function StoryLink({ run, className, showKey = true }: {
 
 function DeliveryStatus({ state }: { state: DeliveryRun["state"] | DeliveryPoll["state"] }): React.JSX.Element {
   const { t } = useI18n();
-  const tone = state === "completed" ? "ready" : state === "failed" ? "danger" : state === "idle" ? "neutral" : "warning";
+  const tones = { completed: "ready", failed: "danger", running: "live", idle: "neutral", stopped: "neutral", blocked: "warning" };
+  const tone = tones[state];
   return <span className={`status-pill status-${tone}`}>{t(`autoDelivery.status.${state}`)}</span>;
 }
 

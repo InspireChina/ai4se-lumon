@@ -98,7 +98,7 @@ export function AutoDeliverySettingsPanel({
         </div>
       </div>
       <div className="auto-delivery-fields">
-        <div className="form-grid">
+        <div className={publishMode === "local" ? "form-grid" : "form-grid with-branch"}>
           <div>
             <FieldLabelWithHelp htmlFor="auto-delivery-schedule" helpId="auto-delivery-schedule-help"
               label={t("settings.autoDeliverySchedule")} help={t("settings.autoDeliveryScheduleHelp")} />
@@ -110,14 +110,6 @@ export function AutoDeliverySettingsPanel({
               aria-describedby="auto-delivery-schedule-help"
               onChange={(event) => setScheduleExpression(event.target.value)}
             />
-          </div>
-          <div className="field-full">
-            <FieldLabelWithHelp htmlFor="auto-delivery-jql" helpId="auto-delivery-jql-help"
-              label={t("settings.jiraQuery")} help={t("settings.autoDeliveryJqlHelp")} />
-            <textarea id="auto-delivery-jql" className="text-input text-area mono" rows={5}
-              maxLength={8000} spellCheck={false} value={triggerJql} aria-describedby="auto-delivery-jql-help"
-              placeholder={'sprint in openSprints() AND status = "To Do" AND Flagged = Impediment ORDER BY Rank ASC'}
-              onChange={(event) => setTriggerJql(event.target.value)} />
           </div>
           <div>
             <FieldLabelWithHelp htmlFor="auto-delivery-publish-mode" helpId="auto-delivery-publish-help"
@@ -151,14 +143,22 @@ export function AutoDeliverySettingsPanel({
               onChange={(event) => setTargetBranch(event.target.value)}
             />
           </div>}
-          <div className="field-full">
+          <div className="delivery-editor">
+            <FieldLabelWithHelp htmlFor="auto-delivery-jql" helpId="auto-delivery-jql-help"
+              label={t("settings.jiraQuery")} help={t("settings.autoDeliveryJqlHelp")} />
+            <textarea id="auto-delivery-jql" className="text-input text-area mono" rows={8}
+              maxLength={8000} spellCheck={false} value={triggerJql} aria-describedby="auto-delivery-jql-help"
+              placeholder={'sprint in openSprints() AND status = "To Do" AND Flagged = Impediment ORDER BY Rank ASC'}
+              onChange={(event) => setTriggerJql(event.target.value)} />
+          </div>
+          <div className="delivery-editor">
             <label className="field-label" htmlFor="auto-delivery-hooks">
               {t("settings.autoDeliveryHooks")}
             </label>
             <textarea
               id="auto-delivery-hooks"
               className="text-input text-area"
-              rows={6}
+              rows={8}
               maxLength={8000}
               value={triggerHooks}
               placeholder={t("settings.autoDeliveryHooksPlaceholder")}

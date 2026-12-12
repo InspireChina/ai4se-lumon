@@ -196,7 +196,7 @@ function Trend({ rows, range, metric, onSelect }: {
           title={[name, ...parts].join("\n")} onMouseEnter={() => setHover(i)} onFocus={() => setHover(i)}
           onBlur={() => setHover(null)} onClick={() => onSelect({ label: label(bucket), rows: bucket.rows })}>
           <span className="usage-column" style={{ height: height + "%" }}>
-            {metric === "speed" ? <i style={{ flex: 1, background: "#c8923a" }}/> :
+            {metric === "speed" ? <i style={{ flex: 1, background: "var(--accent)" }}/> :
               bucket.parts.map(part => <i key={part.feature} style={{
                 flex: part.totals[metric] ?? 0, background: colors[part.feature],
               }}/>)}

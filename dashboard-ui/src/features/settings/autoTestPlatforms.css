@@ -24,6 +24,30 @@
   gap: 7px;
 }
 
+.at-jira-column { position: relative; min-width: 0; }
+.auto-test-settings-fields .at-jira-column select {
+  appearance: none;
+  width: 100%;
+  padding-inline-end: 32px;
+  text-overflow: ellipsis;
+}
+.at-jira-column svg {
+  position: absolute;
+  inset-inline-end: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--muted);
+  pointer-events: none;
+}
+.at-jira-notice {
+  display: flex;
+  grid-column: 1 / -1;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.at-jira-notice .button { flex: none; padding: 4px 10px; }
 .auto-test-settings-fields .at-jql { grid-column: 1 / -1; }
 .auto-test-settings-fields .field-label, .at-field-title {
   margin: 0;

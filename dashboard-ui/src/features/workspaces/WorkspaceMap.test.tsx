@@ -52,7 +52,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("shows saved states and opens details
     await act(async () => button!.click());
   };
   try {
-    await act(async () => root.render(<I18nProvider><WorkspaceMap overview={overview} settings={settings} agentSettings={agent} onNavigate={onNavigate} onOpenWorkflow={onOpenWorkflow} /></I18nProvider>));
+    await act(async () => root.render(<I18nProvider><WorkspaceMap overview={overview} settings={settings} agentSettings={agent} testSchedule={{ enabled: true, schedule_expression: "*/5 * * * *" }} onNavigate={onNavigate} onOpenWorkflow={onOpenWorkflow} /></I18nProvider>));
     expect(container.querySelector(".workspace-map-hub strong")?.textContent).toBe(overview.name);
     expect(container.querySelector(".workspace-map-hub small")?.textContent).toBe(`${overview.repositories.length} ${translate(locale, "overview.repositories")}`);
     expect(container.querySelector("h2")?.textContent).toBe(translate(locale, "map.title"));
@@ -70,8 +70,9 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("shows saved states and opens details
     expect(container.querySelector("dialog h3")?.textContent).toBe(overview.name);
     await click(".workspace-map-dialog-action");
     expect(onNavigate).toHaveBeenLastCalledWith("settings");
-    for (const [index, view] of ["agent", "auto-scan", "auto-delivery"].entries()) {
+    for (const [index, view] of ["agent", "auto-scan", "auto-delivery", "auto-test"].entries()) {
       await click(`.workspace-map-node:nth-child(${index + 1})`);
+      if (view === "auto-test") expect(container.querySelector("dialog")?.textContent).toContain("*/5 * * * *");
       if (index === 0) expect(container.querySelector("dialog")?.textContent).toContain(translate(locale, "map.notDefault"));
       await click(".workspace-map-dialog-action");
       expect(onNavigate).toHaveBeenLastCalledWith(view);
@@ -148,7 +149,7 @@ it("keeps one catalog usable when the other fails and never displays raw errors"
     expect(container.textContent).toContain("Catalog unavailable. Refresh to retry.");
     expect(container.textContent).toContain("UI review");
     expect(container.textContent).not.toContain("secret response");
-    expect(container.querySelectorAll(".workspace-map-state")).toHaveLength(3);
+    expect(container.querySelectorAll(".workspace-map-state")).toHaveLength(4);
     expect(Array.from(container.querySelectorAll(".workspace-map-state")).every((node) => node.textContent === "Unknown")).toBe(true);
   } finally { await act(async () => root.unmount()); }
 });

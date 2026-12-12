@@ -200,6 +200,11 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("refreshes live progress and inspects
     const inspect = container.querySelector<HTMLButtonElement>(".delivery-history-table .delivery-inspect")!;
     await act(async () => inspect.click());
     expect(events).toHaveBeenLastCalledWith("workspace-1", "story-1");
+    expect(inspect.getAttribute("aria-expanded")).toBe("true");
+    expect(inspect.closest("tr")?.nextElementSibling?.querySelector(".delivery-activity-list")).not.toBeNull();
+    await act(async () => inspect.click());
+    expect(inspect.getAttribute("aria-expanded")).toBe("false");
+    expect(historyTable.querySelector(".inspection-row")).toBeNull();
     fetch.mockResolvedValue({ runs: [], polls: [{ ...history.polls[0]!, state: "idle", phase: "implementation", detail: "AUTO_DELIVERY_IDLE", duration_seconds: 40 }] });
     const refresh = container.querySelector<HTMLButtonElement>(".panel-actions .button")!;
     await act(async () => refresh.click());
@@ -207,6 +212,10 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("refreshes live progress and inspects
     expect(container.querySelector(".delivery-progress-story")).toBeNull();
     expect(historyTable.querySelector(".empty-table")?.getAttribute("colspan")).toBe("5");
     expect(container.querySelector(".delivery-stages")).toBeNull();
+    const panel = schedulerTable.closest<HTMLElement>('[role="tabpanel"]')!;
+    expect(panel.hidden).toBe(true);
+    await act(async () => container.querySelectorAll<HTMLButtonElement>('[role="tab"]')[1].click());
+    expect(panel.hidden).toBe(false);
     await act(async () => schedulerTable.querySelector<HTMLButtonElement>(".delivery-inspect")!.click());
     expect(events).toHaveBeenLastCalledWith("workspace-1", "poll-1");
     expect(container.querySelector(".delivery-progress-panel .delivery-facts")).toBeNull();

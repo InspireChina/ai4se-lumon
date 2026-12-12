@@ -26,8 +26,10 @@ from lumon.auto_test.config import (
     AutoTestSettings,
     Platform,
     TestEnvironment,
+    jira_status_matches,
 )
 from lumon.auto_test.diagnostics import TestRedactor
+from lumon.auto_test.jira_columns import JiraColumn, jira_columns
 from lumon.auto_test.model import (
     ISSUE_PATTERN,
     AcceptanceCriterion,
@@ -268,6 +270,13 @@ def add_auto_test_routes(
             service.settings_store.load(workspace_id).auto_test, workspace_id, registration.path
         )
 
+    @router.get(path + "/jira-columns")
+    async def columns(workspace_id: UUID, response: Response) -> tuple[JiraColumn, ...]:
+        workspace_path(workspace_id)
+        response.headers["Cache-Control"] = "no-store"
+        saved = service.settings_store.load(workspace_id).auto_test
+        return await jira_columns(saved.jira_site, saved.jira_project)
+
     @router.put(path + "/settings", response_model=PlatformControls)
     async def update_settings(
         request: Request, response: Response, workspace_id: UUID
@@ -297,8 +306,25 @@ def add_auto_test_routes(
             getattr(current.auto_test, field) != getattr(effective, field)
             for field in ("enabled", "jira_site", "jira_project", "trigger_jql")
         )
+        check_columns = (
+            effective.qa_status != current.auto_test.qa_status
+            or effective.blocked_status != current.auto_test.blocked_status
+            or (effective.enabled and not current.auto_test.enabled)
+        )
+        if check_columns:
+            options = await jira_columns(effective.jira_site, effective.jira_project)
+            for field in ("qa_status", "blocked_status"):
+                target = getattr(effective, field)
+                unchanged = target == getattr(current.auto_test, field)
+                if not any(
+                    target == option.status
+                    or (unchanged and jira_status_matches(option.status, target))
+                    for option in options
+                ):
+                    raise InvalidInputError("Select a current Jira board column for each status.")
         if check_jira:
             await service.jira(effective.jira_site).candidate(effective, frozenset())
+        if check_jira or check_columns:
             latest = service.settings_store.load(workspace_id)
             if latest.auto_test != current.auto_test:
                 raise PreflightError("Auto Test settings changed. Reload before saving again.")

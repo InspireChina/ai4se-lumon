@@ -3,8 +3,113 @@ import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { dashboardApi } from "../../app/api";
 import { I18nProvider } from "../../shared/i18n";
-import type { AutoTestRun, AutoTestRunDetail } from "../../shared/types";
+import type { AutoTestCaseDetail, AutoTestRun, AutoTestRunDetail } from "../../shared/types";
 import { AutoTestPage } from "./AutoTestPage";
+
+it("preserves the filter across tabs and only navigates between matching test cases", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  localStorage.setItem("lumon.locale", "en");
+  const run: AutoTestRun = {
+    run_id: "latest", issue_key: "QA-2", issue_title: "Submit survey", jira_site: "qa.atlassian.net",
+    started_at: "2026-01-01T00:00:00Z", finished_at: "2026-01-01T00:01:00Z", status: "completed",
+    phase: "finished", detail: "", attempt_count: 1, stopping: false, publishable: false,
+    counts: { passed: 1, failed: 2 }, artifacts: [], jira: { status: "pending", detail: "", comment_id: null },
+  };
+  const example: AutoTestCaseDetail = {
+    case_id: "TC-1", title: "Submit", primary_platform: "ios", platforms: ["ios"], targets: [["ios", "Survey"]],
+    path: "Happy", ac_refs: ["AC-1"], preconditions: "", test_data: "", steps: [], expected: "Saved",
+    status: "passed", detail: "", observations: [], artifacts: [],
+  };
+  vi.spyOn(dashboardApi, "autoTestSettings").mockResolvedValue({
+    enabled: true, schedule_expression: "", jira_site: run.jira_site, jira_project: "QA",
+    trigger_jql: "project = QA", qa_status: "QA", blocked_status: "Blocked",
+  });
+  vi.spyOn(dashboardApi, "autoTestHistory").mockResolvedValue({
+    runs: [run], active_run: null, attempts: [run], poll: null, starting: false,
+  });
+  vi.spyOn(dashboardApi, "autoTestRun").mockResolvedValue({
+    ...run, model_name: "", pilot: false, revisions: [], builds: {},
+    cases: [
+      example,
+      { ...example, case_id: "TC-2", title: "Resubmit", status: "failed", detail: "Duplicate submission",
+        observations: [{ platform: "ios", expected: "Reject duplicate", actual: "Saved twice", matched: false }] },
+      { ...example, case_id: "TC-3", title: "Refresh", status: "failed", ac_refs: ["AC-2"],
+        capability_checks: ["Check the submission count"] },
+    ],
+    criteria: [
+      { id: "AC-1", quote: "A survey can be submitted once.", gap: "Check duplicates" },
+      { id: "AC-2", quote: "A survey can be refreshed.", gap: null },
+    ],
+    gaps: ["Offline submission"],
+  });
+  const mount = document.createElement("div");
+  document.body.append(mount);
+  const root = createRoot(mount);
+  try {
+    await act(async () => root.render(<I18nProvider><AutoTestPage workspaceId="ws" onSettings={vi.fn()} onError={vi.fn()} /></I18nProvider>));
+    await act(async () => mount.querySelector<HTMLButtonElement>(".auto-test-open")!.click());
+    const tabs = mount.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+    const panel = () => mount.querySelector('[role="tabpanel"]:not([hidden])')!;
+    const filter = mount.querySelector<HTMLSelectElement>('select[aria-label="Filter cases by status"]')!;
+    expect(tabs).toHaveLength(3);
+    expect(tabs[0].getAttribute("aria-controls")).toBe(panel().id);
+    expect(mount.querySelector(".auto-test-summary")?.textContent?.match(/iOS · Survey/g)).toHaveLength(1);
+    await act(async () => {
+      filter.value = "failed";
+      filter.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(panel().textContent).toContain("TC-2");
+    expect(panel().textContent).not.toContain("TC-1");
+    expect(mount.querySelector(".auto-test-ring strong")?.textContent).toBe("3");
+    await act(async () => tabs[1].click());
+    expect(panel().textContent).toContain("Check duplicates");
+    expect(filter.isConnected).toBe(false);
+    await act(async () => { tabs[1].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })); });
+    expect(document.activeElement).toBe(tabs[2]);
+    expect(tabs[2].getAttribute("aria-selected")).toBe("true");
+    expect(panel().textContent).toContain("Offline submission");
+    await act(async () => { tabs[2].dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true })); });
+    expect(document.activeElement).toBe(tabs[0]);
+    expect(mount.querySelector<HTMLSelectElement>('select[aria-label="Filter cases by status"]')?.value).toBe("failed");
+    const open = () => panel().querySelector<HTMLButtonElement>(".auto-test-case")!;
+    await act(async () => open().click());
+    const title = () => mount.querySelector("#auto-test-case-title")!;
+    const previous = () => mount.querySelector<HTMLButtonElement>('button[aria-label="Previous case"]')!;
+    const next = () => mount.querySelector<HTMLButtonElement>('button[aria-label="Next case"]')!;
+    expect(document.activeElement).toBe(title());
+    expect(title().textContent).toBe("Resubmit");
+    expect(previous().disabled).toBe(true);
+    expect(mount.querySelectorAll(".auto-test-case-index button")).toHaveLength(2);
+    expect(mount.querySelector(".auto-test-case-criteria")?.textContent).toContain("Check duplicates");
+    expect(mount.querySelector(".auto-test-case-criteria")?.textContent).not.toContain("AC-2");
+    expect(mount.querySelector(".auto-test-message")?.textContent).toContain("Duplicate submission");
+    expect(mount.querySelector(".auto-test-observations")?.textContent).toContain("Reject duplicate");
+    expect(mount.querySelector(".auto-test-observations")?.textContent).toContain("Saved twice");
+    expect(mount.querySelector(".auto-test-observations")?.textContent).toContain("Not matched");
+    await act(async () => next().click());
+    expect(title().textContent).toBe("Refresh");
+    expect(next().disabled).toBe(true);
+    expect(mount.querySelector(".auto-test-case-index [aria-current]")?.textContent).toContain("TC-3");
+    expect(mount.querySelector(".auto-test-case-criteria")?.textContent).not.toContain("AC-1");
+    expect(mount.querySelector(".auto-test-case-steps")?.textContent).toContain("Check the submission count");
+    expect(mount.querySelector(".auto-test-observations")).toBeNull();
+    await act(async () => previous().click());
+    expect(title().textContent).toBe("Resubmit");
+    await act(async () => mount.querySelectorAll<HTMLButtonElement>(".auto-test-case-index button")[1].click());
+    expect(title().textContent).toBe("Refresh");
+    await act(async () => { title().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+    expect(document.activeElement).toBe(open());
+    expect(mount.querySelector<HTMLSelectElement>('select[aria-label="Filter cases by status"]')?.value).toBe("failed");
+    expect(panel().querySelectorAll(".auto-test-case")).toHaveLength(2);
+    expect(dashboardApi.autoTestRun).toHaveBeenCalledTimes(1);
+  } finally {
+    await act(async () => root.unmount());
+    mount.remove();
+    localStorage.removeItem("lumon.locale");
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
+});
 
 it("opens the running issue and switches between its saved attempts", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -65,21 +170,28 @@ it("opens the running issue and switches between its saved attempts", async () =
     const historyToggle = mount.querySelector<HTMLButtonElement>('[aria-controls="auto-test-attempts"]')!;
     expect(historyToggle.getAttribute("aria-expanded")).toBe("false");
     expect(mount.querySelectorAll(".auto-test-attempt-open")).toHaveLength(2);
-    const caseRow = mount.querySelector<HTMLDetailsElement>(".auto-test-case")!;
-    expect(caseRow.open).toBe(false);
-    await act(async () => caseRow.querySelector("summary")!.click());
-    expect(caseRow.open).toBe(true);
+    const caseRow = mount.querySelector<HTMLButtonElement>(".auto-test-case")!;
+    expect(mount.querySelector("#auto-test-case-title")).toBeNull();
+    expect(mount.querySelector(".auto-test-ring strong")?.textContent).toBe("1");
+    expect(mount.querySelector(".auto-test-outcomes .is-passed dd")?.textContent).toBe("1");
     expect(mount.textContent).toContain("app@main (12345678)");
     expect(mount.textContent).toContain("Missing evidence");
-    expect(mount.textContent).toContain("Synthetic user");
-    expect(mount.textContent).toContain("A signed-in user can save a draft.");
-    expect(mount.textContent).toContain("Click save");
     await act(async () => Array.from(mount.querySelectorAll("button")).find(button => button.textContent === "Run log")!.click());
     expect(log).toHaveBeenCalledWith("ws", run.run_id, expect.any(AbortSignal));
     expect(mount.querySelector(".auto-test-log")?.textContent).toBe("Fixture log: opening Chromium");
-    await act(async () => Array.from(mount.querySelectorAll("button")).find((button) => button.textContent === "Screenshot")!.click());
+    await act(async () => caseRow.click());
+    expect(mount.querySelector("#auto-test-case-title")?.textContent).toBe("Save draft");
+    expect(mount.querySelector(".auto-test-case-pager")).toBeNull();
+    expect(mount.querySelector(".auto-test-observations")?.textContent).toContain("Matched");
+    expect(mount.textContent).toContain("Synthetic user");
+    expect(mount.textContent).toContain("A signed-in user can save a draft.");
+    expect(mount.textContent).toContain("Click save");
+    await act(async () => mount.querySelector<HTMLButtonElement>(".auto-test-file-preview")!.click());
     expect(mount.querySelector('dialog img')?.getAttribute("src")).toContain("screen.png?inline=true");
     await act(async () => mount.querySelector<HTMLButtonElement>('dialog button[aria-label="Close"]')!.click());
+    expect(mount.querySelector("#auto-test-case-title")?.textContent).toBe("Save draft");
+    await act(async () => mount.querySelector<HTMLButtonElement>(".auto-test-case-view .auto-test-back")!.click());
+    expect(document.activeElement).toBe(mount.querySelector(".auto-test-case"));
     await act(async () => historyToggle.click());
     expect(historyToggle.getAttribute("aria-expanded")).toBe("true");
     await act(async () => mount.querySelectorAll<HTMLButtonElement>(".auto-test-attempt-open")[1].click());
@@ -87,6 +199,8 @@ it("opens the running issue and switches between its saved attempts", async () =
     expect(document.activeElement).toBe(historyToggle);
     expect(mount.querySelectorAll(".auto-test-message")).toHaveLength(1);
     expect(mount.textContent).toContain("The first build was unavailable.");
+    expect(mount.querySelector(".auto-test-outcomes")).toBeNull();
+    expect(mount.querySelector('[role="tablist"]')).toBeNull();
     expect(Array.from(mount.querySelectorAll("button")).find(item => item.textContent === "Reset")?.disabled).toBe(true);
     expect(mount.textContent).toContain("22s");
     expect(mount.textContent).not.toContain("Checking issue");
@@ -206,9 +320,20 @@ it("keeps the status filter and shows a shared blocker once without hiding other
     expect(mount.querySelector(".auto-test-table-duration span")?.textContent).toBe("1m 15s");
     await act(async () => mount.querySelector<HTMLButtonElement>(".auto-test-open")!.click());
     expect(mount.querySelectorAll(".auto-test-case")).toHaveLength(3);
+    expect(mount.querySelector(".auto-test-summary")?.textContent).toContain("iOS");
+    expect(mount.querySelector(".auto-test-outcomes .is-blocked dd")?.textContent).toBe("3");
+    expect(mount.querySelector(".auto-test-report select")).toBeNull();
+    expect(mount.querySelector(".auto-test-panels h2")?.textContent).toContain("Test cases");
     expect(mount.querySelector(".auto-test-message summary")?.textContent).toBe("Build failed");
     expect(mount.textContent?.match(/Missing dependency/g)).toHaveLength(1);
-    expect(mount.querySelector(".auto-test-cases")?.textContent).toContain("No test account");
+    await act(async () => mount.querySelector<HTMLButtonElement>(".auto-test-case")!.click());
+    expect(mount.querySelector(".auto-test-message summary")?.textContent).toBe("Build failed");
+    expect(mount.textContent?.match(/Missing dependency/g)).toHaveLength(1);
+    expect(mount.querySelector(".auto-test-observations")).toBeNull();
+    await act(async () => mount.querySelectorAll<HTMLButtonElement>(".auto-test-case-index button")[2].click());
+    expect(mount.querySelector(".auto-test-message")?.textContent).toBe("No test account");
+    expect(mount.textContent).not.toContain("Missing dependency");
+    await act(async () => mount.querySelector<HTMLButtonElement>(".auto-test-case-view .auto-test-back")!.click());
     await act(async () => mount.querySelector<HTMLButtonElement>(".auto-test-toolbar .button-secondary")!.click());
     expect(onSettings).toHaveBeenCalledOnce();
     await act(async () => mount.querySelector<HTMLButtonElement>(".auto-test-back")!.click());

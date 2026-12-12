@@ -78,6 +78,9 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("shows compact scan history with seve
     expect(container.querySelector("#auto-scan-hooks")).toBeNull();
     expect(container.querySelector('[role="switch"]')).toBeNull();
     const history = container.querySelector(".scan-history-panel");
+    expect(history?.closest<HTMLElement>('[role="tabpanel"]')?.hidden).toBe(true);
+    await act(async () => container.querySelectorAll<HTMLButtonElement>('[role="tab"]')[1].click());
+    expect(history?.closest<HTMLElement>('[role="tabpanel"]')?.hidden).toBe(false);
     const scrollRegion = history?.querySelector(".scan-history-scroll");
     expect(scrollRegion?.getAttribute("tabindex")).toBe("0");
     expect(scrollRegion?.getAttribute("role")).toBe("region");
@@ -188,12 +191,12 @@ it("discovers a newly requested scan while the start request is still pending", 
   };
   try {
     await act(async () => root.render(<I18nProvider><AutoScanPage workspaceId="workspace-id" onError={vi.fn()} /></I18nProvider>));
-    await act(async () => container.querySelector<HTMLButtonElement>(".scan-history-panel .panel-heading button")!.click());
+    await act(async () => container.querySelector<HTMLButtonElement>(".scan-start")!.click());
     expect(start).toHaveBeenCalledTimes(1);
     list.mockResolvedValue([active]);
     await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
     expect(container.querySelector(".scan-progress-panel .is-running")).not.toBeNull();
-    expect(container.querySelector<HTMLButtonElement>(".scan-history-panel .panel-heading button")!.disabled).toBe(true);
+    expect(container.querySelector<HTMLButtonElement>(".scan-start")!.disabled).toBe(true);
     await act(async () => finish({ ...active, state: "completed", phase: "completed", duration_seconds: 4 }));
     expect(container.querySelector(".scan-progress-duration")?.textContent).toBe("0m4s");
     expect(container.querySelector(".scan-progress-panel .is-running")).toBeNull();
@@ -260,7 +263,7 @@ it("requests one stop and waits for the worker to report a stopped scan", async 
     expect(button.textContent).toBe("Stopping…");
     await act(async () => accept({ accepted: true }));
     expect(button.disabled).toBe(true);
-    expect(container.querySelector(".scan-progress-panel .status-pill.status-warning")?.textContent).toContain("Live");
+    expect(container.querySelector(".scan-progress-panel .status-pill.status-live")?.textContent).toContain("Live");
     list.mockResolvedValue([{ ...active, state: "stopped", stopping: null, duration_seconds: 12 }]);
     await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
     expect(container.querySelector(".scan-progress-panel .status-neutral")?.textContent).toBe("Stopped");

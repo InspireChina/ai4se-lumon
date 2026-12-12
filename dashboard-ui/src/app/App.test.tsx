@@ -28,6 +28,13 @@ const testSettings: AutoTestSettings = {
   qa_status: "IN QA", blocked_status: "Block",
 };
 
+const jiraColumns = [
+  { label: "Block", status: "Block (migrated)", aliases: ["Block"] },
+  { label: "In QA", status: "IN QA", aliases: [] },
+  { label: "Verification", status: "Verifying", aliases: [] },
+  { label: "Waiting", status: "Waiting on QA", aliases: [] },
+];
+
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); localStorage.clear(); window.history.replaceState(null, "", "/"); });
 
 it.each([
@@ -52,6 +59,41 @@ it.each([
   } finally { await act(async () => root.unmount()); }
 });
 
+it("keeps focus, the chevron and the current page when reversing the sidebar toggle", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  localStorage.setItem("lumon.locale", "en");
+  window.history.replaceState(null, "", "?workspace=workspace-one&view=agent");
+  vi.spyOn(dashboardApi, "listWorkspaces").mockResolvedValue(workspaces);
+  vi.spyOn(dashboardApi, "getBootstrap").mockResolvedValue({ version: "1.4.9", workspace_count: 2, has_workspaces: true });
+  vi.spyOn(dashboardApi, "getAgentSettings").mockResolvedValue(agent);
+  vi.spyOn(dashboardApi, "getSettings").mockResolvedValue(settings);
+  vi.spyOn(dashboardApi, "listConversations").mockResolvedValue({ items: [], total: 0 });
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<I18nProvider><App /></I18nProvider>));
+    const toggle = container.querySelector<HTMLButtonElement>(".sidebar-toggle")!;
+    const chevron = toggle.querySelector("svg");
+    const search = container.querySelector("#chat-search");
+    expect(chevron).not.toBeNull();
+    expect(search).not.toBeNull();
+    toggle.focus();
+    for (const expanded of [false, true]) {
+      await act(async () => toggle.click());
+      expect(toggle.getAttribute("aria-expanded")).toBe(String(expanded));
+      expect(toggle.getAttribute("aria-label")).toBe(expanded ? "Collapse navigation" : "Expand navigation");
+      expect(document.activeElement).toBe(toggle);
+      expect(toggle.querySelector("svg")).toBe(chevron);
+      expect(container.querySelector("#chat-search")).toBe(search);
+      expect(container.querySelector('.side-nav [aria-current="page"]')?.getAttribute("aria-label")).toBe("Agent");
+    }
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
 it("merges history into Agent, moves global configuration to Settings and protects both settings drafts", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   localStorage.setItem("lumon.locale", "en");
@@ -71,6 +113,7 @@ it("merges history into Agent, moves global configuration to Settings and protec
   }));
   vi.spyOn(dashboardApi, "listConversations").mockResolvedValue({ items: [], total: 0 });
   vi.spyOn(dashboardApi, "autoTestSettings").mockResolvedValue(testSettings);
+  vi.spyOn(dashboardApi, "autoTestJiraColumns").mockResolvedValue(jiraColumns);
   const saveAgent = vi.spyOn(dashboardApi, "updateAgentSettings").mockImplementation(async (update) => ({
     ...agent, agent_model: update.agent_model, observability: { ...agent.observability, ...update.observability },
   }));
@@ -190,6 +233,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     ...testSettings, platforms: [adminPortal], platforms_version: "saved-platforms",
   };
   vi.spyOn(dashboardApi, "autoTestSettings").mockImplementation(async () => savedTestSettings);
+  const columns = vi.spyOn(dashboardApi, "autoTestJiraColumns").mockResolvedValue(jiraColumns);
   const saveTest = vi.spyOn(dashboardApi, "saveAutoTestSettings").mockImplementation(async (_id, update) => {
     savedTestSettings = { ...savedTestSettings, ...update };
     return savedTestSettings;
@@ -246,6 +290,11 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     await act(async () => root.render(<I18nProvider><App /></I18nProvider>));
     expect(window.location.hash).toBe("#auto-test-settings");
     const testPanel = container.querySelector("#auto-test-settings")!;
+    const tabs = container.querySelectorAll<HTMLButtonElement>(".settings-home .section-tabs button");
+    expect(tabs).toHaveLength(5);
+    expect(tabs[3].getAttribute("aria-selected")).toBe("true");
+    expect(testPanel.closest<HTMLElement>('[role="tabpanel"]')?.hidden).toBe(false);
+    expect(container.querySelectorAll('[role="tabpanel"]:not([hidden])')).toHaveLength(1);
     expect(Array.from(testPanel.querySelectorAll("h2"), (heading) => heading.textContent)).toEqual([testLabels.title]);
     expect(testPanel.querySelector(".at-platform-toolbar button")?.textContent).toBe(testLabels.add);
     expect(testPanel.querySelector(".at-card h4")?.textContent).toBe("Admin Portal");
@@ -253,10 +302,22 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     const platformGroup = testPanel.querySelector(".auto-test-settings-content .at-platforms")!;
     expect(platformGroup.previousElementSibling).toBe(testPanel.querySelector("#auto-test-schedule-form"));
     expect(testPanel.querySelector(".settings-actions")).toBeNull();
+    await act(async () => tabs[1].click());
+    expect(window.location.hash).toBe("#auto-delivery-settings");
     await edit("#auto-delivery-hooks", "Check approved Stories.\n\nVerify before delivery.");
+    expect(tabs[1].querySelector(".section-changed")).not.toBeNull();
+    await act(async () => tabs[1].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })));
+    expect(document.activeElement).toBe(tabs[2]);
+    expect(window.location.hash).toBe("#auto-scan-settings");
     await click("#auto-scan-create-jira-bugs");
     await edit("#auto-scan-lookback", "21");
+    await act(async () => tabs[2].dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true })));
+    expect(document.activeElement).toBe(tabs[0]);
+    expect(window.location.hash).toBe("");
+    expect(container.querySelectorAll(".page-heading h1")).toHaveLength(1);
     await edit("#feishu-webhook-url", "https://example.test/replacement");
+    await act(async () => tabs[1].click());
+    expect(field("#auto-delivery-hooks").value).toContain("Check approved Stories.");
     await click(".auto-delivery-settings-panel .settings-actions button");
     expect(container.querySelector(".notice-success > span")?.textContent).not.toMatch(/[.。]$/u);
     expect(container.querySelector(".notice-success > span")?.textContent).toBeTruthy();
@@ -280,9 +341,15 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     expect(window.location.search).toContain("view=auto-delivery");
     expect(container.querySelector(".settings-panel")).toBeNull();
     expect(container.querySelector(".delivery-progress-panel")).not.toBeNull();
+    await click(".automation-heading .button-secondary");
+    expect(window.location.hash).toBe("#auto-delivery-settings");
+    expect(container.querySelector('[role="tabpanel"]:not([hidden]) .auto-delivery-settings-panel')).not.toBeNull();
     await click('.side-nav button[aria-label="Auto Scan"]');
     expect(container.querySelector(".settings-panel")).toBeNull();
     expect(container.querySelector(".scan-history-panel")).not.toBeNull();
+    await click(".automation-heading .button-secondary");
+    expect(window.location.hash).toBe("#auto-scan-settings");
+    expect(container.querySelector('[role="tabpanel"]:not([hidden]) .auto-scan-settings-panel')).not.toBeNull();
     await click(autoTestNavigation);
     expect(container.querySelector(".auto-test h1")?.textContent).toBe(testLabels.title);
     expect(container.querySelector("#auto-test-settings")).toBeNull();
@@ -307,7 +374,14 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     expect(container.querySelector("#auto-test-settings #auto-test-jql")).not.toBeNull();
     expect(container.querySelector("#auto-test-settings .at-capability-settings")).toBeNull();
     expect(Array.from(container.querySelectorAll<HTMLInputElement>("#auto-test-settings #auto-test-schedule-form input"),
-      (input) => input.name)).toEqual(["schedule_expression", "qa_status", "blocked_status"]);
+      (input) => input.name)).toEqual(["schedule_expression"]);
+    const statusFields = container.querySelectorAll<HTMLSelectElement>("#auto-test-schedule-form select");
+    expect(Array.from(statusFields, select => select.name)).toEqual(["qa_status", "blocked_status"]);
+    expect(Array.from(statusFields[0].options, item => item.text)).toEqual(["Block", "In QA", "Verification", "Waiting"]);
+    expect(statusFields[0].value).toBe("IN QA");
+    expect(statusFields[1].value).toBe("Block (migrated)");
+    expect(statusFields[1].selectedOptions[0].text).toBe("Block");
+    expect(columns).toHaveBeenCalledWith("workspace-one", expect.any(AbortSignal));
     const deliveryToggle = ".auto-delivery-settings-panel .settings-toggle";
     const testToggle = "#auto-test-settings .settings-toggle";
     const toggleLabel = (selector: string) => container.querySelector(`${selector} > span`)?.textContent;
@@ -341,8 +415,12 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     expect(field(launchField).value).toBe("yarn start:dev");
     expect(saveTest).not.toHaveBeenCalled();
     await edit("#auto-test-jql", 'status = "Ready for Test"');
-    await edit('input[name="qa_status"]', "Verifying");
-    await edit('input[name="blocked_status"]', "Waiting on QA");
+    await act(async () => {
+      statusFields[0].value = "Verifying";
+      statusFields[0].dispatchEvent(new Event("change", { bubbles: true }));
+      statusFields[1].value = "Waiting on QA";
+      statusFields[1].dispatchEvent(new Event("change", { bubbles: true }));
+    });
     await click(autoTestNavigation);
     expect(confirm).toHaveBeenCalledTimes(3);
 
@@ -351,7 +429,9 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     expect(container.querySelector(`${jira} [role="status"]`)?.textContent).toBe("Connected to Jira project QA.");
     expect(save).toHaveBeenCalledTimes(3);
     expect(saveTest).not.toHaveBeenCalled();
+    const lookupsBeforeSave = columns.mock.calls.length;
     await submit(`${jira} form`);
+    expect(columns.mock.calls.length).toBe(lookupsBeforeSave + 1);
     expect(save).toHaveBeenLastCalledWith("workspace-one", {
       jira: { site: "qa.atlassian.net", project: "QA" },
     });

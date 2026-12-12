@@ -1,13 +1,18 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
+import { dashboardApi } from "../../app/api";
 import { I18nProvider, translate } from "../../shared/i18n";
 import { WorkspaceOverview } from "./WorkspaceOverview";
 
-afterEach(() => { localStorage.removeItem("lumon.locale"); });
+afterEach(() => { localStorage.removeItem("lumon.locale"); vi.restoreAllMocks(); });
 
 it("shows saved automation configuration and navigates without starting jobs", async () => {
   localStorage.setItem("lumon.locale", "en");
+  const testSettings = vi.spyOn(dashboardApi, "autoTestSettings").mockResolvedValue({
+    enabled: true, schedule_expression: "*/15 * * * *", jira_site: "", jira_project: "", trigger_jql: "",
+    qa_status: "", blocked_status: "",
+  });
   const container = document.createElement("div");
   const root = createRoot(container);
   const onNavigate = vi.fn();
@@ -16,6 +21,12 @@ it("shows saved automation configuration and navigates without starting jobs", a
     settings={{ workspace_id: "workspace-id", feishu_webhook: { enabled: false, configured: false, masked_url: null }, auto_delivery: { enabled: false, trigger_hooks: [], schedule_expression: "", jira_site: "", trigger_jql: "", publish_mode: "local", target_branch: "" }, auto_scan: { enabled: true, create_jira_bugs: false, schedule_expression: "0 12 * * 1-5", lookback_days: 7, workflow_description: "" } }}
     onRefresh={() => {}} refreshing={false} onNavigate={onNavigate} onOpenWorkflow={vi.fn()}
   /></I18nProvider>));
+  expect(testSettings).toHaveBeenCalledWith("workspace-id");
+  const tests = container.querySelectorAll<HTMLButtonElement>(".automation-summary")[2];
+  expect(tests.textContent).toContain("Auto Test");
+  expect(tests.textContent).toContain("*/15 * * * *");
+  await act(async () => tests.click());
+  expect(onNavigate).toHaveBeenLastCalledWith("auto-test");
   expect(container.textContent).toContain("0 12 * * 1-5");
   expect(container.textContent).toContain("No schedule configured");
   expect(container.querySelector(".workspace-automation")?.textContent).toContain("Saved configuration");

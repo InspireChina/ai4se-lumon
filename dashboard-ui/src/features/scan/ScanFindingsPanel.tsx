@@ -50,10 +50,7 @@ export function ScanFindingsPanel({ runs, loading, unavailable, onIgnore }: {
   }
 
   return <section className="panel scan-findings-panel" aria-labelledby="scan-findings-title">
-    <div className="panel-heading">
-      <h2 id="scan-findings-title">{t("autoScan.issuesTitle")}</h2>
-      {!loading && !unavailable && <span className="muted">{t("autoScan.issueCount", { count: visible.length, total: issues.length })}</span>}
-    </div>
+    <h2 className="sr-only" id="scan-findings-title">{t("autoScan.issuesTitle")}</h2>
     {loading ? <p className="scan-findings-empty" role="status">{t("autoScan.loadingHistory")}</p>
       : unavailable ? <p className="scan-findings-empty" role="status">{t("autoScan.issuesUnavailable")}</p>
         : <>
@@ -61,6 +58,7 @@ export function ScanFindingsPanel({ runs, loading, unavailable, onIgnore }: {
             {(["all", "open", "resolved", "ignored"] as const).map((value) => <button type="button" key={value} aria-pressed={filter === value} onClick={() => setFilter(value)}>
               {t(`autoScan.${value}`)} <span>{issues.filter(([, { finding }]) => matches(finding, value)).length}</span>
             </button>)}
+            <span className="finding-total muted">{t("autoScan.issueCount", { count: visible.length, total: issues.length })}</span>
           </div>
           <div className="scan-finding-list">
             {ignoreError && <p className="scan-findings-empty" role="alert">{ignoreError}</p>}

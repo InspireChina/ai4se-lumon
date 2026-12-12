@@ -1,13 +1,14 @@
-import { ArrowRight, Bot, FolderGit2, GitBranch, Puzzle, Rocket, ScanSearch, X } from "lucide-react";
+import { ArrowRight, Bot, FlaskConical, FolderGit2, GitBranch, Puzzle, Rocket, ScanSearch, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { dashboardApi } from "../../app/api";
 import { useI18n, type Translator } from "../../shared/i18n";
 import { describeSchedule } from "../../shared/schedule";
-import type { AgentSettings, CapabilitySummary, FlowSummary, View, WorkspaceOverview, WorkspaceSettings } from "../../shared/types";
+import type { AgentSettings, AutoTestSettings, CapabilitySummary, FlowSummary, View, WorkspaceOverview, WorkspaceSettings } from "../../shared/types";
 import "./WorkspaceMap.css";
 
 interface WorkspaceMapProps {
   overview: WorkspaceOverview;
+  testSchedule?: Pick<AutoTestSettings, "enabled" | "schedule_expression">;
   settings: WorkspaceSettings | null;
   agentSettings: AgentSettings | null;
   onNavigate: (view: View) => void;
@@ -23,7 +24,7 @@ interface Catalogs {
 }
 
 type MapFilter = "all" | "capabilities" | "workflows" | "execution";
-type Selection = { type: "workspace" | "agent" | "scan" | "delivery" }
+type Selection = { type: "workspace" | "agent" | "scan" | "delivery" | "test" }
   | { type: "capability" | "workflow"; id: string };
 
 interface MapDetail {
@@ -74,7 +75,7 @@ function MapDialog({ detail, onClose }: { detail: MapDetail; onClose: () => void
   </dialog>;
 }
 
-export function WorkspaceMap({ overview, settings, agentSettings, onNavigate, onOpenWorkflow }: WorkspaceMapProps): React.JSX.Element {
+export function WorkspaceMap({ overview, testSchedule, settings, agentSettings, onNavigate, onOpenWorkflow }: WorkspaceMapProps): React.JSX.Element {
   const { t } = useI18n();
   const [catalogs, setCatalogs] = useState<Catalogs | null>(null);
   const [filter, setFilter] = useState<MapFilter>("all");
@@ -126,6 +127,11 @@ export function WorkspaceMap({ overview, settings, agentSettings, onNavigate, on
   const capabilities = current?.capabilities;
   const flows = current?.flows;
   const currentSettings = settings?.workspace_id === overview.workspace_id ? settings : null;
+  const automation = {
+    scan: { config: currentSettings?.auto_scan, view: "auto-scan", label: t("app.autoScan"), Icon: ScanSearch },
+    delivery: { config: currentSettings?.auto_delivery, view: "auto-delivery", label: t("app.autoDelivery"), Icon: Rocket },
+    test: { config: testSchedule, view: "auto-test", label: t("app.autoTest"), Icon: FlaskConical },
+  } as const;
   const stateLabel = (enabled: boolean | undefined): string => enabled === undefined
     ? t("map.unknown") : enabled ? t("settings.enabled") : t("settings.disabled");
   const enabledClass = (enabled: boolean | undefined): string => enabled === undefined
@@ -164,13 +170,11 @@ export function WorkspaceMap({ overview, settings, agentSettings, onNavigate, on
       description: agentSettings && agentSettings.default_workspace_id !== overview.workspace_id ? t("map.notDefault") : undefined,
       rows: agentSettings ? [{ label: t("map.modelEffort"), value: `${agentSettings.agent_model} · ${agentSettings.agent_reasoning_effort}` }] : [],
       actionLabel: t("app.agentSettings"), onAction: () => onNavigate("agent") };
-  } else if (selection?.type === "scan" || selection?.type === "delivery") {
-    const isScan = selection.type === "scan";
-    const config = isScan ? currentSettings?.auto_scan : currentSettings?.auto_delivery;
-    const view = isScan ? "auto-scan" : "auto-delivery";
-    detail = { name: t(isScan ? "app.autoScan" : "app.autoDelivery"), status: stateLabel(config?.enabled),
+  } else if (selection?.type === "scan" || selection?.type === "delivery" || selection?.type === "test") {
+    const { config, view, label } = automation[selection.type];
+    detail = { name: label, status: stateLabel(config?.enabled),
       rows: [{ label: t("flows.scheduleTitle"), value: config?.schedule_expression || (config ? t("overview.unscheduled") : t("map.unknown")) }],
-      actionLabel: t(isScan ? "app.autoScan" : "app.autoDelivery"), onAction: () => onNavigate(view) };
+      actionLabel: label, onAction: () => onNavigate(view) };
   }
   useEffect(() => { if (selection && !detail) setSelection(null); }, [selection, detail]);
 
@@ -237,14 +241,17 @@ export function WorkspaceMap({ overview, settings, agentSettings, onNavigate, on
               <span className="workspace-map-exec-icon agent"><Bot size={17} /></span><span className="workspace-map-node-copy"><strong>{t("app.agentSettings")}</strong><small>{agentSettings ? `${agentSettings.agent_model} · ${agentSettings.agent_reasoning_effort}` : t("map.unknown")}</small></span>
               <span className={`workspace-map-state ${enabledClass(agentSettings?.enabled)}`}><span className={`workspace-map-dot ${enabledClass(agentSettings?.enabled)}`} aria-hidden="true" />{stateLabel(agentSettings?.enabled)}</span>
             </button>
-            <button className="workspace-map-node" type="button" onClick={() => setSelection({ type: "scan" })}>
-              <span className="workspace-map-exec-icon scan"><ScanSearch size={17} /></span><span className="workspace-map-node-copy"><strong>{t("app.autoScan")}</strong><small>{scheduleText(currentSettings?.auto_scan.schedule_expression)}</small></span>
-              <span className={`workspace-map-state ${enabledClass(currentSettings?.auto_scan.enabled)}`}><span className={`workspace-map-dot ${enabledClass(currentSettings?.auto_scan.enabled)}`} aria-hidden="true" />{stateLabel(currentSettings?.auto_scan.enabled)}</span>
-            </button>
-            <button className="workspace-map-node" type="button" onClick={() => setSelection({ type: "delivery" })}>
-              <span className="workspace-map-exec-icon delivery"><Rocket size={17} /></span><span className="workspace-map-node-copy"><strong>{t("app.autoDelivery")}</strong><small>{scheduleText(currentSettings?.auto_delivery.schedule_expression)}</small></span>
-              <span className={`workspace-map-state ${enabledClass(currentSettings?.auto_delivery.enabled)}`}><span className={`workspace-map-dot ${enabledClass(currentSettings?.auto_delivery.enabled)}`} aria-hidden="true" />{stateLabel(currentSettings?.auto_delivery.enabled)}</span>
-            </button>
+            {(["scan", "delivery", "test"] as const).map(type => {
+              const { Icon, config, label } = automation[type];
+              const state = enabledClass(config?.enabled);
+              return <button key={type} className="workspace-map-node" type="button" onClick={() => setSelection({ type })}>
+                <span className={"workspace-map-exec-icon " + type}><Icon size={17} /></span>
+                <span className="workspace-map-node-copy"><strong>{label}</strong><small>{scheduleText(config?.schedule_expression)}</small></span>
+                <span className={"workspace-map-state " + state}>
+                  <span className={"workspace-map-dot " + state} aria-hidden="true" />{stateLabel(config?.enabled)}
+                </span>
+              </button>;
+            })}
           </div>
         </section>
       </div>
