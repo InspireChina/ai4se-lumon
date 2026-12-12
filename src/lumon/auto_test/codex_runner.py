@@ -3,22 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
 import tomllib
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from pydantic import ValidationError
 
 from lumon.agents.agent.config import AgentConfig
 from lumon.agents.agent.runner import agent_codex_environment
 from lumon.auto_test.config import IDENTIFIER_PATTERN
+from lumon.auto_test.ios_host import IosHost
 from lumon.auto_test.process import build_environment
 from lumon.errors import LumonError, PreflightError
 from lumon.tools.codex import CodexTool
@@ -26,8 +28,10 @@ from lumon.tools.codex_mcp import CodexMcpManager
 from lumon.tools.codex_rpc import CodexRpc, CodexRpcError
 from lumon.version import __version__
 
+if TYPE_CHECKING:
+    from lumon.auto_test.story import StoryAgent
+
 COMPUTER_USE_SERVER = "computer-use"
-SIMULATOR_APP_ID = "com.apple.iphonesimulator"
 _COMPUTER_USE_CLIENT = Path(
     "Codex Computer Use.app/Contents/SharedSupport/SkyComputerUseClient.app/"
     "Contents/MacOS/SkyComputerUseClient"
@@ -39,9 +43,8 @@ class ComputerUseUnavailable(PreflightError):
     """Native Computer Use was unavailable before the model turn started."""
 
 
-# Jira and screenshots enter the model as data. Keep shell and unrelated tools off.
+# Only the Story thread needs a local shell. Tool transports stay read-only.
 _CONFIG = (
-    "features.shell_tool=false",
     "features.apps=false",
     "features.plugins=false",
     "features.multi_agent=false",
@@ -63,9 +66,32 @@ class AutoTestTool:
     describe: Callable[[], Awaitable[str]] | None = None
 
 
+class CommandEvidence:
+    """Keep fingerprints of short output lines for this turn, never the command or raw output."""
+
+    def __init__(self) -> None:
+        self._lines: set[bytes] = set()
+
+    def record(self, item: Mapping[str, object]) -> None:
+        if item.get("status") != "completed" or item.get("exitCode") != 0:
+            return
+        output = item.get("aggregatedOutput")
+        if not isinstance(output, str):
+            return
+        for line in output[:65536].splitlines():
+            if len(self._lines) >= 4096:
+                break
+            if line.strip() and len(line) <= 500:
+                self._lines.add(hashlib.sha256(line.strip().encode()).digest())
+
+    def contains(self, line: str) -> bool:
+        return hashlib.sha256(line.strip().encode()).digest() in self._lines
+
+
 class CodexTestRunner:
     def __init__(self, cli: CodexTool) -> None:
         self.cli = cli
+        self.story: StoryAgent | None = None
 
     async def require_ready(self) -> None:
         if not self.cli.is_available():
@@ -101,10 +127,10 @@ class CodexTestRunner:
             sorted(name for name, config in configs.items() if _qa_mcp_config(name, config))
         )
 
-    async def require_computer_use(self, workspace: Path) -> None:
+    async def require_computer_use(self, workspace: Path, host: IosHost) -> None:
         if not self.cli.is_available():
             raise ComputerUseUnavailable(_COMPUTER_USE_UNAVAILABLE)
-        async with self.session(computer_use=True, workspace=workspace) as session:
+        async with self.session(computer_use=host, workspace=workspace) as session:
             await session.check_computer_use()
 
     async def _workspace_mcp_configs(self, workspace: Path) -> dict[str, dict[str, object]]:
@@ -120,7 +146,7 @@ class CodexTestRunner:
         *,
         allowed_mcp_servers: tuple[str, ...] = (),
         workspace: Path | None = None,
-        computer_use: bool = False,
+        computer_use: IosHost | None = None,
     ) -> AsyncGenerator[CodexTestSession]:
         configs = None
         if workspace is not None and (allowed_mcp_servers or computer_use):
@@ -139,6 +165,7 @@ class CodexTestRunner:
                 workspace=workspace,
                 computer_use=computer_use,
             )
+            session.story = self.story
             try:
                 yield session
             finally:
@@ -154,9 +181,11 @@ class CodexTestSession:
         allowed_mcp_servers: tuple[str, ...] = (),
         workspace_mcp_configs: dict[str, dict[str, object]] | None = None,
         workspace: Path | None = None,
-        computer_use: bool = False,
+        computer_use: IosHost | None = None,
+        shell: bool = False,
     ) -> None:
         self.cli = cli
+        self.story: StoryAgent | None = None
         self.scratch = scratch
         self.rpc = CodexRpc(allow_tool_calls=True)
         self.thread_id: str | None = None
@@ -167,12 +196,19 @@ class CodexTestSession:
         self.workspace_mcp_configs = workspace_mcp_configs
         self.workspace = workspace
         self.computer_use = computer_use
+        self.shell = shell
+        self.commands = CommandEvidence()
         self._mcp_tools: dict[str, frozenset[str]] = {}
         self.successful_mcp_servers: set[str] = set()
+        self._reference_hashes: set[bytes] = set()
+
+    def observed_reference(self, reference: str) -> bool:
+        return hashlib.sha256(reference.encode()).digest() in self._reference_hashes
 
     async def close(self) -> None:
         await self.rpc.close(
-            kill_tools=self.computer_use
+            kill_tools=self.shell
+            or self.computer_use is not None
             or bool(self.allowed_mcp_servers)
             or not self.turn_completed
         )
@@ -198,9 +234,15 @@ class CodexTestSession:
     ) -> str:
         inputs: list[dict[str, str]] = [{"type": "text", "text": prompt}]
         self.turn_completed = False
+        self.commands = CommandEvidence()
         self.successful_mcp_servers.clear()
+        self._reference_hashes.clear()
         try:
             async with asyncio.timeout(timeout):
+                if self.story is not None:
+                    return await self.story.turn(
+                        self, prompt, tool, output_schema, instructions, timeout, screenshot
+                    )
                 thread_id = await self._thread(tool, instructions)
                 self.turn_number += 1
                 if screenshot is not None:
@@ -217,17 +259,29 @@ class CodexTestSession:
                     },
                 )
                 turn_id = _id(started.get("turn"))
-                result = await _finish_turn(
-                    self.rpc,
-                    thread_id,
-                    turn_id,
-                    tool,
-                    self._mcp_tools,
-                    self.successful_mcp_servers,
-                    computer_use=self.computer_use,
-                )
-                self.turn_completed = True
-                return result
+                try:
+                    result = await _finish_turn(
+                        self.rpc,
+                        thread_id,
+                        turn_id,
+                        tool,
+                        self._mcp_tools,
+                        self.successful_mcp_servers,
+                        reference_hashes=self._reference_hashes,
+                        computer_use=self.computer_use,
+                        commands=self.commands,
+                    )
+                    self.turn_completed = True
+                    return result
+                finally:
+                    if not self.turn_completed:
+                        # A failed driver must not keep using tools on the next case.
+                        with suppress(CodexRpcError, OSError, TimeoutError):
+                            await self.rpc.request(
+                                "turn/interrupt",
+                                {"threadId": thread_id, "turnId": turn_id},
+                                timeout=5,
+                            )
         except TimeoutError as exc:
             raise PreflightError("Codex timed out during Auto Test.") from exc
         except ValidationError as exc:
@@ -236,6 +290,84 @@ class CodexTestSession:
             raise PreflightError(
                 "Codex CLI could not complete Auto Test. Check the Agent login and CLI version."
             ) from exc
+
+    async def scoped_tools(self) -> tuple[AutoTestTool, ...]:
+        """Open a tool transport only. No model turn runs on this privileged connection."""
+        if not self.allowed_mcp_servers and self.computer_use is None:
+            return ()
+        thread = await self._thread(None, "")
+        servers = (COMPUTER_USE_SERVER,) if self.computer_use else self.allowed_mcp_servers
+        tools: list[AutoTestTool] = []
+        for server in servers:
+            if not self.computer_use and server not in self._mcp_tools:
+                continue
+            for name, descriptor in (await self._server_tools(thread, server)).items():
+                if self.computer_use:
+                    if name not in {
+                        "get_app_state",
+                        "click",
+                        "type_text",
+                        "scroll",
+                        "press_key",
+                        "drag",
+                        "move",
+                        "list_apps",
+                    }:
+                        continue
+                elif (
+                    name not in self._mcp_tools[server]
+                    or _fields(_fields(descriptor).get("annotations")).get("readOnlyHint")
+                    is not True
+                ):
+                    continue
+                tools.append(self._scoped_tool(thread, server, name, _fields(descriptor)))
+        if not tools:
+            raise PreflightError("No approved tool is available for this observation.")
+        return tuple(tools)
+
+    def _scoped_tool(
+        self, thread: str, server: str, name: str, descriptor: dict[str, object]
+    ) -> AutoTestTool:
+        async def call(arguments: object) -> dict[str, str]:
+            params = {"threadId": thread, "server": server, "tool": name, "arguments": arguments}
+            # Check scope before dispatch, including the host app on Computer Use calls.
+            self._record_call(params)
+            response = await self.rpc.request("mcpServer/tool/call", params)
+            self._record_call({**params, "status": "completed", "result": response})
+            content = response.get("content")
+            if self.computer_use and isinstance(content, list):
+                for item in cast(list[object], content):
+                    block = _fields(item)
+                    mime, image = block.get("mimeType"), block.get("data")
+                    if (
+                        block.get("type") == "image"
+                        and mime in ("image/png", "image/jpeg")
+                        and isinstance(image, str)
+                    ):
+                        return {"type": "inputImage", "imageUrl": f"data:{mime};base64,{image}"}
+            payload = response.get("structuredContent") or response.get("content")
+            report = {"isError": response.get("isError") is True, "content": payload}
+            text = json.dumps(report, ensure_ascii=False)[:65536]
+            if self.story is not None:
+                text = self.story.redact(text)
+            return {"type": "inputText", "text": text}
+
+        return AutoTestTool(
+            f"{server}/{name}",
+            str(descriptor.get("description", ""))[:500],
+            _fields(descriptor.get("inputSchema")),
+            call,
+            None,
+        )
+
+    def _record_call(self, item: dict[str, object]) -> None:
+        _record_mcp_call(
+            item,
+            self._mcp_tools,
+            self.successful_mcp_servers,
+            reference_hashes=self._reference_hashes,
+            computer_use=self.computer_use,
+        )
 
     async def _thread(self, tool: AutoTestTool | None, instructions: str) -> str:
         tool_name = tool.name if tool is not None else None
@@ -246,6 +378,10 @@ class CodexTestSession:
                 if not name.startswith("LUMON_QA_")
             }
             config = _CONFIG if self.computer_use else (*_CONFIG, "features.computer_use=false")
+            config = (
+                *config,
+                "features.shell_tool=true" if self.shell else "features.shell_tool=false",
+            )
             await self.rpc.start(self.cli.binary, self.scratch, environment, config=config)
             self.thread_id = await self._start_thread(tool, instructions)
             self.tool_name = tool_name
@@ -351,17 +487,25 @@ class CodexTestSession:
     ) -> str:
         config: dict[str, object] = {"mcp_servers": servers}
         if app_access is not None:
-            config["computer_use"] = _simulator_app_access(app_access)
+            assert self.computer_use is not None
+            config["computer_use"] = _simulator_app_access(app_access, self.computer_use)
         params: dict[str, object] = {
             "cwd": str(self.scratch),
             "model": self.cli.model,
             "approvalPolicy": "never",
-            "sandbox": "read-only",
+            "sandbox": "workspace-write" if self.shell else "read-only",
             "developerInstructions": instructions,
             "config": config,
-            "environments": [],
             "ephemeral": True,
         }
+        if self.shell:
+            config["sandbox_workspace_write"] = {
+                "network_access": True,
+                "exclude_tmpdir_env_var": True,
+                "exclude_slash_tmp": True,
+            }
+        else:
+            params["environments"] = []
         if tool is not None:
             params["dynamicTools"] = [
                 {
@@ -478,15 +622,16 @@ def _native_client(
     return None
 
 
-def _simulator_app_access(inherited: dict[str, object]) -> dict[str, object]:
+def _simulator_app_access(inherited: dict[str, object], host: IosHost) -> dict[str, object]:
     apps = _fields(_fields(inherited.get("macos")).get("bundle_ids"))
-    simulator = apps.get(SIMULATOR_APP_ID, inherited.get("default_app_access", "allow"))
+    if apps.get(host.value, inherited.get("default_app_access", "allow")) != "allow":
+        raise PreflightError(f"Computer Use access to {host.names[0]} is not allowed.")
     return {
         "default_app_access": "deny",
         "macos": {
             "bundle_ids": {
                 **dict.fromkeys(apps, "deny"),
-                SIMULATOR_APP_ID: "allow" if simulator == "allow" else "deny",
+                host.value: "allow",
             }
         },
     }
@@ -529,7 +674,9 @@ async def _finish_turn(
     mcp_tools: dict[str, frozenset[str]],
     successful_mcp_servers: set[str],
     *,
-    computer_use: bool,
+    reference_hashes: set[bytes],
+    computer_use: IosHost | None,
+    commands: CommandEvidence,
 ) -> str:
     calls: set[str] = set()
     final_text = ""
@@ -547,10 +694,15 @@ async def _finish_turn(
         if params.get("threadId") != thread_id:
             continue
         if method == "item/completed" and params.get("turnId") == turn_id:
+            item = _fields(params.get("item"))
+            if item.get("type") == "commandExecution":
+                commands.record(item)
+                continue
             text = _read_completed_item(
-                _fields(params.get("item")),
+                item,
                 mcp_tools,
                 successful_mcp_servers,
+                reference_hashes=reference_hashes,
                 computer_use=computer_use,
             )
             if text is not None:
@@ -569,10 +721,17 @@ def _read_completed_item(
     mcp_tools: dict[str, frozenset[str]],
     successful: set[str],
     *,
-    computer_use: bool,
+    reference_hashes: set[bytes],
+    computer_use: IosHost | None,
 ) -> str | None:
     if item.get("type") == "mcpToolCall":
-        _record_mcp_call(item, mcp_tools, successful, computer_use=computer_use)
+        _record_mcp_call(
+            item,
+            mcp_tools,
+            successful,
+            computer_use=computer_use,
+            reference_hashes=reference_hashes,
+        )
     text = item.get("text")
     return text if item.get("type") == "agentMessage" and isinstance(text, str) else None
 
@@ -582,14 +741,18 @@ def _record_mcp_call(
     mcp_tools: dict[str, frozenset[str]],
     successful: set[str],
     *,
-    computer_use: bool,
+    reference_hashes: set[bytes],
+    computer_use: IosHost | None,
 ) -> None:
     server, tool = item.get("server"), item.get("tool")
     if computer_use and server == COMPUTER_USE_SERVER:
         if tool == "list_apps":
             return
-        if _fields(item.get("arguments")).get("app") not in (SIMULATOR_APP_ID, "Simulator"):
-            raise PreflightError("Codex requested Computer Use outside Simulator.")
+        if _fields(item.get("arguments")).get("app") not in (
+            computer_use.value,
+            *computer_use.names,
+        ):
+            raise PreflightError(f"Codex requested Computer Use outside {computer_use.names[0]}.")
     elif (
         not isinstance(server, str)
         or not isinstance(tool, str)
@@ -604,6 +767,13 @@ def _record_mcp_call(
         and result.get("isError") is not True
     ):
         successful.add(server)
+        if not computer_use and len(reference_hashes) < 4096:
+            # Only keep bounded, per-turn fingerprints, never raw QA tool responses.
+            content = result.get("structuredContent") or result.get("content")
+            for token in re.finditer(r"[A-Za-z0-9_.-]+", json.dumps(content)[:65536]):
+                if len(reference_hashes) >= 4096:
+                    break
+                reference_hashes.add(hashlib.sha256(token[0].encode()).digest())
 
 
 async def _handle_call(
@@ -646,6 +816,7 @@ def _strict_output_schema(schema: dict[str, object]) -> dict[str, object]:
 
     strict = dict(schema)
     strict.pop("default", None)
+    strict.pop("title", None)
     for key in ("properties", "$defs"):
         if key in schema:
             children = _fields(schema[key])

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 import re
 import struct
@@ -12,8 +13,9 @@ from typing import Annotated, Literal
 
 from playwright.async_api import Locator, Page
 from playwright.async_api import TimeoutError as PlaywrightTimeout
-from pydantic import Field, StrictInt
+from pydantic import Field, StrictInt, ValidationError
 
+from lumon.auto_test.codex_runner import AutoTestTool
 from lumon.auto_test.config import TargetSetup, http_origin
 from lumon.auto_test.diagnostics import TestRedactor
 from lumon.auto_test.model import Check, Record
@@ -188,6 +190,52 @@ class Screen(ABC):
         return ""
 
 
+class _AmbiguousControl(PreflightError):
+    """No action ran. The agent can refine its selector on the same screen."""
+
+
+def browser_tool(
+    screen: Screen, *, max_calls: int = 16, login_fields: Mapping[str, str] | None = None
+) -> AutoTestTool:
+    async def use_screen(arguments: object) -> dict[str, str]:
+        try:
+            request = ScreenRequest.model_validate(arguments)
+        except ValidationError:
+            raise PreflightError("Codex requested an invalid browser action.") from None
+        action = request.action
+        if isinstance(action, LocatorFillAction) and login_fields and action.text in login_fields:
+            action = action.model_copy(update={"text": login_fields[action.text]})
+        try:
+            if action.type != "screenshot":
+                await screen.perform(action)
+        except _AmbiguousControl:
+            return {"type": "inputText", "text": "Multiple matches. Choose a unique control."}
+        except PlaywrightTimeout:
+            await screen.require_target()
+            return {
+                "type": "inputText",
+                "text": "Action timed out. Check the current state first. Never resubmit.",
+            }
+        image = await screen.screenshot()
+        return {
+            "type": "inputImage",
+            "imageUrl": "data:image/png;base64," + base64.b64encode(image).decode(),
+        }
+
+    return AutoTestTool(
+        name="test_screen",
+        description=(
+            "Prefer a unique role, label or ID. Use coordinates from the latest screen. "
+            "For login, use fill_locator with exact local placeholders only in matching "
+            "fields. Keep passwords masked. Check the result before acting again."
+        ),
+        input_schema=ScreenRequest.model_json_schema(),
+        handle=use_screen,
+        max_calls=max_calls,
+        describe=screen.visible_controls,
+    )
+
+
 def validated_png(image: bytes) -> bytes:
     if not 24 <= len(image) <= MAX_PNG_BYTES or not image.startswith(b"\x89PNG\r\n\x1a\n"):
         raise PreflightError("Auto Test could not obtain a valid PNG screenshot.")
@@ -310,7 +358,7 @@ class WebScreen(Screen):
     async def _apply_locator(self, action: LocatorAction) -> None:
         locator = self.page.locator(action.selector)
         if await locator.count() > 1:
-            raise PreflightError("The Web action selector matches more than one element.")
+            raise _AmbiguousControl("The Web action selector matches more than one element.")
         if action.type == "click_locator":
             await locator.click(timeout=5000)
         elif action.type == "fill_locator":

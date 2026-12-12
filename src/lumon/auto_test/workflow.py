@@ -1,4 +1,4 @@
-"""Load and validate the sequence diagram that guides Auto Test planning."""
+"""Load and validate the sequence diagram that guides an Auto Test Story."""
 
 from __future__ import annotations
 

@@ -247,13 +247,12 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     expect(window.location.hash).toBe("#auto-test-settings");
     const testPanel = container.querySelector("#auto-test-settings")!;
     expect(Array.from(testPanel.querySelectorAll("h2"), (heading) => heading.textContent)).toEqual([testLabels.title]);
-    expect(testPanel.querySelector(".at-platform-actions button")?.textContent).toBe(testLabels.add);
+    expect(testPanel.querySelector(".at-platform-toolbar button")?.textContent).toBe(testLabels.add);
     expect(testPanel.querySelector(".at-card h4")?.textContent).toBe("Admin Portal");
     expect(testPanel.querySelector("#auto-test-schedule-hint")?.textContent).toBe(testLabels.scheduleHint);
     const platformGroup = testPanel.querySelector(".auto-test-settings-content .at-platforms")!;
-    const scheduleSave = testPanel.querySelector<HTMLButtonElement>(".settings-actions button")!;
     expect(platformGroup.previousElementSibling).toBe(testPanel.querySelector("#auto-test-schedule-form"));
-    expect(platformGroup.compareDocumentPosition(scheduleSave) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(testPanel.querySelector(".settings-actions")).toBeNull();
     await edit("#auto-delivery-hooks", "Check approved Stories.\n\nVerify before delivery.");
     await click("#auto-scan-create-jira-bugs");
     await edit("#auto-scan-lookback", "21");
@@ -334,7 +333,13 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     await edit("#auto-delivery-hooks", "Verify release evidence.");
     const launchField = "#auto-test-settings .at-card input";
     await edit(launchField, "yarn start:dev");
-    expect(container.querySelector<HTMLButtonElement>('#auto-test-settings button[type="submit"]')?.disabled).toBe(true);
+    expect(container.querySelector("#auto-test-schedule-form .settings-actions")).toBeNull();
+    expect(container.querySelector(".at-platforms .at-platform-actions")).not.toBeNull();
+    await edit("#auto-test-jql", "not ready");
+    await click("#auto-test-schedule-form .button-secondary");
+    expect(field("#auto-test-jql").value).toBe(testSettings.trigger_jql);
+    expect(field(launchField).value).toBe("yarn start:dev");
+    expect(saveTest).not.toHaveBeenCalled();
     await edit("#auto-test-jql", 'status = "Ready for Test"');
     await edit('input[name="qa_status"]', "Verifying");
     await edit('input[name="blocked_status"]', "Waiting on QA");
@@ -354,7 +359,14 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     expect(field("#auto-delivery-jql").value).toBe('status = "Ready for Dev"');
     expect(field("#auto-test-jql").value).toBe('status = "Ready for Test"');
     expect(saveTest).not.toHaveBeenCalled();
-    await click("#auto-test-settings .settings-actions button");
+    saveTest.mockRejectedValueOnce(new ApiError(422, "Invalid trigger query."));
+    await click('#auto-test-schedule-form button[type="submit"]');
+    expect(container.querySelector('#auto-test-schedule-form [role="alert"]')?.textContent).toBe("Invalid trigger query.");
+    expect(field("#auto-test-jql").value).toBe('status = "Ready for Test"');
+    expect(container.querySelector(".notice-success")).toBeNull();
+    await click('#auto-test-schedule-form button[type="submit"]');
+    expect(container.querySelector("#auto-test-schedule-form .settings-actions")).toBeNull();
+    expect(container.querySelector(".at-platforms .at-platform-actions")).not.toBeNull();
     expect(saveTest).toHaveBeenLastCalledWith("workspace-one", {
       enabled: false, schedule_expression: testSettings.schedule_expression,
       trigger_jql: 'status = "Ready for Test"',
@@ -364,7 +376,12 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     expect(field(launchField).value).toBe("yarn start:dev");
     const platformSave = Array.from(container.querySelectorAll<HTMLButtonElement>(".at-platform-actions button"))
       .find(button => button.textContent === testLabels.save)!;
+    saveTest.mockRejectedValueOnce(new ApiError(409, "Platform settings changed."));
     await act(async () => platformSave.click());
+    expect(container.querySelector('.at-platform-actions [role="alert"]')?.textContent).toBe("Platform settings changed.");
+    expect(field(launchField).value).toBe("yarn start:dev");
+    await act(async () => platformSave.click());
+    expect(container.querySelector(".at-platform-actions")).toBeNull();
     expect(saveTest).toHaveBeenLastCalledWith("workspace-one", {
       platforms: [{ ...adminPortal, environments: [{ ...adminPortal.environments[0], startup_command: "yarn start:dev" }] }],
       platforms_version: "saved-platforms",

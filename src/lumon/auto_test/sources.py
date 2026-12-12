@@ -351,7 +351,8 @@ def _allowed_source_path(path: PurePosixPath, *, listing: bool = False) -> bool:
     return path.suffix in _SOURCE_SUFFIXES or path.name in {"Podfile", "Jenkinsfile"}
 
 
-def _source_file(root: Path, name: str, *, listing: bool = False) -> Path | None:
+def source_file(root: Path, name: str, *, listing: bool = False) -> Path | None:
+    """Resolve an allowed repository file without following links or leaving its root."""
     if not _allowed_source_path(PurePosixPath(name), listing=listing):
         return None
     path = root / name
@@ -361,9 +362,9 @@ def _source_file(root: Path, name: str, *, listing: bool = False) -> Path | None
 
 
 def _read_source(root: Path, query: str) -> str:
-    if PurePosixPath(query).name in _LOCKFILES and _source_file(root, query, listing=True):
+    if PurePosixPath(query).name in _LOCKFILES and source_file(root, query, listing=True):
         return f"Lockfile present: {query}. Use its name to identify the package manager."
-    path = _source_file(root, query)
+    path = source_file(root, query)
     if path is None:
         return "Source file is outside the allowed repository files."
     with path.open("rb") as stream:
@@ -383,7 +384,7 @@ def _list_sources(root: Path, query: str) -> str:
             relative = (Path(directory) / name).relative_to(root).as_posix()
             if (
                 needle in relative.casefold()
-                and _source_file(root, relative, listing=True) is not None
+                and source_file(root, relative, listing=True) is not None
             ):
                 results.append(relative)
                 if len(results) == 80:

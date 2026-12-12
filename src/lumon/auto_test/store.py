@@ -6,7 +6,7 @@ import fcntl
 import os
 import tempfile
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
@@ -85,6 +85,42 @@ class RunStore:
             return PollResult.model_validate_json(path.read_bytes())
         except (OSError, ValueError) as exc:
             raise PreflightError("Unable to read the Auto Test poll receipt.") from exc
+
+    def archive_issue(self, selected: TestRun, attempt_ids: tuple[UUID, ...]) -> None:
+        """Archive the confirmed card snapshot while holding the Auto Test worker lock."""
+        attempts = [
+            run
+            for run in self.list()
+            if run.workspace_id == selected.workspace_id
+            and run.jira_site.casefold() == selected.jira_site.casefold()
+            and run.issue_key == selected.issue_key
+        ]
+        if any(run.status == "running" for run in attempts):
+            raise PreflightError("Stop the running test before resetting this card.")
+        ids = {run.run_id for run in attempts}
+        if selected.run_id not in ids or len(attempt_ids) != len(ids) or set(attempt_ids) != ids:
+            raise PreflightError("The card's test history changed. Reload before resetting.")
+
+        paths = [self.directory(run.run_id) for run in attempts]
+        poll = self.latest_poll()
+        if poll and poll.run_id in ids:
+            paths.append(self.root / "poll.json")
+        parent = self.root.parent / "test-archive" / selected.issue_key
+        if parent.resolve() != parent:
+            raise PreflightError("The Auto Test archive path is unsafe.")
+        try:
+            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            prefix = datetime.now(UTC).strftime("%Y%m%d-%H%M%S-")
+            archive = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
+            with ExitStack() as rollback:
+                rollback.callback(archive.rmdir)
+                for source in paths:
+                    destination = archive / source.name
+                    source.rename(destination)
+                    rollback.callback(destination.rename, source)
+                rollback.pop_all()
+        except OSError as exc:
+            raise PreflightError("Could not archive the local Auto Test history.") from exc
 
     def stop(self, run_id: UUID) -> None:
         if self.load(run_id).status != "running":

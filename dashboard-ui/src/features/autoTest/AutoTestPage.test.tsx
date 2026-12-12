@@ -11,7 +11,7 @@ it("opens the running issue and switches between its saved attempts", async () =
   localStorage.setItem("lumon.locale", "en");
   const run: AutoTestRun = {
     run_id: "run", issue_key: "QA-1", issue_title: "Draft", jira_site: "example.atlassian.net",
-    started_at: "2026-01-01T00:05:00Z", finished_at: null, status: "running", phase: "claiming", detail: "",
+    started_at: "2026-01-01T00:05:00Z", finished_at: null, status: "running", phase: "claiming", detail: "Checking issue",
     attempt_count: 2,
     stopping: false, publishable: false, counts: {}, artifacts: [], has_log: true,
     jira: { status: "pending", detail: "", comment_id: null },
@@ -54,6 +54,7 @@ it("opens the running issue and switches between its saved attempts", async () =
     await act(async () => root.render(<I18nProvider><AutoTestPage workspaceId="ws" onSettings={vi.fn()} onError={vi.fn()} /></I18nProvider>));
     const runningCard = mount.querySelector(".auto-test-running")!;
     expect(runningCard.querySelector('[aria-current="step"]')?.textContent).toBe("Claiming Jira card");
+    expect(runningCard.querySelector(".auto-test-stages")?.textContent).toContain("Preparing data");
     expect(mount.querySelectorAll(".auto-test-history tbody tr")).toHaveLength(2);
     expect(mount.querySelector(".auto-test-open")?.textContent).toContain("2 runs");
     expect(mount.querySelector(".auto-test-open")?.textContent).toContain("example.atlassian.net");
@@ -61,7 +62,13 @@ it("opens the running issue and switches between its saved attempts", async () =
     expect(stop).toHaveBeenCalledWith("ws", run.run_id);
     await act(async () => mount.querySelector<HTMLButtonElement>("#auto-test-running-open")!.click());
     expect(history).toHaveBeenLastCalledWith("ws", run.run_id);
+    const historyToggle = mount.querySelector<HTMLButtonElement>('[aria-controls="auto-test-attempts"]')!;
+    expect(historyToggle.getAttribute("aria-expanded")).toBe("false");
     expect(mount.querySelectorAll(".auto-test-attempt-open")).toHaveLength(2);
+    const caseRow = mount.querySelector<HTMLDetailsElement>(".auto-test-case")!;
+    expect(caseRow.open).toBe(false);
+    await act(async () => caseRow.querySelector("summary")!.click());
+    expect(caseRow.open).toBe(true);
     expect(mount.textContent).toContain("app@main (12345678)");
     expect(mount.textContent).toContain("Missing evidence");
     expect(mount.textContent).toContain("Synthetic user");
@@ -73,9 +80,16 @@ it("opens the running issue and switches between its saved attempts", async () =
     await act(async () => Array.from(mount.querySelectorAll("button")).find((button) => button.textContent === "Screenshot")!.click());
     expect(mount.querySelector('dialog img')?.getAttribute("src")).toContain("screen.png?inline=true");
     await act(async () => mount.querySelector<HTMLButtonElement>('dialog button[aria-label="Close"]')!.click());
+    await act(async () => historyToggle.click());
+    expect(historyToggle.getAttribute("aria-expanded")).toBe("true");
     await act(async () => mount.querySelectorAll<HTMLButtonElement>(".auto-test-attempt-open")[1].click());
+    expect(historyToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(historyToggle);
+    expect(mount.querySelectorAll(".auto-test-message")).toHaveLength(1);
     expect(mount.textContent).toContain("The first build was unavailable.");
+    expect(Array.from(mount.querySelectorAll("button")).find(item => item.textContent === "Reset")?.disabled).toBe(true);
     expect(mount.textContent).toContain("22s");
+    expect(mount.textContent).not.toContain("Checking issue");
     expect(mount.textContent).not.toContain("Click save");
     expect(mount.querySelectorAll(".auto-test-attempt-open")[1].getAttribute("aria-current")).toBe("true");
     await act(async () => mount.querySelector<HTMLButtonElement>(".auto-test-back")!.click());
@@ -119,12 +133,17 @@ it("checks the environment and pilots only a valid issue without a trigger query
   }
   try {
     await act(async () => root.render(<I18nProvider><AutoTestPage workspaceId="ws" onSettings={vi.fn()} onError={vi.fn()} /></I18nProvider>));
+    expect(mount.querySelector(".auto-test-running")).toBeNull();
+    expect(mount.textContent).toContain("Schedule off");
     expect(button("Run now").disabled).toBe(true);
     await act(async () => button("Check environment").click());
     expect(check).toHaveBeenCalledWith("ws");
     expect(mount.textContent).toContain("Local Chromium started.");
     expect(mount.textContent).toContain("Set up Codex Computer Use on the Auto Test worker.");
     expect(mount.textContent).toContain("LUMON_QA_PASSWORDMissing");
+    await act(async () => mount.querySelector<HTMLButtonElement>('.auto-test-diagnostics [aria-label="Close"]')!.click());
+    expect(mount.querySelector(".auto-test-diagnostics")).toBeNull();
+    expect(document.activeElement).toBe(button("Check environment"));
     const input = mount.querySelector("input")!;
     await enter(input, "OTHER-8");
     expect(button("Run pilot").disabled).toBe(true);
@@ -132,6 +151,128 @@ it("checks the environment and pilots only a valid issue without a trigger query
     expect(button("Run pilot").disabled).toBe(false);
     await act(async () => button("Run pilot").click());
     expect(pilot).toHaveBeenCalledWith("ws", undefined, "QA-8");
+  } finally {
+    await act(async () => root.unmount());
+    mount.remove();
+    localStorage.removeItem("lumon.locale");
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("keeps the status filter and shows a shared blocker once without hiding other case errors", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  localStorage.setItem("lumon.locale", "en");
+  const run: AutoTestRun = {
+    run_id: "ios", issue_key: "QA-5", issue_title: "Open survey", jira_site: "qa.atlassian.net",
+    started_at: "2026-01-01T00:00:00Z", finished_at: "2026-01-01T00:01:15Z", status: "blocked",
+    phase: "finished", detail: "Build failed\nMissing dependency", attempt_count: 1, stopping: false,
+    publishable: false, counts: { blocked: 3 }, artifacts: [], jira: { status: "pending", detail: "", comment_id: null },
+  };
+  vi.spyOn(dashboardApi, "autoTestSettings").mockResolvedValue({
+    enabled: true, schedule_expression: "*/5 * * * *", jira_site: run.jira_site, jira_project: "QA", trigger_jql: "test",
+    qa_status: "QA", blocked_status: "Block",
+  });
+  vi.spyOn(dashboardApi, "autoTestHistory").mockResolvedValue({
+    runs: [run, { ...run, issue_key: "QA-6", run_id: "web", status: "completed", issue_title: "Another issue" }],
+    active_run: null, attempts: [], poll: null, starting: false,
+  });
+  vi.spyOn(dashboardApi, "autoTestRun").mockResolvedValue({
+    ...run, model_name: "", pilot: false, revisions: [], criteria: [], builds: {}, gaps: [],
+    cases: [run.detail, run.detail, "No test account"].map((detail, index) => ({
+      case_id: "TC-" + index, title: "Open a survey", path: "Regression", primary_platform: "ios",
+      platforms: ["ios"], ac_refs: [], preconditions: "", test_data: "", expected: "Closed",
+      steps: [], status: "blocked", detail, observations: [], artifacts: [],
+    })),
+  });
+  const onSettings = vi.fn();
+  const mount = document.createElement("div");
+  document.body.append(mount);
+  const root = createRoot(mount);
+  const filter = () => mount.querySelector<HTMLSelectElement>("#auto-test-filter")!;
+  async function selectStatus(value: string): Promise<void> {
+    await act(async () => {
+      filter().value = value;
+      filter().dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  }
+  try {
+    await act(async () => root.render(<I18nProvider><AutoTestPage workspaceId="ws" onSettings={onSettings} onError={vi.fn()} /></I18nProvider>));
+    expect(mount.textContent).toContain("Every 5 minutes");
+    await selectStatus("running");
+    expect(mount.textContent).toContain("No matching test runs");
+    await selectStatus("blocked");
+    expect(mount.querySelectorAll(".auto-test-open")).toHaveLength(1);
+    expect(mount.querySelector(".auto-test-table-duration span")?.textContent).toBe("1m 15s");
+    await act(async () => mount.querySelector<HTMLButtonElement>(".auto-test-open")!.click());
+    expect(mount.querySelectorAll(".auto-test-case")).toHaveLength(3);
+    expect(mount.querySelector(".auto-test-message summary")?.textContent).toBe("Build failed");
+    expect(mount.textContent?.match(/Missing dependency/g)).toHaveLength(1);
+    expect(mount.querySelector(".auto-test-cases")?.textContent).toContain("No test account");
+    await act(async () => mount.querySelector<HTMLButtonElement>(".auto-test-toolbar .button-secondary")!.click());
+    expect(onSettings).toHaveBeenCalledOnce();
+    await act(async () => mount.querySelector<HTMLButtonElement>(".auto-test-back")!.click());
+    expect(filter().value).toBe("blocked");
+    expect(document.activeElement).toBe(mount.querySelector(".auto-test-open"));
+  } finally {
+    await act(async () => root.unmount());
+    mount.remove();
+    localStorage.removeItem("lumon.locale");
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("confirms a card reset, keeps failed attempts visible, then offers a fresh pilot by key", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  localStorage.setItem("lumon.locale", "en");
+  const run: AutoTestRun = {
+    run_id: "latest", issue_key: "QA-1", issue_title: "Save draft", jira_site: "qa.atlassian.net",
+    started_at: "2026-01-01T00:00:00Z", finished_at: "2026-01-01T00:01:15Z", status: "blocked",
+    phase: "finished", detail: "Build failed", attempt_count: 2, stopping: false,
+    publishable: false, counts: {}, artifacts: [], jira: { status: "pending", detail: "", comment_id: null },
+  };
+  let archived = false;
+  vi.spyOn(dashboardApi, "autoTestSettings").mockResolvedValue({
+    enabled: false, schedule_expression: "", jira_site: run.jira_site, jira_project: "QA",
+    trigger_jql: "", qa_status: "QA", blocked_status: "Block",
+  });
+  vi.spyOn(dashboardApi, "autoTestHistory").mockImplementation(async (_, issueRunId) => ({
+    runs: archived ? [] : [run], attempts: issueRunId ? [run, { ...run, run_id: "older" }] : [],
+    active_run: null, poll: null, starting: false,
+  }));
+  vi.spyOn(dashboardApi, "autoTestRun").mockResolvedValue({
+    ...run, model_name: "", pilot: false, revisions: [], criteria: [], builds: {}, gaps: [], cases: [],
+  });
+  const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValue(true);
+  const reset = vi.spyOn(dashboardApi, "resetAutoTestCard").mockRejectedValueOnce(new Error("Busy"))
+    .mockImplementation(async () => { archived = true; });
+  const pilot = vi.spyOn(dashboardApi, "startAutoTest").mockResolvedValue({ accepted: true });
+  const onError = vi.fn();
+  const mount = document.createElement("div");
+  document.body.append(mount);
+  const root = createRoot(mount);
+  const button = (label: string) => Array.from(mount.querySelectorAll("button")).find(item => item.textContent === label)!;
+  try {
+    await act(async () => root.render(<I18nProvider><AutoTestPage workspaceId="ws" onSettings={vi.fn()} onError={onError} /></I18nProvider>));
+    await act(async () => mount.querySelector<HTMLButtonElement>(".auto-test-open")!.click());
+    await act(async () => button("Reset").click());
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("QA-1"));
+    expect(reset).not.toHaveBeenCalled();
+    await act(async () => button("Reset").click());
+    expect(onError).toHaveBeenLastCalledWith(expect.any(String));
+    expect(mount.querySelectorAll(".auto-test-attempt-open")).toHaveLength(2);
+    await act(async () => button("Reset").click());
+    expect(reset).toHaveBeenLastCalledWith("ws", "latest", ["latest", "older"]);
+    expect(mount.querySelector(".auto-test-open")).toBeNull();
+    expect(mount.querySelector(".auto-test-reset-done")?.textContent).toContain("QA-1");
+    const input = mount.querySelector<HTMLInputElement>("#auto-test-pilot-key")!;
+    expect(input.value).toBe("QA-1");
+    expect(document.activeElement).toBe(input);
+    expect(pilot).not.toHaveBeenCalled();
+    await act(async () => button("Run pilot").click());
+    expect(pilot).toHaveBeenCalledWith("ws", undefined, "QA-1");
+    expect(mount.querySelector(".auto-test-reset-done")).toBeNull();
   } finally {
     await act(async () => root.unmount());
     mount.remove();

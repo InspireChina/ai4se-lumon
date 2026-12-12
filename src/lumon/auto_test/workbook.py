@@ -207,15 +207,18 @@ def _write_workbook(run: TestRun, evidence_dir: Path) -> Artifact:
             platform = next(
                 (step.target for step in case.steps if step.platform == case.primary_platform),
                 None,
-            ) or ("App" if case.primary_platform == "ios" else "Admin Portal")
+            ) or ("App" if case.primary_platform in {"ios", "android"} else "Admin Portal")
             steps = "\n".join(
                 f"{index}. [{step.target or step.platform}] {step.action}"
                 for index, step in enumerate(case.steps, 1)
             )
             started = run.started_at.date().isoformat() if result.status != "not_run" else ""
-            cases.write_url(
-                row, 0, f"https://{run.jira_site}/browse/{run.issue_key}", string=run.issue_key
-            )
+            if run.jira_site:
+                cases.write_url(
+                    row, 0, f"https://{run.jira_site}/browse/{run.issue_key}", string=run.issue_key
+                )
+            else:
+                cases.write_string(row, 0, run.issue_key, text)
             values = (
                 f"{run.issue_key} · {run.issue_title}",
                 platform,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 from uuid import UUID
@@ -13,7 +14,7 @@ from lumon.auto_test.config import Identifier, Platform, ProfileName
 
 ISSUE_PATTERN = r"^[A-Z][A-Z0-9_]*-[1-9][0-9]*$"
 CaseStatus = Literal["passed", "failed", "review", "blocked", "not_run"]
-IosStatus = Literal["passed", "failed", "review"]
+MobileStatus = Literal["passed", "failed", "review"]
 RunStatus = Literal["running", "completed", "blocked", "stopped", "interrupted"]
 Text = Annotated[str, Field(min_length=1, max_length=1200)]
 LoginAccountRef = Annotated[str, Field(pattern=r"^QA-[1-9][0-9]?-[1-9][0-9]?-[1-9][0-9]?$")]
@@ -44,6 +45,67 @@ class Check(Record):
     target: ProfileName | None = None
 
 
+class LookupData(Record):
+    """CLI uses null server and an enabled capability_id. MCP uses a listed server."""
+
+    kind: Literal["lookup"]
+    server: Identifier | None
+    capability_id: Identifier | None = None
+
+
+class FixtureData(Record):
+    kind: Literal["fixture"]
+    name: Identifier
+
+
+class PortalData(Record):
+    kind: Literal["portal"]
+    target: ProfileName
+    account: LoginAccountRef | None
+    mode: Literal["find", "create"]
+    instruction: Text
+
+
+class MockData(Record):
+    kind: Literal["mock_api"]
+    target: ProfileName | None
+    path: Annotated[str, Field(min_length=2, max_length=350)]
+    status: int = Field(ge=200, le=599)
+    reference: Identifier
+    body: str = Field(max_length=8000)
+    repository: Identifier | None = None
+    fixture_file: str | None = Field(default=None, max_length=350)
+
+
+class ScreenData(Record):
+    """DEV UI only. Read source_context guide ios_screen for the pinned module contract."""
+
+    kind: Literal["ios_screen"]
+    target: ProfileName | None
+    reference: Identifier
+    screen: Text
+    params: Text
+    api_module: Text
+    query: Identifier
+    response: Text
+    status: int = Field(ge=200, le=599)
+    mutation: Identifier | None = None
+    after: Text | None = None
+    messages: Text | None = None
+    overlay: Text | None = None
+
+
+DataOption = LookupData | FixtureData | PortalData | MockData | ScreenData
+
+
+class DataPreparation(Record):
+    requirement: Text
+    options: tuple[DataOption, ...] = Field(max_length=6)
+    fallback_reason: Text | None = Field(
+        default=None, description="Mock only: real routes checked, obstacle and remaining gap."
+    )
+
+
 class Case(Record):
     title: Text
     ac_refs: tuple[str, ...] = Field(min_length=1, max_length=12)
@@ -51,12 +113,23 @@ class Case(Record):
     path: Literal["Happy", "Alternative", "Sad", "Sad(Edge)"]
     preconditions: Text
     test_data: str = Field(default="", max_length=1200)
+    preparation: DataPreparation | None = None
+    read_only: bool = Field(
+        default=False, description="True only for observational UI steps safe to replay."
+    )
     web_login_account: LoginAccountRef | Literal["unavailable"] | None = None
+    android_login_account: LoginAccountRef | Literal["unavailable"] | None = None
     ios_login_account: LoginAccountRef | Literal["unavailable"] | None = None
     steps: tuple[Step, ...] = Field(min_length=1, max_length=12)
     expected: Text
-    checks: tuple[Check, ...] = Field(max_length=12)
-    backend_repositories: tuple[str, ...] = Field(max_length=12)
+    checks: tuple[Check, ...] = Field(
+        default=(), max_length=12, description="Web only. Include a visible anchor per target."
+    )
+    backend_repositories: tuple[str, ...] = Field(
+        max_length=12,
+        description="Only required deployment proofs. Use reference_repositories for context.",
+    )
+    reference_repositories: tuple[str, ...] = Field(default=(), max_length=12)
     capability_checks: tuple[Text, ...] = Field(default=(), max_length=8)
 
     @property
@@ -69,6 +142,49 @@ class Case(Record):
         )
 
 
+def case_schema(
+    output: type[Record], platforms: Collection[Platform], *, read_only: bool = False
+) -> dict[str, object]:
+    """Limit model choices without changing stored plans or legacy validation."""
+    schema = output.model_json_schema()
+    if not platforms:
+        return schema
+    definitions = schema["$defs"]
+    case = definitions.get("Case", {}).get("properties", {})
+    # Only the enabled build choices and their corresponding account fields can be selected.
+    for platform, choices in (
+        ("web", ("WebChoice", "MockData")),
+        ("ios", ("IosChoice", "IosEnvironmentChoice", "ScreenData")),
+        ("android", ("MobileEnvironmentChoice",)),
+    ):
+        if platform in platforms:
+            continue
+        schema["properties"].pop(platform, None)
+        schema["properties"].pop(f"{platform}_targets", None)
+        case.pop(f"{platform}_login_account", None)
+        for choice in choices:
+            definitions.pop(choice, None)
+    if case:
+        case["primary_platform"]["enum"] = sorted(platforms)
+        definitions["Step"]["properties"]["platform"]["enum"] = sorted(platforms)
+        if "web" not in platforms:
+            case.pop("checks")
+            definitions.pop("Check")
+        else:
+            definitions["Check"]["properties"]["platform"]["enum"] = ["web"]
+    if read_only:
+        definitions.pop("FixtureData")
+        definitions["PortalData"]["properties"]["mode"]["enum"] = ["find"]
+        if case:
+            case["read_only"]["const"] = True
+    preparation = definitions.get("DataPreparation", schema)
+    options = preparation["properties"]["options"]["items"]
+    options["anyOf"] = [
+        choice for choice in options["anyOf"] if choice["$ref"].split("/")[-1] in definitions
+    ]
+    return schema
+
+
 class ClarificationQuestion(Record):
     criterion: Text
     question: Text
@@ -79,9 +195,12 @@ class ClarificationAnswer(Record):
     quote: Text
 
 
+MAX_CASES = 80
+
+
 class CasePlan(Record):
     criteria: tuple[AcceptanceCriterion, ...] = Field(max_length=100)
-    cases: tuple[Case, ...] = Field(max_length=80)
+    cases: tuple[Case, ...] = Field(max_length=MAX_CASES)
     gaps: tuple[Text, ...] = Field(max_length=180)
     # Load older receipts without asking the planner for these fields.
     questions: SkipJsonSchema[tuple[ClarificationQuestion, ...]] = Field(default=(), max_length=5)
@@ -114,7 +233,7 @@ class Observation(Record):
     attempt: int
     recording: str | None
     target: str | None = None
-    status: IosStatus | None = None
+    status: MobileStatus | None = None
 
 
 class CapabilityCheckOutcome(Record):

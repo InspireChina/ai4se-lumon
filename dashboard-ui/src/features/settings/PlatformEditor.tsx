@@ -1,8 +1,8 @@
-import { KeyRound, Monitor, Plus, Trash2, X } from "lucide-react";
+import { KeyRound, Monitor, Plus, Smartphone, Trash2, X } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { useI18n } from "../../shared/i18n";
 import type { TestLoginProfile, TestSetupStep, TestPlatformEnvironment as Environment, TestPlatformProfile as Profile } from "../../shared/types";
-import type { PlatformLabels } from "./platformLabels";
+import { platformNames, type PlatformLabels } from "./platformLabels";
 
 export function newEnvironment(name: string, kind: Environment["kind"]): Environment {
   return { name, kind, description: "", startup_command: "", accounts: [] };
@@ -18,7 +18,18 @@ function duplicates(items: { name: string }[]): boolean {
   return new Set(items.map(item => item.name.trim().toLowerCase())).size !== items.length;
 }
 
-function LoginAccountFields({ environment, labels: l, onChange }: {
+function mobileProfileName(repository: string, names: string[], platform: string): string {
+  const taken = new Set(names.map(name => name.trim().toLowerCase()));
+  let name = repository.slice(0, 80);
+  for (let index = 1; taken.has(name.toLowerCase()); index++) {
+    const suffix = index === 1 ? ` (${platform})` : ` (${platform} ${index})`;
+    name = repository.slice(0, 80 - suffix.length) + suffix;
+  }
+  return name;
+}
+
+function LoginAccountFields({ environment, picker, labels: l, onChange }: {
+  picker: React.ReactNode;
   environment: Environment; labels: PlatformLabels; onChange: (patch: Partial<Environment>) => void;
 }): React.JSX.Element {
   const { accounts } = environment;
@@ -48,12 +59,13 @@ function LoginAccountFields({ environment, labels: l, onChange }: {
 
   return <div className="at-login-fields">
     <div className="at-login-toolbar">
-      {accounts.length === 0 && <p className="at-no-accounts">{l.noAccounts}</p>}
+      {picker}
       <button ref={addButton} type="button" className="button button-secondary" disabled={accounts.length >= 32} onClick={addAccount}>
         <Plus size={15} aria-hidden="true" />{l.addAccount}
       </button>
     </div>
-    {accounts.map((account, index) => <div className="at-login-profile" key={index}>
+    {accounts.length === 0 && <p className="at-no-accounts">{l.noAccounts}</p>}
+    {accounts.map((account, index) => <div className="at-login-profile" key={`${environment.name}-${index}`}>
       <div className="at-pair">
         <label><span>{l.username}</span>
           <input ref={index === accounts.length - 1 ? lastUsername : undefined}
@@ -90,6 +102,18 @@ function StartupCommandField({ environment, label, onChange }: {
   </label>;
 }
 
+export function BuildCommandField({ platform, environment, labels, disabled, onChange }: {
+  platform: Profile["platform"]; environment: Environment; labels: PlatformLabels; disabled: boolean;
+  onChange: (patch: Partial<Environment>) => void;
+}): React.JSX.Element {
+  return <label className="at-card-field">
+    <span className="at-field-title">{labels.buildCommand}</span>
+    <textarea className="text-input text-area mono" rows={2} maxLength={2048} spellCheck={false}
+      disabled={disabled} required={platform === "android"} placeholder={platform === "android" ? "" : labels.xcodeBuild} value={environment.build_command ?? ""}
+      onChange={event => onChange({ build_command: event.target.value })} />
+  </label>;
+}
+
 function SetupFields({ steps, labels: l, onChange }: {
   steps: TestSetupStep[]; labels: PlatformLabels; onChange: (steps: TestSetupStep[]) => void;
 }): React.JSX.Element {
@@ -123,9 +147,9 @@ function SetupFields({ steps, labels: l, onChange }: {
   </div>;
 }
 
-export function PlatformEditor({ initial, mode, labels: l, names, repositories, saving, onSave, onCancel }: {
+export function PlatformEditor({ initial, mode, labels: l, names, repositories, saving, saveError, saveLabel, onSave, onCancel }: {
   initial: Profile; mode: PlatformEditorMode; labels: PlatformLabels; names: string[]; repositories: string[]; saving: boolean;
-  onSave: (profile: Profile) => void; onCancel: () => void;
+  saveError?: string; saveLabel: string; onSave: (profile: Profile) => void; onCancel: () => void;
 }): React.JSX.Element {
   const { t } = useI18n();
   const [profile, setProfile] = useState(initial);
@@ -133,20 +157,24 @@ export function PlatformEditor({ initial, mode, labels: l, names, repositories, 
   const [error, setError] = useState("");
   const dialog = useRef<HTMLDialogElement>(null);
   const firstField = useRef<HTMLInputElement>(null);
+  const repositoryField = useRef<HTMLSelectElement>(null);
   const titleHeading = useRef<HTMLHeadingElement>(null);
   const titleId = useId();
   const descriptionId = useId();
   const environment = profile.environments[environmentIndex];
   const accountsOnly = mode === "accounts";
-  const title = accountsOnly ? l.loginAccounts : mode === "add" ? l.add : l.edit;
-  const Icon = accountsOnly ? KeyRound : Monitor;
+  const isMobile = profile.platform !== "web";
+  const showPlatform = mode === "add" || initial.platform === "web";
+  const accountsTitle = isMobile ? l.testAccounts : l.loginAccounts;
+  const title = accountsOnly ? accountsTitle : mode === "add" ? l.add : l.edit;
+  const Icon = accountsOnly ? KeyRound : isMobile ? Smartphone : Monitor;
 
   useEffect(() => {
     const element = dialog.current;
     const previousFocus = document.activeElement;
     element?.showModal();
     if (accountsOnly) titleHeading.current?.focus();
-    else firstField.current?.focus();
+    else (firstField.current ?? repositoryField.current)?.focus();
     return () => {
       element?.close();
       if (previousFocus instanceof HTMLElement && previousFocus.isConnected) {
@@ -165,13 +193,22 @@ export function PlatformEditor({ initial, mode, labels: l, names, repositories, 
   }
 
   function save(): void {
-    const environments = profile.environments;
+    // A new mobile profile uses only the build command, even if Web fields were edited first.
+    const next = isMobile && mode === "add" ? {
+      ...profile,
+      name: mobileProfileName(profile.repository, names, platformNames[profile.platform]),
+      environments: [{ ...newEnvironment("DEV", "development"), build_command: environment.build_command ?? "" }],
+    } : profile;
+    const environments = next.environments;
     const incompleteAccount = (account: TestLoginProfile) => account.username !== undefined && !account.username.trim();
-    if (!profile.name.trim() || environments.some(env => !env.name.trim() || env.accounts.some(incompleteAccount))) {
+    const incomplete = environments.findIndex(env => !env.name.trim() || env.accounts.some(incompleteAccount)
+      || (next.platform === "android" && !env.build_command?.trim()));
+    if (!next.name.trim() || incomplete >= 0) {
+      if (incomplete >= 0) setEnvironmentIndex(incomplete);
       setError(l.required);
       return;
     }
-    if (duplicates([...names.map(name => ({ name })), profile]) || duplicates(environments)) {
+    if (duplicates([...names.map(name => ({ name })), next]) || duplicates(environments)) {
       setError(l.duplicate);
       return;
     }
@@ -183,18 +220,27 @@ export function PlatformEditor({ initial, mode, labels: l, names, repositories, 
       setError(l.startupUrlRequired);
       return;
     }
-    onSave(profile);
+    setError("");
+    onSave(next);
   }
 
+  const picker = profile.environments.length > 1 && <label className="at-environment">
+    <span>{l.environment}</span>
+    <select className="text-input" value={environmentIndex}
+      onChange={event => setEnvironmentIndex(Number(event.target.value))}>
+      {profile.environments.map((env, index) => <option key={env.name} value={index}>{env.name}</option>)}
+    </select>
+  </label>;
+
   return <dialog className={accountsOnly ? "at-dialog at-dialog-accounts" : "at-dialog"} ref={dialog} aria-labelledby={titleId}
-    aria-describedby={accountsOnly ? descriptionId : undefined}
+    aria-describedby={mode !== "add" ? descriptionId : undefined}
     onCancel={event => { event.preventDefault(); if (!saving) onCancel(); }}>
     <form onSubmit={event => { event.preventDefault(); if (!saving) save(); }}>
       <header className="at-dialog-heading">
-        <span className={`workspace-glyph ${accountsOnly ? "at-glyph-accent" : "glyph-violet"}`}><Icon size={18} aria-hidden="true" /></span>
+        <span className={`workspace-glyph ${accountsOnly ? "glyph-amber" : isMobile ? "glyph-violet" : "glyph-blue"}`}><Icon size={18} aria-hidden="true" /></span>
         <div>
           <h2 ref={titleHeading} id={titleId} tabIndex={accountsOnly ? -1 : undefined}>{title}</h2>
-          {accountsOnly && <p id={descriptionId}>{profile.name}</p>}
+          {mode !== "add" && <p id={descriptionId}>{initial.name}</p>}
         </div>
         <button type="button" className="button at-icon-button" aria-label={t("app.close")} disabled={saving} onClick={onCancel}>
           <X size={18} aria-hidden="true" />
@@ -202,34 +248,31 @@ export function PlatformEditor({ initial, mode, labels: l, names, repositories, 
       </header>
       <div className="at-dialog-body">
         <fieldset disabled={saving} className="at-fields">
-          {profile.environments.length > 1 && <label><span>{l.environment}</span>
-            <select className="text-input" value={environmentIndex}
-              onChange={event => setEnvironmentIndex(Number(event.target.value))}>
-              {profile.environments.map((env, index) => <option key={env.name} value={index}>{env.name}</option>)}
-            </select>
-          </label>}
           {accountsOnly ? (
-            <LoginAccountFields key={environmentIndex} environment={environment} labels={l} onChange={editEnvironment} />
+            <LoginAccountFields environment={environment} picker={picker} labels={l} onChange={editEnvironment} />
           ) : <>
-            <label><span>{l.app}</span>
+            {picker}
+            {!isMobile && <label><span>{l.app}</span>
               <input ref={firstField} className="text-input" required maxLength={80} value={profile.name}
                 onChange={e => change({ name: e.target.value })} />
-            </label>
-            <div className="at-pair">
-              <label><span>{l.platform}</span>
+            </label>}
+            <div className={showPlatform ? "at-pair" : undefined}>
+              {showPlatform && <label><span>{l.platform}</span>
                 <select className="text-input" value={profile.platform}
                   onChange={e => change({ platform: e.target.value as Profile["platform"] })}>
-                  <option value="web">Web</option><option value="ios">iOS</option>
+                  <option value="web">Web</option><option value="ios">iOS</option><option value="android">Android</option>
                 </select>
-              </label>
+              </label>}
               <label><span>{l.repo}</span>
-                <select className="text-input" required value={profile.repository} onChange={e => change({ repository: e.target.value })}>
+                <select ref={repositoryField} className="text-input" required value={profile.repository} onChange={e => change({ repository: e.target.value })}>
                   <option value="" disabled>{l.selectRepo}</option>
                   {repositories.map(repo => <option key={repo}>{repo}</option>)}
                 </select>
               </label>
             </div>
-            {profile.platform === "web" ? (
+            {isMobile ? (
+              <BuildCommandField platform={profile.platform} environment={environment} labels={l} disabled={saving} onChange={editEnvironment} />
+            ) : (
               <>
                 <label><span>{l.appUrl}</span>
                   <input className="text-input mono" type="url" maxLength={2048} spellCheck={false}
@@ -237,35 +280,17 @@ export function PlatformEditor({ initial, mode, labels: l, names, repositories, 
                     onChange={event => editEnvironment({ app_url: event.target.value })} />
                 </label>
                 <StartupCommandField environment={environment} label={l.launch} onChange={editEnvironment} />
+                <SetupFields steps={environment.setup ?? []} labels={l}
+                  onChange={setup => editEnvironment({ setup })} />
               </>
-            ) : <>
-              <label><span>{l.buildCommand}</span>
-                <textarea className="text-input text-area mono" rows={3} maxLength={2048} spellCheck={false}
-                  value={environment.build_command ?? ""}
-                  onChange={event => editEnvironment({ build_command: event.target.value })} />
-              </label>
-              <div className="at-pair">
-                <label><span>{l.appPath}</span>
-                  <input className="text-input mono" maxLength={500} spellCheck={false}
-                    placeholder="build/App.app" value={environment.app_path ?? ""}
-                    onChange={event => editEnvironment({ app_path: event.target.value })} />
-                </label>
-                <label><span>{l.bundleId}</span>
-                  <input className="text-input mono" maxLength={128} spellCheck={false}
-                    placeholder="com.example.app" value={environment.bundle_id ?? ""}
-                    onChange={event => editEnvironment({ bundle_id: event.target.value })} />
-                </label>
-              </div>
-            </>}
-            <SetupFields steps={environment.setup ?? []} labels={l}
-              onChange={setup => editEnvironment({ setup })} />
+            )}
           </>}
         </fieldset>
       </div>
       <footer className="at-dialog-footer">
-        {error && <p role="alert">{error}</p>}
+        {(error || saveError) && <p role="alert">{error || saveError}</p>}
         <button className="button button-secondary" type="button" disabled={saving} onClick={onCancel}>{l.cancel}</button>
-        <button className="button button-primary" type="submit" disabled={saving}>{saving ? l.saving : l.save}</button>
+        <button className="button button-primary" type="submit" disabled={saving}>{saving ? l.saving : saveLabel}</button>
       </footer>
     </form>
   </dialog>;

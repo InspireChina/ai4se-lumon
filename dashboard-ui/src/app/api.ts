@@ -135,6 +135,11 @@ export const dashboardApi = {
   stopAutoTest(workspaceId: string, runId: string): Promise<{ accepted: boolean }> {
     return request(`/api/workspaces/${workspaceId}/auto-test/runs/${runId}/stop`, { method: "POST" });
   },
+  resetAutoTestCard(workspaceId: string, runId: string, attemptIds: string[]): Promise<void> {
+    return request(`/api/workspaces/${workspaceId}/auto-test/runs/${runId}/reset`, {
+      method: "POST", body: JSON.stringify({ attempt_ids: attemptIds }),
+    });
+  },
   publishAutoTest(workspaceId: string, runId: string): Promise<void> {
     return request(`/api/workspaces/${workspaceId}/auto-test/runs/${runId}/publish`, { method: "POST" });
   },

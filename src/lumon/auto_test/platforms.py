@@ -19,7 +19,13 @@ from lumon.auto_test.config import (
     WebTarget,
 )
 from lumon.auto_test.diagnostics import Redact, TestRedactor, redact_diagnostic
-from lumon.auto_test.targets import IosEnvironmentChoice, WebChoice, web_environment
+from lumon.auto_test.targets import (
+    IosChoice,
+    IosEnvironmentChoice,
+    MobileEnvironmentChoice,
+    WebChoice,
+    web_environment,
+)
 from lumon.errors import PreflightError
 
 _IOS_CONFIG = re.compile(r".+\.(dev|development|test|qa|local|uat|staging)\.[^.]+", re.IGNORECASE)
@@ -34,11 +40,15 @@ _KINDS: dict[str, TestEnvironment] = {
 }
 
 
-def ios_environment(target: IosTarget) -> TestEnvironment | None:
+def ios_environment(target: IosTarget | IosChoice) -> TestEnvironment | None:
     """Resolve a known test variant from the configured iOS build or scheme."""
+    if isinstance(target, IosChoice):
+        steps = ((target.qa_config_file,),) if target.qa_config_file else ()
+    else:
+        steps = target.build
     variants: set[TestEnvironment] = {
         _KINDS[match[1].lower()]
-        for step in target.build
+        for step in steps
         for argument in step
         if (match := _IOS_CONFIG.fullmatch(PurePath(argument).name))
     }
@@ -111,7 +121,7 @@ def planner_platform_context(
                         "app_url": redact_diagnostic(env.app_url, clean),
                         "has_startup_command": bool(env.startup_command)
                         and profile.platform == "web",
-                        "has_custom_build": bool(env.build_command) and profile.platform == "ios",
+                        "has_custom_build": bool(env.build_command) and profile.platform != "web",
                         "login_accounts": [
                             {
                                 "id": reference,
@@ -221,6 +231,14 @@ class PlatformLogin:
     accounts: tuple[tuple[str, SavedLoginProfile], ...] = field(repr=False)
     reference: str | None
 
+    def placeholders(self) -> dict[str, str]:
+        fields: dict[str, str] = {}
+        for reference, account in self.accounts:
+            fields["{{" + reference + ".username}}"] = account.username
+            if account.password:
+                fields["{{" + reference + ".password}}"] = account.password.get_secret_value()
+        return fields
+
     @property
     def has_password(self) -> bool:
         return any(account.password is not None for _, account in self.accounts)
@@ -240,7 +258,8 @@ def platform_login(
         for environment_number, environment in enumerate(profile.environments, 1):
             if selection == (profile.name, environment):
                 pool = _account_pool(profile_number, environment_number, environment)
-    steps, credentials = _login_setup(setup, pool, reference, "Web" if platform == "web" else "iOS")
+    label = {"web": "Web", "ios": "iOS", "android": "Android"}[platform]
+    steps, credentials = _login_setup(setup, pool, reference, label)
     if reference is None:
         return PlatformLogin(steps, credentials, (), None)
     accounts = tuple(
@@ -311,18 +330,37 @@ def select_ios_environment(
     *,
     target_name: str | None = None,
 ) -> tuple[PlatformProfile, PlatformEnvironment] | None:
-    profiles = [profile for profile in platform_profiles(settings) if profile.platform == "ios"]
+    return _select_mobile_environment(settings, choice, "ios", target_name)
+
+
+def select_android_environment(
+    settings: AutoTestSettings,
+    choice: MobileEnvironmentChoice | None,
+    *,
+    target_name: str | None = None,
+) -> tuple[PlatformProfile, PlatformEnvironment] | None:
+    return _select_mobile_environment(settings, choice, "android", target_name)
+
+
+def _select_mobile_environment(
+    settings: AutoTestSettings,
+    choice: MobileEnvironmentChoice | None,
+    platform: Platform,
+    target_name: str | None,
+) -> tuple[PlatformProfile, PlatformEnvironment] | None:
+    label = "Android" if platform == "android" else "iOS"
+    profiles = [profile for profile in platform_profiles(settings) if profile.platform == platform]
     if choice is not None and choice.target is not None:
         if target_name is not None and target_name != choice.target:
-            raise PreflightError("The selected iOS build does not match the named platform.")
+            raise PreflightError(f"The selected {label} build does not match the named platform.")
         target_name = choice.target
     if target_name is not None:
         profiles = [profile for profile in profiles if profile.name == target_name]
         if not profiles:
-            raise PreflightError(f"No configured iOS platform is named {target_name!r}.")
+            raise PreflightError(f"No configured {label} platform is named {target_name!r}.")
     if not profiles:
         if choice is not None and choice.environment_name is not None:
-            raise PreflightError("Select a configured iOS environment.")
+            raise PreflightError(f"Select a configured {label} environment.")
         return None
     if choice is None:
         return profiles[0], profiles[0].environments[0]
@@ -334,4 +372,4 @@ def select_ios_environment(
         for env in profile.environments:
             if env.name == choice.environment_name:
                 return profile, env
-    raise PreflightError("The selected iOS repository or environment is not configured.")
+    raise PreflightError(f"The selected {label} repository or environment is not configured.")

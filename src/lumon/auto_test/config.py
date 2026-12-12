@@ -22,7 +22,7 @@ from pydantic import (
     model_validator,
 )
 
-Platform = Literal["web", "ios"]
+Platform = Literal["web", "ios", "android"]
 TestEnvironment = Literal["test", "staging", "development", "uat"]
 IDENTIFIER_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
 Identifier = Annotated[str, Field(pattern=IDENTIFIER_PATTERN)]
@@ -124,6 +124,7 @@ class IosTarget(BuildTarget):
 class QABackend(SettingsModel):
     repository: Identifier
     version_url: str
+    environment: TestEnvironment | None = None
 
     @field_validator("version_url")
     @classmethod
@@ -223,7 +224,7 @@ class PlatformEnvironment(SettingsModel):
     @classmethod
     def validate_build_command(cls, value: str) -> str:
         if "\0" in value:
-            raise ValueError("The iOS build command contains an invalid character.")
+            raise ValueError("The build command contains an invalid character.")
         return value
 
     @field_validator("app_path")
@@ -255,6 +256,16 @@ class PlatformProfile(SettingsModel):
     repository: Identifier
     # The first environment is the platform default.
     environments: tuple[PlatformEnvironment, ...] = Field(min_length=1, max_length=32)
+
+    @model_validator(mode="after")
+    def validate_android_build(self) -> Self:
+        if self.platform == "android":
+            for environment in self.environments:
+                if not environment.build_command:
+                    raise ValueError("Set an Android build command that produces one APK.")
+                if environment.app_path or environment.bundle_id or environment.setup:
+                    raise ValueError("Android uses APK metadata and test accounts for setup.")
+        return self
 
     @property
     def needs_startup_url(self) -> bool:

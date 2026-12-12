@@ -9,12 +9,16 @@ from pathlib import Path
 
 from playwright.async_api import Error as PlaywrightError
 
+from lumon.auto_test.android import android_sdk
 from lumon.auto_test.codex_runner import CodexTestRunner
 from lumon.auto_test.config import AutoTestSettings, SavedLoginProfile, TargetSetup
+from lumon.auto_test.ios_host import simulator_host
 from lumon.auto_test.isolation import local_chromium
 from lumon.auto_test.model import PreflightCheck, PreflightReport
 from lumon.auto_test.platforms import platform_profiles
+from lumon.auto_test.process import command
 from lumon.auto_test.targets import available_iphone
+from lumon.auto_test.web_startup import check_startup_url
 from lumon.capabilities.catalog import CapabilityCatalog
 from lumon.errors import LumonError, PreflightError
 from lumon.tools.twg_jira import verify_jira_connection
@@ -30,17 +34,20 @@ async def inspect_preflight(
     workspace: Path,
 ) -> PreflightReport:
     web = _web_check(settings, repositories)
-    codex_check, jira, browser, ios, capabilities = await asyncio.gather(
+    codex_check, jira, browser, ios, android, capabilities = await asyncio.gather(
         _codex_check(codex),
         _jira_check(settings),
         _browser_check(web),
         _ios_check(settings, repositories, codex, workspace),
+        _android_check(settings, repositories, environment),
         _capability_check(codex, workspace),
     )
     variables = {name: bool(environment.get(name)) for name in _credential_names(settings)}
     checks: list[PreflightCheck] = [codex_check, jira, web, browser, capabilities]
     if ios is not None:
         checks.append(ios)
+    if android is not None:
+        checks.append(android)
     if not settings.trigger_jql:
         checks.append(
             PreflightCheck(
@@ -87,7 +94,9 @@ async def _capability_check(codex: CodexTestRunner, workspace: Path) -> Prefligh
         )
     if CapabilityCatalog(workspace).discover().enabled:
         return PreflightCheck(
-            name=name, status="restricted", detail="No eligible Workspace MCP server is configured."
+            name=name,
+            status="ready",
+            detail="Workspace Capabilities found. CLI access is checked during the test.",
         )
     return PreflightCheck(
         name=name, status="skipped", detail="No enabled Capabilities or eligible MCP servers."
@@ -126,10 +135,13 @@ def _check_web_target(settings: AutoTestSettings, repositories: frozenset[str]) 
         return PreflightCheck(
             name="Web", status="blocked", detail="Select a registered Workspace repository."
         )
-    if any(profile.needs_startup_url for profile in profiles):
-        return PreflightCheck(
-            name="Web", status="blocked", detail="Set an App URL for each Web startup command."
-        )
+    try:
+        for profile in profiles:
+            for env in profile.environments:
+                if env.startup_command:
+                    check_startup_url(env)
+    except PreflightError as exc:
+        return PreflightCheck(name="Web", status="blocked", detail=str(exc))
     message = (
         "Web settings are ready." if selected else "Auto Test will find the Web build in source."
     )
@@ -150,6 +162,35 @@ async def _browser_check(platform: PreflightCheck) -> PreflightCheck:
             detail="Start local Chromium. Install it with `python -m playwright install chromium`.",
         )
     return PreflightCheck(name=name, status="ready", detail=f"Local Chromium {version} started.")
+
+
+async def _android_check(
+    settings: AutoTestSettings, repositories: frozenset[str], environment: Mapping[str, str]
+) -> PreflightCheck | None:
+    selected = {p.repository for p in platform_profiles(settings) if p.platform == "android"}
+    if not selected:
+        return None
+    if not selected <= repositories:
+        return PreflightCheck(
+            name="Android", status="blocked", detail="Select a registered Android repository."
+        )
+    try:
+        sdk = android_sdk(environment)
+        await command(
+            (sdk.emulator, "-accel-check"), label="Check Android emulator acceleration", timeout=15
+        )
+        await command(
+            (str(sdk.tools / "apksigner"), "version"),
+            label="Check Android apksigner and Java",
+            timeout=15,
+        )
+    except PreflightError as exc:
+        return PreflightCheck(name="Android", status="blocked", detail=str(exc))
+    return PreflightCheck(
+        name="Android",
+        status="ready",
+        detail=f"Android Emulator and {sdk.image.name} system image available.",
+    )
 
 
 async def _ios_check(
@@ -177,13 +218,14 @@ async def _ios_check(
             name=name, status="blocked", detail="Install an iOS runtime with an available iPhone."
         )
     try:
-        await codex.require_computer_use(workspace)
+        host, _ = await simulator_host()
+        await codex.require_computer_use(workspace, host)
     except LumonError as exc:
         return PreflightCheck(name=name, status="blocked", detail=str(exc))
     return PreflightCheck(
         name=name,
         status="ready",
-        detail="An iPhone simulator and Codex Computer Use are available.",
+        detail=f"An iPhone simulator, {host.names[0]} and Codex Computer Use are available.",
     )
 
 

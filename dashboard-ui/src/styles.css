@@ -1,3 +1,16 @@
+/* Keep the existing UI weights for system fallbacks, with only two local MiSans faces. */
+@font-face {
+  font-family: "Lumon MiSans";
+  src: local("MiSans-Light"), local("MiSans Light");
+  font-weight: 300 400;
+}
+
+@font-face {
+  font-family: "Lumon MiSans";
+  src: local("MiSans-Medium"), local("MiSans Medium");
+  font-weight: 500 900;
+}
+
 :root {
   /* Warm surfaces, graphite actions, and a restrained Lumon amber accent. */
   --ink: #282823;
@@ -16,7 +29,7 @@
   --focus-ring: rgba(48, 49, 44, 0.12);
   --panel: #fff;
   --shadow: 0 2px 8px rgba(40, 40, 35, 0.025), 0 1px 2px rgba(40, 40, 35, 0.025);
-  --lumon-font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display",
+  --lumon-font-ui: "Lumon MiSans", -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display",
     "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC",
     "Segoe UI", sans-serif;
   font-family: var(--lumon-font-ui);

@@ -1,14 +1,45 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ApiError } from "../../app/api";
 import { I18nProvider } from "../../shared/i18n";
 import { AutoTestPlatforms } from "./AutoTestPlatforms";
 import { newEnvironment } from "./PlatformEditor";
 
 afterEach(() => vi.unstubAllGlobals());
 
-it("lists usernames and saves several accounts with notes while preserving other environments", async () => {
+beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  // jsdom implements the element but not its native modal methods.
+  const proto = HTMLDialogElement.prototype;
+  const original = Object.getOwnPropertyDescriptors(proto);
+  Object.defineProperties(proto, {
+    showModal: { configurable: true, value(this: HTMLDialogElement) { this.open = true; } },
+    close: { configurable: true, value(this: HTMLDialogElement) { this.open = false; } },
+  });
+  return () => {
+    for (const key of ["showModal", "close"] as const) {
+      if (original[key]) Object.defineProperty(proto, key, original[key]);
+      else Reflect.deleteProperty(proto, key);
+    }
+  };
+});
+
+const button = (scope: ParentNode, label: string) =>
+  Array.from(scope.querySelectorAll("button")).find(item => (item.getAttribute("aria-label") ?? item.textContent) === label)!;
+
+function edit(input: HTMLInputElement | HTMLTextAreaElement, value: string): void {
+  const proto = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(input, value);
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+function select(field: HTMLSelectElement, value: string): void {
+  field.value = value;
+  field.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+it("lists usernames and saves several accounts with notes while preserving other environments", async () => {
   const node = document.createElement("div");
   document.body.append(node);
   const root = createRoot(node);
@@ -30,13 +61,6 @@ it("lists usernames and saves several accounts with notes while preserving other
     ...newEnvironment("DEV", "development"), build_command: "xcodebuild", app_path: "build/App.app",
   }];
   const onSave = vi.fn(async () => true);
-  // jsdom implements the element but not its native modal methods.
-  const proto = HTMLDialogElement.prototype;
-  const original = Object.getOwnPropertyDescriptors(proto);
-  Object.defineProperties(proto, {
-    showModal: { configurable: true, value(this: HTMLDialogElement) { this.open = true; } },
-    close: { configurable: true, value(this: HTMLDialogElement) { this.open = false; } },
-  });
   try {
     await act(async () => root.render(<I18nProvider><AutoTestPlatforms profiles={[
       { name: "Portal", platform: "web", repository: "admin", environments },
@@ -45,19 +69,14 @@ it("lists usernames and saves several accounts with notes while preserving other
     const cards = node.querySelectorAll("article");
     expect(cards).toHaveLength(2);
     expect(cards[0].querySelector(".at-card-target")?.textContent).toBe("https://qa.example.test:3333");
-    expect(cards[1].querySelector(".at-card-target")?.textContent).toBe("build/App.app");
+    expect(cards[1].querySelector("textarea")?.value).toBe("xcodebuild");
+    expect(cards[1].textContent).not.toContain("build/App.app");
     for (const card of cards) {
       expect(card.querySelectorAll("select")).toHaveLength(0);
       expect(card.textContent).not.toMatch(/DEV|UAT|Default/);
     }
     expect(Array.from(cards[0].querySelectorAll("li"), item => item.textContent)).toEqual(["Test manager", "qa.viewer"]);
     const dialog = () => node.querySelector<HTMLDialogElement>("dialog")!;
-    const button = (scope: ParentNode, label: string) =>
-      Array.from(scope.querySelectorAll("button")).find(item => (item.getAttribute("aria-label") ?? item.textContent) === label)!;
-    const edit = (input: HTMLInputElement, value: string) => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    };
 
     await act(async () => button(node, "Add platform").click());
     expect(dialog().open).toBe(true);
@@ -109,14 +128,24 @@ it("lists usernames and saves several accounts with notes while preserving other
     const username = dialog().querySelector<HTMLInputElement>('input[autocomplete="off"]')!;
     await act(async () => edit(username, "qa.tester"));
     await act(async () => button(dialog(), "Add account").click());
+    expect(document.activeElement).toBe(Array.from(dialog().querySelectorAll("input[maxlength='512']")).at(-1));
+    const environment = dialog().querySelector("select")!;
+    await act(async () => select(environment, "1"));
+    await act(async () => button(dialog(), "Save").click());
+    expect(environment.value).toBe("0");
+    expect(dialog().querySelector('[role="alert"]')?.textContent).toBe("Complete the required fields");
+    expect(onSave).not.toHaveBeenCalled();
     const addedUsername = Array.from(dialog().querySelectorAll<HTMLInputElement>("input[maxlength='512']")).at(-1)!;
     const addedNote = Array.from(dialog().querySelectorAll<HTMLInputElement>("input[maxlength='240']")).at(-1)!;
-    expect(addedUsername).toBe(document.activeElement);
     await act(async () => {
       edit(addedUsername, "qa.editor");
       edit(addedNote, "Can edit drafts");
     });
     expect(dialog().querySelector("form")?.checkValidity()).toBe(true);
+    onSave.mockRejectedValueOnce(new ApiError(409, "Platform settings changed."));
+    await act(async () => button(dialog(), "Save").click());
+    expect(dialog().querySelector('[role="alert"]')?.textContent).toBe("Platform settings changed.");
+    expect(addedUsername.value).toBe("qa.editor");
     await act(async () => button(dialog(), "Save").click());
     expect(onSave).toHaveBeenLastCalledWith([
       { name: "Portal", platform: "web", repository: "admin", environments: [
@@ -130,9 +159,99 @@ it("lists usernames and saves several accounts with notes while preserving other
   } finally {
     await act(async () => root.unmount());
     node.remove();
-    for (const key of ["showModal", "close"] as const) {
-      if (original[key]) Object.defineProperty(proto, key, original[key]);
-      else Reflect.deleteProperty(proto, key);
+  }
+});
+
+const buildCommand = "node scripts/ios-dev.cjs --build-only";
+
+it.each([
+  ["ios", "iOS", false], ["ios", "iOS", true], ["android", "Android", false], ["android", "Android", true],
+] as const)("creates a %s DEV platform with a repository and command (%s, name taken: %s)", async (platform, label, taken) => {
+  const command = `node scripts/${platform}-dev.cjs --build-only`;
+  const node = document.createElement("div");
+  document.body.append(node);
+  const root = createRoot(node);
+  const onSave = vi.fn(async () => true);
+  const web = { name: "MBPASS-APP", platform: "web" as const, repository: "admin", environments: [newEnvironment("DEV", "development")] };
+  const existing = taken ? [web] : [];
+  try {
+    await act(async () => root.render(<I18nProvider><AutoTestPlatforms profiles={existing} version="v1"
+      repositories={["admin", "mbpass-app"]} onSave={onSave} onDirtyChange={vi.fn()} /></I18nProvider>));
+    await act(async () => button(node, "Add platform").click());
+    const dialog = node.querySelector("dialog")!;
+    await act(async () => edit(dialog.querySelector('input[type="url"]')!, "http://localhost:3000"));
+    await act(async () => select(dialog.querySelector("select")!, platform));
+    expect(Array.from(dialog.querySelectorAll("label > span"), span => span.textContent))
+      .toEqual(["Platform", "Workspace repository", "Build command"]);
+    expect(dialog.querySelector("input, .at-setup")).toBeNull();
+    expect(dialog.querySelector("form")?.checkValidity()).toBe(false);
+    await act(async () => select(dialog.querySelectorAll("select")[1], "mbpass-app"));
+    if (platform === "android") {
+      expect(dialog.querySelector("textarea")!.required).toBe(true);
+      expect(dialog.textContent).not.toContain("Xcode");
     }
+    await act(async () => edit(dialog.querySelector("textarea")!, command));
+    await act(async () => button(dialog, "Save").click());
+    expect(onSave).toHaveBeenCalledWith([...existing, {
+      name: taken ? `mbpass-app (${label})` : "mbpass-app", platform, repository: "mbpass-app",
+      environments: [{ ...newEnvironment("DEV", "development"), build_command: command }],
+    }], "v1");
+  } finally {
+    await act(async () => root.unmount());
+    node.remove();
+  }
+});
+
+it("edits only the selected iOS build command and keeps existing accounts, overrides and environments", async () => {
+  const node = document.createElement("div");
+  document.body.append(node);
+  const root = createRoot(node);
+  const onSave = vi.fn(async () => true);
+  const dev = {
+    ...newEnvironment("DEV", "development"), startup_command: "yarn ios",
+    accounts: [{ username: "qa.viewer", note: "Viewer", credential_id: "00000000-0000-4000-8000-000000000001" }],
+  };
+  const uat = {
+    ...newEnvironment("UAT", "uat"), build_command: "yarn build:uat", app_path: "build/App.app",
+    bundle_id: "com.example.app", setup: [{ action: "wait" as const, selector: "ready", environment_variable: "" }],
+  };
+  const ios = { name: "MBPass App", platform: "ios" as const, repository: "mbpass-app", environments: [dev, uat] };
+  try {
+    await act(async () => root.render(<I18nProvider><AutoTestPlatforms profiles={[ios]} version="v2"
+      repositories={["mbpass-app"]} onSave={onSave} onDirtyChange={vi.fn()} /></I18nProvider>));
+    const card = node.querySelector("article")!;
+    expect(card.textContent).not.toMatch(/qa.viewer|yarn ios|Bundle ID|\.app/);
+    expect(button(card, "Manage accounts · MBPass App").textContent).toBe("Manage accounts");
+    expect(card.querySelector(".at-card-account .at-count")?.textContent).toBe("1");
+    const command = card.querySelector("textarea")!;
+    expect(command.value).toBe("");
+    expect(command.placeholder).toBe("Xcode build");
+    await act(async () => edit(command, "wrong"));
+    await act(async () => button(node, "Discard changes").click());
+    expect(command.value).toBe("");
+    await act(async () => edit(command, buildCommand));
+    onSave.mockResolvedValueOnce(false);
+    await act(async () => button(node, "Save platform settings").click());
+    expect(command.value).toBe(buildCommand);
+    expect(button(node, "Save platform settings").disabled).toBe(false);
+    await act(async () => button(node, "Save platform settings").click());
+    expect(onSave).toHaveBeenLastCalledWith([{ ...ios, environments: [{ ...dev, build_command: buildCommand }, uat] }], "v2");
+
+    expect(node.querySelector(".at-platform-actions")).toBeNull();
+    await act(async () => button(card, "Edit platform · MBPass App").click());
+    const dialog = node.querySelector("dialog")!;
+    expect(Array.from(dialog.querySelectorAll("label > span"), span => span.textContent))
+      .toEqual(["Environment", "Workspace repository", "Build command"]);
+    await act(async () => select(dialog.querySelector("select")!, "1"));
+    expect(dialog.querySelector("textarea")?.value).toBe("yarn build:uat");
+    expect(dialog.querySelector("input, .at-setup")).toBeNull();
+    await act(async () => edit(dialog.querySelector("textarea")!, "yarn prepare\nyarn build:uat"));
+    await act(async () => button(dialog, "Save").click());
+    expect(onSave).toHaveBeenLastCalledWith([{ ...ios, environments: [
+      dev, { ...uat, build_command: "yarn prepare\nyarn build:uat" },
+    ] }], "v2");
+  } finally {
+    await act(async () => root.unmount());
+    node.remove();
   }
 });

@@ -50,10 +50,14 @@ class WebChoice(SettingsModel):
     target: ProfileName | None = None
 
 
-class IosEnvironmentChoice(SettingsModel):
+class MobileEnvironmentChoice(SettingsModel):
     repository: Identifier
     environment_name: ProfileName | None = None
     target: ProfileName | None = None
+
+
+class IosEnvironmentChoice(MobileEnvironmentChoice):
+    """A saved iOS build or the base of an explicit Xcode selection."""
 
 
 class IosChoice(IosEnvironmentChoice):
@@ -211,6 +215,10 @@ def _package(directory: Path) -> dict[str, object]:
     if not isinstance(package, dict):
         raise PreflightError("The selected project's package.json is invalid.")
     return cast(dict[str, object], package)
+
+
+def node_commands(directory: Path) -> tuple[Command, Command]:
+    return _node_commands(directory, _package(directory))
 
 
 def _node_commands(directory: Path, package: dict[str, object]) -> tuple[Command, Command]:

@@ -94,6 +94,8 @@ def build_environment() -> dict[str, str]:
         "TMPDIR",
         "DEVELOPER_DIR",
         "JAVA_HOME",
+        "ANDROID_HOME",
+        "ANDROID_SDK_ROOT",
         "NVM_BIN",
         "SDKROOT",
         "SYSTEMROOT",

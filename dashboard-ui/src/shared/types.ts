@@ -37,9 +37,11 @@ export interface TestPlatformEnvironment {
   accounts: TestLoginProfile[];
 }
 
+export type TestPlatform = "web" | "ios" | "android";
+
 export interface TestPlatformProfile {
   name: string;
-  platform: "web" | "ios";
+  platform: TestPlatform;
   repository: string;
   environments: TestPlatformEnvironment[];
 }
@@ -85,7 +87,7 @@ export interface AutoTestRun {
     filename: string;
     kind: "workbook" | "screenshot" | "video";
     case_id: string | null;
-    platform: "web" | "ios" | null;
+    platform: TestPlatform | null;
     target?: string | null;
     attempt: number | null;
   }[];
@@ -93,13 +95,13 @@ export interface AutoTestRun {
 }
 
 export interface AutoTestCaseDetail {
-  case_id: string; title: string; path: string; primary_platform: "web" | "ios";
-  platforms: ("web" | "ios")[]; ac_refs: string[]; preconditions: string; test_data: string;
-  targets?: ["web" | "ios", string | null][];
-  steps: { platform: "web" | "ios"; action: string; target?: string | null }[]; expected: string;
+  case_id: string; title: string; path: string; primary_platform: TestPlatform;
+  platforms: TestPlatform[]; ac_refs: string[]; preconditions: string; test_data: string;
+  targets?: [TestPlatform, string | null][];
+  steps: { platform: TestPlatform; action: string; target?: string | null }[]; expected: string;
   capability_checks?: string[];
   status: "passed" | "failed" | "review" | "blocked" | "not_run"; detail: string;
-  observations: { platform: "web" | "ios" | "capability"; target?: string | null; expected: string; actual: string; matched: boolean }[];
+  observations: { platform: TestPlatform | "capability"; target?: string | null; expected: string; actual: string; matched: boolean }[];
   artifacts: AutoTestRun["artifacts"];
 }
 

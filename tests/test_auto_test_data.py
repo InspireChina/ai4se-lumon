@@ -1,0 +1,1072 @@
+"""QA prerequisites, safe fallbacks, data binding and cleanup across attempts."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncGenerator, Iterator
+from contextlib import AsyncExitStack, asynccontextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
+
+import pytest
+from playwright.async_api import TimeoutError as PlaywrightTimeout
+from playwright.sync_api import sync_playwright
+
+from lumon.auto_test import service
+from lumon.auto_test.capability_checks import compare_capabilities
+from lumon.auto_test.codex_runner import (
+    AutoTestTool,
+    CodexTestRunner,
+    CodexTestSession,
+    CommandEvidence,
+)
+from lumon.auto_test.config import (
+    AutoTestSettings,
+    Platform,
+    PlatformEnvironment,
+    PlatformProfile,
+    SavedLoginProfile,
+)
+from lumon.auto_test.diagnostics import TestRedactor as Redactor
+from lumon.auto_test.drivers import WebScreen, browser_tool
+from lumon.auto_test.fixtures import CleanupError, available_fixtures, run_fixture
+from lumon.auto_test.jira import JiraIssue
+from lumon.auto_test.model import (
+    AcceptanceCriterion,
+    Case,
+    CasePlan,
+    Check,
+    DataOption,
+    DataPreparation,
+    FixtureData,
+    LookupData,
+    MockData,
+    Observation,
+    PortalData,
+    Step,
+)
+from lumon.auto_test.model import TestRun as Receipt
+from lumon.auto_test.planning import CasePlanner, PlannedTest, validate_plan
+from lumon.auto_test.preparation import DataSession
+from lumon.auto_test.runtime import SelectedEnvironment
+from lumon.auto_test.runtime import TestRuntime as Runtime
+from lumon.auto_test.sources import Sources
+from lumon.auto_test.store import RunStore
+from lumon.auto_test.story import story_session
+from lumon.auto_test.workbook import export_workbook, read_workbook_preview
+from lumon.capabilities.catalog import CapabilityCatalog
+from lumon.errors import PreflightError
+from lumon.tools.codex import CodexTool
+
+_LOOKUP = LookupData(kind="lookup", server="qa-db")
+_FIXTURE = FixtureData(kind="fixture", name="expired-survey")
+_MOCK = MockData(
+    kind="mock_api",
+    target=None,
+    path="/api/survey/{{fixture}}",
+    status=200,
+    reference="123",
+    body='{"status":"Expired","marker":"mock-body-only"}',
+)
+_GOAL = "An expired QA survey for this role"
+
+
+def _case(*options: DataOption) -> Case:
+    return Case(
+        title="Expired survey",
+        read_only=True,
+        ac_refs=("AC-1",),
+        primary_platform="web",
+        path="Sad",
+        preconditions="Survey {{fixture}} exists",
+        test_data="survey={{fixture}}",
+        preparation=DataPreparation(requirement=_GOAL, options=options),
+        steps=(Step(platform="web", action="Open survey/{{fixture}}"),),
+        expected="Expired",
+        checks=(
+            Check(platform="web", selector="#status", operator="text_equals", expected="Expired"),
+        ),
+        backend_repositories=(),
+    )
+
+
+def _plan(*cases: Case) -> CasePlan:
+    return CasePlan(
+        criteria=(AcceptanceCriterion(id="AC-1", quote="Expired", gap=None),), gaps=(), cases=cases
+    )
+
+
+def _settings(url: str = "https://qa.example.test", *, grant: bool = False) -> AutoTestSettings:
+    account = SavedLoginProfile(username="local.user", note="[auto-test:create]" if grant else "QA")
+    return AutoTestSettings(
+        platforms=(
+            PlatformProfile(
+                name="Portal",
+                platform="web",
+                repository="app",
+                environments=(
+                    PlatformEnvironment(
+                        name="DEV", kind="development", app_url=url, accounts=(account,)
+                    ),
+                ),
+            ),
+        )
+    )
+
+
+def _install(tmp_path: Path, *, reply: str = "created", cleanup: str = "clean") -> Path:
+    root = tmp_path / "test-data"
+    folder = root / "development"
+    folder.mkdir(parents=True, exist_ok=True)
+    script = folder / "expired-survey"
+    script.write_text(
+        '#!/bin/sh\necho "$1 $2" >> events\n'
+        f"""if [ "$1" = prepare ]; then
+  echo '{{"kind":"{reply}","reference":"731"}}'
+else
+  echo '{{"kind":"{cleanup}"}}'
+fi
+"""
+    )
+    script.chmod(0o700)
+    return root
+
+
+def _events(root: Path) -> list[str]:
+    return (root / "development/events").read_text().splitlines()
+
+
+async def _execute(
+    root: Path,
+    settings: AutoTestSettings,
+    runner: CodexTestRunner,
+    *cases: Case,
+    plan: CasePlan | None = None,
+) -> Receipt:
+    receipt = Receipt(
+        run_id=uuid4(),
+        workspace_id=uuid4(),
+        jira_site="",
+        issue_key="QA-1",
+        issue_title="Local acceptance cases",
+    )
+    store = RunStore(root)
+    progress = service.RunProgress(receipt, store, Redactor.from_settings(settings, {}))
+    evidence = root / "evidence"
+    evidence.mkdir(exist_ok=True)
+    await service.execute_plan(
+        progress,
+        settings,
+        runner,
+        Sources(root, "local"),
+        root / "scratch",
+        evidence,
+        PlannedTest(plan=plan or _plan(*cases), web=None, ios=None),
+        fixture_root=root / "test-data",
+    )
+    return store.load(receipt.run_id)
+
+
+def test_unresolved_data_blocks_before_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build = AsyncMock()
+    monkeypatch.setattr(Runtime, "build", build)
+    runner = Mock(spec=CodexTestRunner, available_mcp_servers=AsyncMock(return_value=()))
+    run = asyncio.run(_execute(tmp_path, _settings(), runner, _case(_LOOKUP, _FIXTURE), _case()))
+    build.assert_not_awaited()
+    assert [r.status for r in run.results] == ["blocked", "blocked"]
+    assert _GOAL in run.results[0].detail
+    assert "lookup:" in run.results[0].detail and "fixture:" in run.results[0].detail
+    assert "No approved preparation" in run.results[1].detail
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_lookup_requires_tool_reference_and_reuses_receipt(tmp_path: Path, confirmed: bool) -> None:
+    runner = Mock(spec=CodexTestRunner, available_mcp_servers=AsyncMock(return_value=("qa-db",)))
+    session = Mock(spec=CodexTestSession)
+    session.turn = AsyncMock(return_value='{"reference":"731"}')
+    session.successful_mcp_servers = {"qa-db"}
+    session.observed_reference = Mock(return_value=confirmed)
+
+    @asynccontextmanager
+    async def open_session(**kwargs: object) -> AsyncGenerator[CodexTestSession]:
+        assert kwargs["allowed_mcp_servers"] == ("qa-db",)
+        yield session
+
+    runner.session = open_session
+
+    async def exercise() -> None:
+        async with AsyncExitStack() as stack:
+            runtime = Runtime(_settings(), Sources(tmp_path, "run"), tmp_path, stack)
+            data = DataSession(runtime, runner, None, "development", "qa-run")
+            case = _case(_LOOKUP, _MOCK)
+            async with data.prepare(case) as prepared:
+                assert prepared.simulated != confirmed
+                if confirmed:
+                    assert not prepared.fallback_reason
+                else:
+                    assert "No matching reference confirmed" in prepared.fallback_reason
+                expected = "731" if confirmed else "123"
+                assert prepared.case.test_data == f"survey={expected}"
+                assert prepared.case.steps[0].action == f"Open survey/{expected}"
+                assert "{{fixture}}" in case.preconditions
+                assert prepared.case.preparation is None
+
+    asyncio.run(exercise())
+    session.observed_reference.assert_called_once_with("731")
+
+
+@pytest.mark.parametrize("outcome", ["retry", "cancel", "build"])
+def test_fixture_ownership_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    root = _install(tmp_path)
+    runner = Mock(spec=CodexTestRunner, available_mcp_servers=AsyncMock(return_value=()))
+
+    async def build(*args: object, **kwargs: object) -> str:
+        assert _events(root)[0].startswith("prepare ")
+        if outcome == "build":
+            raise PreflightError("Build failed")
+        return "QA build"
+
+    async def attempt(
+        runtime: Runtime,
+        codex: CodexTestRunner,
+        run: Receipt,
+        case: Case,
+        case_id: str,
+        evidence: Path,
+        number: int,
+        *args: object,
+    ) -> tuple[Observation, ...]:
+        assert case.test_data == "survey=731"
+        if outcome == "cancel":
+            raise asyncio.CancelledError
+        return (
+            Observation(
+                platform="web",
+                expected="Expired",
+                actual="Active",
+                matched=False,
+                visible=True,
+                recording=None,
+                video_seconds=None,
+                attempt=number,
+            ),
+        )
+
+    monkeypatch.setattr(Runtime, "build", build)
+    monkeypatch.setattr(service, "_attempt", attempt)
+    operation = _execute(tmp_path, _settings(), runner, _case(_LOOKUP, _FIXTURE, _MOCK))
+    if outcome == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(operation)
+    else:
+        run = asyncio.run(operation)
+        assert run.results[0].status == ("failed" if outcome == "retry" else "blocked")
+        assert run.plan and run.plan.cases[0].test_data == "survey=731"
+        assert "mock-body-only" not in run.model_dump_json()
+    runner.available_mcp_servers.assert_awaited_once()
+    events = _events(root)
+    assert len(events) == (4 if outcome == "retry" else 2)
+    assert len(set(events)) == len(events)
+    for prepare, cleanup in zip(events[::2], events[1::2], strict=True):
+        assert prepare.replace("prepare ", "cleanup ") == cleanup
+
+
+def test_only_approved_fixture_and_no_cleanup_of_existing_records(tmp_path: Path) -> None:
+    root = _install(tmp_path, reply="existing")
+    script = root / "development/expired-survey"
+    script.with_name("linked").symlink_to(script)
+    assert available_fixtures(root) == {"development": ["expired-survey"]}
+
+    async def exercise() -> None:
+        async with run_fixture(root, "development", "expired-survey", "test") as item:
+            assert item == ("731", False)
+        with pytest.raises(PreflightError, match="approved fixture"):
+            async with run_fixture(root, "uat", "expired-survey", "uat"):
+                pytest.fail("Wrong environment")
+
+    asyncio.run(exercise())
+    assert _events(root) == ["prepare test"]
+
+
+def test_uncertain_cleanup_stops_fallback(tmp_path: Path) -> None:
+    root = _install(tmp_path, reply="invalid", cleanup="unknown")
+
+    async def exercise() -> None:
+        async with AsyncExitStack() as stack:
+            runtime = Runtime(_settings(), Sources(tmp_path, "run"), tmp_path, stack)
+            data = DataSession(runtime, Mock(spec=CodexTestRunner), root, "development", "test")
+            with pytest.raises(CleanupError, match="test-1"):
+                async with data.prepare(_case(_FIXTURE, _MOCK)):
+                    pytest.fail("Cleanup was not confirmed")
+
+    asyncio.run(exercise())
+    assert _events(root) == ["prepare test-1", "cleanup test-1"]
+
+
+@pytest.fixture
+def portal() -> Iterator[tuple[str, list[str]]]:
+    with sync_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Install Playwright Chromium for the browser integration checks.")
+    events: list[str] = []
+
+    class Portal(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+        def _respond(self, body: str, kind: str = "text/html") -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.end_headers()
+            self.wfile.write(body.encode())
+
+        def do_GET(self) -> None:
+            if self.path.startswith("/api/"):
+                events.append("live API")
+                self._respond('{"status":"Active"}', "application/json")
+                return
+            self._respond("""<div id="status"></div><input id="label"><button id="create">
+            Create</button><table><tbody id="rows"></tbody></table><script>
+            fetch('/api/survey/123').then(r=>r.json()).then(r=>{
+              document.querySelector('#status').textContent=r.status
+            });
+            document.querySelector('#create').onclick=async()=>{
+              const label=document.querySelector('#label').value;
+              const r=await fetch('/records',{method:'POST',body:label});
+              if(!r.ok)return;
+              const row=document.querySelector('#rows').insertRow();
+              row.insertCell().textContent=label;
+              row.insertCell().textContent='731';
+              row.insertCell().innerHTML='<button id="del">Delete</button>';
+              row.querySelector('button').onclick=async()=>{
+                if((await fetch('/records/731',{method:'DELETE'})).ok)row.remove();
+              };
+            };</script>""")
+
+        def do_POST(self) -> None:
+            events.append("create " + self.rfile.read(int(self.headers["Content-Length"])).decode())
+            self._respond("created")
+
+        def do_DELETE(self) -> None:
+            events.append("cleanup " + self.path)
+            self._respond("removed")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Portal)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/", events
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_browser_mock_is_per_case_and_cannot_pass_as_integration(
+    portal: tuple[str, list[str]], tmp_path: Path
+) -> None:
+    url, events = portal
+    runner = Mock(spec=CodexTestRunner, available_mcp_servers=AsyncMock(return_value=()))
+    runner.turn = AsyncMock(return_value='{"status":"performed"}')
+    ordinary = _case().model_copy(
+        update={
+            "preparation": None,
+            "test_data": "Control",
+            "preconditions": "None",
+            "steps": (Step(platform="web", action="Read"),),
+            "checks": (
+                Check(
+                    platform="web", selector="#status", operator="text_equals", expected="Active"
+                ),
+            ),
+        }
+    )
+    run = asyncio.run(_execute(tmp_path, _settings(url), runner, _case(_LOOKUP, _MOCK), ordinary))
+    assert [r.status for r in run.results] == ["review", "passed"], run.results
+    assert [r.observations[0].actual for r in run.results] == ["Expired", "Active"]
+    assert events == ["live API"]
+    assert "mock-body-only" not in run.model_dump_json()
+    book = export_workbook(run, tmp_path)
+    evidence = read_workbook_preview(tmp_path / book.filename)[1]
+    assert any("UI only" in row[3] for row in evidence.rows)
+    assert any("requested read-only QA tool is unavailable" in row[3] for row in evidence.rows)
+
+
+@pytest.mark.parametrize("grant", [False, True])
+def test_portal_creation_uses_the_configured_account_and_only_removes_its_row(
+    portal: tuple[str, list[str]],
+    tmp_path: Path,
+    grant: bool,
+) -> None:
+    url, events = portal
+    runner = Mock(spec=CodexTestRunner)
+
+    async def turn(prompt: str, tool: AutoTestTool, *args: object, **kwargs: object) -> str:
+        tag = json.loads(prompt)["tag"]
+        assert "local.user" not in prompt
+        for action in (
+            {"type": "fill_locator", "selector": "#label", "text": tag},
+            {"type": "click_locator", "selector": "#create"},
+            {"type": "wait_for", "selector": "#del"},
+        ):
+            await tool.handle({"action": action})
+        return '{"reference":"731"}'
+
+    runner.turn = AsyncMock(side_effect=turn)
+    option = PortalData(
+        kind="portal",
+        target="Portal",
+        account="QA-1-1-1",
+        mode="create",
+        instruction="Create an expired QA survey.",
+    )
+
+    async def exercise() -> None:
+        async with AsyncExitStack() as stack:
+            runtime = Runtime(
+                _settings(url, grant=grant), Sources(tmp_path, "run"), tmp_path, stack
+            )
+            data = DataSession(runtime, runner, None, "development", "test")
+            async with data.prepare(_case(option, _MOCK)) as prepared:
+                assert prepared.simulated != grant
+                if grant:
+                    assert prepared.case.test_data == "survey=731"
+                    assert events[-1] == "create test-1"
+
+    asyncio.run(exercise())
+    if grant:
+        assert events == ["live API", "create test-1", "cleanup /records/731"]
+    else:
+        assert not events and not runner.turn.called
+
+
+def test_planner_requires_a_binding_for_external_state() -> None:
+    issue = JiraIssue("QA-1", "QA", "Expired")
+    validate_plan(_plan(_case(_LOOKUP)), issue)
+    missing_setup = _case().model_copy(update={"preparation": None})
+    with pytest.raises(PreflightError, match="preparation"):
+        validate_plan(_plan(missing_setup), issue)
+    example = _case(_LOOKUP).model_copy(
+        update={"test_data": "101", "steps": (Step(platform="web", action="Open 101"),)}
+    )
+    with pytest.raises(PreflightError, match="fixture"):
+        validate_plan(_plan(example), issue)
+
+
+@pytest.mark.parametrize("path", ["/auth/login", "/api/../profile", "//outside.example", "/api/*"])
+def test_mock_rejects_unsafe_paths(tmp_path: Path, path: str) -> None:
+    runner = Mock(spec=CodexTestRunner)
+    run = asyncio.run(
+        _execute(tmp_path, _settings(), runner, _case(_MOCK.model_copy(update={"path": path})))
+    )
+    assert not run.builds and run.results[0].status == "blocked"
+    assert "exact" in run.results[0].detail
+
+
+def test_required_backend_check_cannot_be_replaced_with_a_mock(tmp_path: Path) -> None:
+    case = _case(_MOCK).model_copy(update={"capability_checks": ("Verify {{fixture}} in QA.",)})
+    run = asyncio.run(_execute(tmp_path, _settings(), Mock(spec=CodexTestRunner), case))
+    assert not run.builds and "cannot satisfy" in run.results[0].detail
+
+
+def test_unused_mock_is_not_evidence(portal: tuple[str, list[str]], tmp_path: Path) -> None:
+    runner = Mock(spec=CodexTestRunner, turn=AsyncMock(return_value='{"status":"performed"}'))
+    wrong = _MOCK.model_copy(update={"path": "/api/survey/456"})
+    run = asyncio.run(_execute(tmp_path, _settings(portal[0]), runner, _case(wrong)))
+    assert run.results[0].status == "blocked"
+    assert "did not request" in run.results[0].detail
+
+
+def test_portal_agent_can_refine_a_selector_but_must_not_repeat_an_uncertain_action() -> None:
+    locator = Mock(
+        count=AsyncMock(side_effect=[2, 1]),
+        click=AsyncMock(side_effect=PlaywrightTimeout("private")),
+    )
+    page = Mock(is_closed=Mock(return_value=False), locator=Mock(return_value=locator))
+    tool = browser_tool(WebScreen(page))
+
+    async def exercise() -> None:
+        ambiguous = await tool.handle({"action": {"type": "click_locator", "selector": "button"}})
+        assert "unique" in ambiguous["text"]
+        locator.click.assert_not_awaited()
+        timeout = await tool.handle({"action": {"type": "click_locator", "selector": "#create"}})
+        assert "Never resubmit" in timeout["text"] and "private" not in timeout["text"]
+        locator.click.assert_awaited_once()
+        page.is_closed.return_value = True
+        with pytest.raises(PreflightError, match="closed"):
+            await tool.handle({"action": {"type": "screenshot"}})
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+def test_story_rechecks_wrong_prerequisite_after_cleanup_only_if_safe(
+    tmp_path: Path, portal: tuple[str, list[str]], read_only: bool
+) -> None:
+    root = _install(tmp_path)
+    settings = _settings(portal[0])
+    runner = CodexTestRunner(CodexTool(binary="fixture"))
+    case = _case(_FIXTURE).model_copy(update={"read_only": read_only})
+    prompts: list[str] = []
+
+    async def turn(prompt: str, tool: AutoTestTool, *args: object, **kwargs: object) -> str:
+        assert tool.name == "qa_action"
+        prompts.append(prompt)
+        if "Review the whole Story" in prompt:
+            return '{"gaps":["AC-1 still needs a real record."]}'
+        if len(prompts) == 1:
+            assert "survey/731" in prompt
+            return '{"status":"wrong_data","detail":"Record already completed for this role."}'
+        if len(prompts) == 2:
+            assert "already completed" in prompt and "Exclude record 731" in prompt
+            assert _events(root)[-1].startswith("cleanup ")
+            return json.dumps({"options": [_FIXTURE.model_dump(), _MOCK.model_dump()]})
+        assert "survey/123" in prompt
+        return '{"status":"performed","detail":""}'
+
+    async def exercise() -> Receipt:
+        async with story_session(runner, tmp_path, Redactor.from_settings(settings, {})) as agent:
+            agent.thread = Mock(
+                spec=CodexTestSession, commands=CommandEvidence(), turn=turn, close=AsyncMock()
+            )
+            return await _execute(tmp_path, settings, runner, case)
+
+    run = asyncio.run(exercise())
+    assert runner.story is None
+    assert len(_events(root)) == 2
+    assert len(prompts) == (4 if read_only else 2)
+    assert run.plan and run.plan.gaps == ("AC-1 still needs a real record.",)
+    result = run.results[0]
+    assert "already completed" in result.detail
+    assert "mock-body-only" not in run.model_dump_json()
+    if read_only:
+        assert result.status == "review" and "UI only" in result.detail
+        assert result.observations[0].attempt == 2
+    else:
+        assert result.status == "blocked" and not result.observations
+
+
+def test_story_reconsiders_unavailable_data_without_changing_verdict(
+    tmp_path: Path, portal: tuple[str, list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _settings(portal[0])
+    runner = CodexTestRunner(CodexTool(binary="fixture"))
+    monkeypatch.setattr(runner, "available_mcp_servers", AsyncMock(return_value=()))
+    replies = AsyncMock(
+        side_effect=[
+            json.dumps({"options": [_LOOKUP.model_dump(), _MOCK.model_dump()]}),
+            '{"status":"performed","detail":""}',
+            '{"status":"passed","gaps":[]}',
+        ]
+    )
+
+    async def exercise() -> Receipt:
+        async with story_session(runner, tmp_path, Redactor.from_settings(settings, {})) as agent:
+            agent.thread = Mock(
+                spec=CodexTestSession, commands=CommandEvidence(), turn=replies, close=AsyncMock()
+            )
+            return await _execute(tmp_path, settings, runner, _case(_LOOKUP))
+
+    run = asyncio.run(exercise())
+    assert "unavailable" in replies.await_args_list[0].args[0]
+    assert replies.await_count == 3
+    assert run.results[0].status == "review"
+    assert run.plan and "coverage review unavailable" in run.plan.gaps[-1]
+
+
+def test_story_mcp_grants_expire_and_evidence_is_per_turn(tmp_path: Path) -> None:
+    runner = CodexTestRunner(CodexTool(binary="fixture"))
+    calls: list[dict[str, object]] = []
+    threads = iter(("discovery", "qa-transport"))
+
+    async def request(method: str, params: dict[str, object]) -> dict[str, object]:
+        if method == "initialize":
+            return {}
+        if method == "config/read":
+            return {"config": {"mcp_servers": {"qa-db": {"command": "fixture"}}}}
+        if method == "thread/start":
+            assert "dynamicTools" not in params
+            return {"thread": {"id": next(threads)}}
+        if method == "mcpServerStatus/list":
+            tools = {
+                "find": {"name": "find", "annotations": {"readOnlyHint": True}},
+                "write": {"name": "write", "annotations": {"readOnlyHint": False}},
+                "changed": {
+                    "name": "changed",
+                    "annotations": {"readOnlyHint": params["threadId"] == "discovery"},
+                },
+            }
+            return {"data": [{"name": "qa-db", "tools": tools}]}
+        assert method == "mcpServer/tool/call"
+        calls.append(params)
+        return {"structuredContent": {"record": "QA-731"}, "_meta": {"internal": "do-not-forward"}}
+
+    rpc = Mock(request=request, start=AsyncMock(), send=AsyncMock(), close=AsyncMock())
+
+    async def model(prompt: str, tool: AutoTestTool, *args: object, **kwargs: object) -> str:
+        async def invoke(name: str) -> str:
+            reply = await tool.handle({"tool": name, "arguments_json": "{}"})
+            return reply["text"]
+
+        assert "only tools" in await invoke("qa-db/write")
+        assert "only tools" in await invoke("qa-db/changed")
+        reply = await invoke("qa-db/find")
+        if "Read the record" in prompt:
+            assert "QA-731" in reply and "do-not-forward" not in reply
+        else:
+            assert "only tools" in reply
+        return "{}"
+
+    async def exercise() -> None:
+        async with story_session(
+            runner, tmp_path, Redactor.from_settings(_settings(), {})
+        ) as agent:
+            agent.thread = Mock(
+                spec=CodexTestSession, commands=CommandEvidence(), turn=model, close=AsyncMock()
+            )
+            async with runner.session(allowed_mcp_servers=("qa-db",)) as scope:
+                scope.rpc = rpc
+                await scope.turn("Read the record", None, {}, instructions="Check", timeout=5)
+                assert scope.observed_reference("QA-731")
+                assert scope.successful_mcp_servers == {"qa-db"}
+            async with runner.session() as closed:
+                await closed.turn("Next case", None, {}, instructions="Check", timeout=5)
+                assert not closed.observed_reference("QA-731")
+                assert not closed.successful_mcp_servers
+        assert calls == [
+            {"threadId": "qa-transport", "server": "qa-db", "tool": "find", "arguments": {}},
+        ]
+
+    asyncio.run(exercise())
+
+
+def _cli_capability(root: Path, *, enabled: bool = True) -> None:
+    CapabilityCatalog(root).create(
+        '---\nid = "qa-cli"\nname = "QA CLI"\n'
+        f"enabled = {str(enabled).lower()}\n"
+        'brief = "Read synthetic surveys"\n---\n\nUse the survey CLI in DEV.\n'
+    )
+
+
+def test_story_cli_lookup_uses_only_successful_output_from_this_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _cli_capability(tmp_path)
+    runner = CodexTestRunner(CodexTool(binary="fixture"))
+    discovery = AsyncMock(return_value=())
+    monkeypatch.setattr(runner, "available_mcp_servers", discovery)
+    option = LookupData(kind="lookup", server=None, capability_id="qa-cli")
+    events: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+    attempts = iter(("ok", "stale", "failed", "substring"))
+
+    async def request(method: str, params: dict[str, object]) -> dict[str, object]:
+        assert method == "turn/start"
+        assert "Use the survey CLI in DEV" in str(params["input"])
+        turn = next(attempts)
+        scope = {"threadId": "fixture", "turnId": turn}
+        if turn != "stale":
+            item = {
+                "type": "commandExecution",
+                "status": "completed",
+                "exitCode": 1 if turn == "failed" else 0,
+                "aggregatedOutput": "1731" if turn == "substring" else "731\n",
+            }
+            events.put_nowait({"method": "item/completed", "params": {**scope, "item": item}})
+        final = {"type": "agentMessage", "text": '{"reference":"731"}'}
+        events.put_nowait({"method": "item/completed", "params": {**scope, "item": final}})
+        events.put_nowait(
+            {
+                "method": "turn/completed",
+                "params": {**scope, "turn": {"id": turn, "status": "completed"}},
+            }
+        )
+        return {"turn": {"id": turn}}
+
+    async def exercise() -> None:
+        async with AsyncExitStack() as stack:
+            runtime = Runtime(_settings(), Sources(tmp_path, "run"), tmp_path, stack)
+            agent = await stack.enter_async_context(
+                story_session(runner, tmp_path, runtime.redactor)
+            )
+            thread = CodexTestSession(runner.cli, agent.folder, shell=True)
+            thread.thread_id = "fixture"
+            thread.tool_name = "qa_action"
+            thread.rpc = Mock(notifications=events, request=request, close=AsyncMock())
+            agent.thread = thread
+            data = DataSession(runtime, runner, None, "development", "qa-run")
+            async with data.prepare(_case(_MOCK, option)) as prepared:
+                assert prepared.case.test_data == "survey=731"
+                assert prepared.source == "CLI · qa-cli"
+            for _ in range(3):
+                with pytest.raises(PreflightError, match="successful CLI output"):
+                    async with data.prepare(_case(option), repeat=option):
+                        pytest.fail("Unconfirmed CLI reference")
+
+    asyncio.run(exercise())
+    discovery.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "enabled,confirmed,broken_mcp",
+    [(True, True, False), (True, False, False), (False, True, False), (True, True, True)],
+)
+def test_cli_comparison_without_mcp_requires_guidance_and_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    enabled: bool,
+    confirmed: bool,
+    broken_mcp: bool,
+) -> None:
+    _cli_capability(tmp_path, enabled=enabled)
+    runner = CodexTestRunner(CodexTool(binary="fixture"))
+    monkeypatch.setattr(runner, "available_mcp_servers", AsyncMock(return_value=()))
+    if broken_mcp:
+        monkeypatch.setattr(runner, "available_mcp_servers", AsyncMock(return_value=("unusable",)))
+        monkeypatch.setattr(runner, "_workspace_mcp_configs", AsyncMock(return_value={}))
+        monkeypatch.setattr(
+            CodexTestSession,
+            "scoped_tools",
+            AsyncMock(side_effect=PreflightError("No read-only tools")),
+        )
+    commands = CommandEvidence()
+
+    async def model(prompt: str, tool: AutoTestTool, *args: object, **kwargs: object) -> str:
+        assert "development" in prompt
+        guidance = await tool.handle(
+            {"tool": "capability_context", "arguments_json": '{"capability_id":"qa-cli"}'}
+        )
+        assert "survey CLI" in guidance["text"]
+        commands.record(
+            {
+                "status": "completed",
+                "exitCode": 0,
+                "aggregatedOutput": "Expired" if confirmed else "Active",
+            }
+        )
+        return '{"checks":[{"number":1,"server":null,"status":"matched","actual":"Expired"}]}'
+
+    async def exercise() -> None:
+        async with AsyncExitStack() as stack:
+            runtime = Runtime(_settings(), Sources(tmp_path, "run"), tmp_path, stack)
+            environment = SelectedEnvironment("web", None, "DEV", "development")
+            monkeypatch.setattr(runtime, "selected_environments", Mock(return_value=(environment,)))
+            agent = await stack.enter_async_context(
+                story_session(runner, tmp_path, runtime.redactor)
+            )
+            agent.thread = Mock(
+                spec=CodexTestSession, commands=commands, turn=model, close=AsyncMock()
+            )
+            case = _case().model_copy(update={"capability_checks": ("Verify state",)})
+            (check,) = await compare_capabilities(runtime, runner, case, "TC-001", 1)
+            assert check.matched == (enabled and confirmed)
+            assert check.target == ("CLI" if check.matched else None)
+            if not enabled:
+                data = DataSession(runtime, runner, None, "development", "qa-run")
+                option = LookupData(kind="lookup", server=None, capability_id="qa-cli")
+                with pytest.raises(PreflightError, match="disabled"):
+                    async with data.prepare(_case(option), repeat=option):
+                        pytest.fail("Disabled CLI Capability")
+
+    asyncio.run(exercise())
+
+
+def test_mock_only_plan_requires_explaining_the_real_entry(tmp_path: Path) -> None:
+    fallback = "DEV has no eligible invitations for this role. Entry is unverified."
+
+    def draft(reason: str | None) -> str:
+        prep = DataPreparation(requirement=_GOAL, options=(_MOCK,), fallback_reason=reason)
+        case = _case().model_copy(update={"preparation": prep})
+        return PlannedTest(plan=_plan(case), web=None, ios=None).model_dump_json()
+
+    turn = AsyncMock(side_effect=[draft(None), draft(fallback)])
+    codex = Mock(spec=CodexTestRunner, turn=turn, available_mcp_servers=AsyncMock(return_value=()))
+    sources = Mock(spec=Sources, registered=Mock(return_value=()))
+    planned = asyncio.run(
+        CasePlanner(codex).generate(
+            tmp_path, _settings(), JiraIssue("QA-1", "QA", "Expired"), sources
+        )
+    )
+    assert turn.await_count == 2
+    assert "fallback_reason" in turn.await_args_list[1].args[0]
+    prep = planned.plan.cases[0].preparation
+    assert prep and prep.fallback_reason == fallback
+
+
+@pytest.mark.parametrize("platform", ["web", "ios", "android"])
+def test_story_planning_uses_only_active_platform_and_reuses_evidence(
+    tmp_path: Path, platform: Platform
+) -> None:
+    environment = PlatformEnvironment(
+        name="DEV", kind="development", build_command="build-apk" if platform == "android" else ""
+    )
+    settings = AutoTestSettings(
+        platforms=(
+            PlatformProfile(
+                name="QA", platform=platform, repository="app", environments=(environment,)
+            ),
+        )
+    )
+    runner = CodexTestRunner(CodexTool(binary="fixture"))
+    case = _case().model_copy(
+        update={
+            "preparation": None,
+            "preconditions": "Guest",
+            "test_data": "",
+            "primary_platform": platform,
+            "steps": (Step(platform=platform, action="Inspect survey"),),
+            "checks": _case().checks if platform == "web" else (),
+        }
+    )
+    plan = _plan(case)
+    draft = plan.model_dump(mode="json")
+    if platform != "web":
+        draft["cases"][0].pop("checks")
+    good = json.dumps({"plan": draft})
+    bad = good.replace('"quote": "Expired"', '"quote": "Unknown"')
+    turn = AsyncMock(side_effect=[bad, good])
+
+    async def exercise() -> PlannedTest:
+        async with story_session(runner, tmp_path, Redactor.from_settings(settings, {})) as agent:
+            agent.thread = Mock(
+                spec=CodexTestSession, commands=CommandEvidence(), turn=turn, close=AsyncMock()
+            )
+            return await CasePlanner(runner).generate(
+                tmp_path,
+                settings,
+                JiraIssue("QA-1", "QA", "Expired original evidence"),
+                Mock(spec=Sources, registered=Mock(return_value=())),
+            )
+
+    assert asyncio.run(exercise()).plan == plan
+    first, correction = turn.await_args_list
+    prompt, tool, schema = first.args
+    fixed = first.kwargs["instructions"] + prompt.partition("Current qa_action tools")[0]
+    assert tool.name == "qa_action" and len(fixed) < 3300
+    assert "Expired original evidence" in prompt
+    assert "Validation error" in correction.args[0]
+    assert "Plan cases from exact issue quotes" not in correction.args[0]
+    assert "Expired original evidence" not in correction.args[0]
+    assert "Previous draft" not in correction.args[0]
+    assert set(schema["properties"]) == {"plan", platform, f"{platform}_targets"}
+    fields = schema["$defs"]["Case"]["properties"]
+    assert fields["primary_platform"]["enum"] == [platform]
+    assert ("checks" in fields) == (platform == "web")
+    assert ("ScreenData" in schema["$defs"]) == (platform == "ios")
+    assert ("MockData" in schema["$defs"]) == (platform == "web")
+    assert {name for name in fields if name.endswith("_login_account")} == {
+        f"{platform}_login_account"
+    }
+
+
+def test_final_review_reconciles_execution_notes_in_excel(
+    tmp_path: Path, portal: tuple[str, list[str]]
+) -> None:
+    runner = CodexTestRunner(CodexTool(binary="fixture"))
+    settings = _settings(portal[0])
+    pending = "業務尚未確認最終文案。"
+    stale = "五案依 Jira 指定順序規劃，尚未執行。"
+    real = "尚未驗證真實入口。"
+    reason = "DEV CLI found no eligible record for local.user"
+    prep = DataPreparation(requirement=_GOAL, options=(_MOCK,), fallback_reason=reason)
+    cases = tuple(
+        _case().model_copy(
+            update={"preparation": prep, "title": f"Survey {i}", "reference_repositories": ("app",)}
+        )
+        for i in range(5)
+    )
+    plan = CasePlan(
+        criteria=(AcceptanceCriterion(id="AC-1", quote="Expired", gap=pending),),
+        cases=cases,
+        gaps=(stale, pending, real),
+    )
+
+    async def model(prompt: str, *args: object, **kwargs: object) -> str:
+        if "Review the whole Story" not in prompt:
+            return '{"status":"performed"}'
+        assert "local.user" not in prompt
+        assert "DEV CLI found no eligible record" in prompt
+        ids = [f"TC-{n:03d}" for n in range(1, 6)]
+        return json.dumps(
+            {
+                "resolved": [
+                    {"gap_number": 1, "basis": "executed", "case_ids": ids},
+                    {"gap_number": 2, "basis": "executed", "case_ids": ids},
+                    {"gap_number": 3, "basis": "verified", "case_ids": ids},
+                    {"gap_number": 4, "basis": "executed", "case_ids": ids},
+                ],
+                "gaps": ["AC-1 · 重試未驗證。"],
+            }
+        )
+
+    async def exercise() -> Receipt:
+        async with story_session(runner, tmp_path, Redactor.from_settings(settings, {})) as agent:
+            agent.thread = Mock(
+                spec=CodexTestSession, commands=CommandEvidence(), turn=model, close=AsyncMock()
+            )
+            return await _execute(tmp_path, settings, runner, plan=plan)
+
+    run = asyncio.run(exercise())
+    assert run.plan and stale not in run.plan.gaps
+    assert all(result.status == "review" for result in run.results)
+    assert "local.user" not in run.model_dump_json()
+    workbook = export_workbook(run, tmp_path)
+    evidence = read_workbook_preview(tmp_path / workbook.filename)[1]
+    rows = str(evidence.rows)
+    assert stale not in rows and pending in rows and real in rows
+    assert "Source reference only" in rows and "重試未驗證" in rows
+    assert "DEV CLI found no eligible record" in rows and "local.user" not in rows
+
+
+def test_review_extends_same_story_without_replaying_initial_cases(
+    tmp_path: Path, portal: tuple[str, list[str]]
+) -> None:
+    settings = _settings(portal[0])
+    runner = CodexTestRunner(CodexTool(binary="fixture"))
+    first = _case(_MOCK)
+    extra = first.model_copy(
+        update={
+            "title": "Existing entry",
+            "steps": (Step(platform="web", action="Read the existing entry {{fixture}}"),),
+            "preparation": DataPreparation(
+                requirement=_GOAL, options=(_MOCK,), fallback_reason="CLI unavailable"
+            ),
+            "reference_repositories": ("app",),
+        }
+    )
+    actions: list[str] = []
+    reviews: list[str] = []
+
+    async def model(
+        prompt: str, tool: AutoTestTool, schema: dict[str, object], **kwargs: object
+    ) -> str:
+        assert tool.name == "qa_action"
+        if "Review the whole Story" in prompt:
+            assert "ScreenData" not in str(schema) and "mock-body-only" not in prompt
+            reviews.append(prompt)
+            if len(reviews) == 1:
+                return '{"gaps":[],"follow_up":"AC-1 existing entry"}'
+            assert "TC-002" in prompt
+            return '{"gaps":["AC-1 integration remains unverified."],"follow_up":null}'
+        if "Plan one new" in prompt:
+            assert "AC-1 existing entry" in prompt
+            assert "ScreenData" not in str(schema) and "MockData" in str(schema)
+            assert "FixtureData" not in str(schema) and '"create"' not in json.dumps(schema)
+            return json.dumps({"case": extra.model_dump()})
+        actions.append(prompt)
+        return '{"status":"performed"}'
+
+    async def exercise() -> Receipt:
+        async with story_session(runner, tmp_path, Redactor.from_settings(settings, {})) as agent:
+            agent.thread = Mock(
+                spec=CodexTestSession, commands=CommandEvidence(), turn=model, close=AsyncMock()
+            )
+            return await _execute(tmp_path, settings, runner, first)
+
+    run = asyncio.run(exercise())
+    assert len(actions) == len(reviews) == 2
+    assert "survey/123" in actions[0] and "existing entry 123" in actions[1]
+    assert "Read-only" in actions[1]
+    assert [(r.case_id, r.status) for r in run.results] == [
+        ("TC-001", "review"),
+        ("TC-002", "review"),
+    ]
+    assert run.plan and all(c.test_data == "survey=123" for c in run.plan.cases)
+    assert "mock-body-only" not in run.model_dump_json()
+    assert any("app (TC-002)" in gap for gap in run.plan.gaps)
+    assert "AC-1 integration remains unverified." in run.plan.gaps
+    assert len({a.filename for r in run.results for a in r.artifacts if a.kind == "video"}) == 2
+    assert "Existing entry" in str(
+        read_workbook_preview(tmp_path / export_workbook(run, tmp_path).filename)[0].rows
+    )
+
+
+@pytest.mark.parametrize(
+    "invalid", ["write", "duplicate", "target", "criterion", "role", "fixture", "invalid", "limit"]
+)
+def test_unavailable_follow_up_retains_gap_and_original_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: str
+) -> None:
+    settings = _settings()
+    runner = CodexTestRunner(CodexTool(binary="fixture"))
+    original = _case().model_copy(
+        update={
+            "preparation": None,
+            "preconditions": "Guest",
+            "test_data": "Synthetic",
+            "steps": (Step(platform="web", action="Inspect survey"),),
+        }
+    )
+    extra = original.model_copy(
+        update={
+            "title": "Follow up",
+            "steps": (Step(platform="web", action="Observe an alternative"),),
+        }
+    )
+    if invalid == "write":
+        extra = extra.model_copy(update={"read_only": False})
+    elif invalid == "duplicate":
+        extra = extra.model_copy(update={"steps": original.steps})
+    elif invalid == "target":
+        extra = extra.model_copy(
+            update={"steps": (Step(platform="web", action="Read", target="Other"),)}
+        )
+    elif invalid == "criterion":
+        extra = extra.model_copy(update={"ac_refs": ("AC-99",)})
+    elif invalid == "role":
+        extra = extra.model_copy(update={"web_login_account": "QA-1-1-1"})
+    elif invalid == "fixture":
+        extra = _case(_FIXTURE).model_copy(update={"title": "Another fixture"})
+    review = '{"gaps":[],"follow_up":"AC-1 missing path"}'
+    responses = [
+        review,
+        "invalid" if invalid == "invalid" else json.dumps({"case": extra.model_dump()}),
+    ]
+    if invalid == "limit":
+        responses = [review]
+        for index in range(3):
+            proposal = extra.model_copy(
+                update={
+                    "title": f"Read {index}",
+                    "steps": (Step(platform="web", action=f"Read entry {index}"),),
+                }
+            )
+            responses.extend([json.dumps({"case": proposal.model_dump()}), review])
+    model = AsyncMock(side_effect=responses)
+    attempt = AsyncMock(
+        return_value=(
+            Observation(
+                platform="web",
+                expected="Expired",
+                actual="Expired",
+                matched=True,
+                visible=True,
+                recording=None,
+                video_seconds=None,
+                attempt=1,
+            ),
+        )
+    )
+    monkeypatch.setattr(Runtime, "build", AsyncMock(return_value="QA build"))
+    monkeypatch.setattr(service, "_attempt", attempt)
+
+    async def exercise() -> Receipt:
+        async with story_session(runner, tmp_path, Redactor.from_settings(settings, {})) as agent:
+            agent.thread = Mock(
+                spec=CodexTestSession, commands=CommandEvidence(), turn=model, close=AsyncMock()
+            )
+            return await _execute(tmp_path, settings, runner, original)
+
+    run = asyncio.run(exercise())
+    expected = 4 if invalid == "limit" else 1
+    assert model.await_count == len(responses)
+    assert attempt.await_count == len(run.results) == expected
+    assert all(result.status == "passed" for result in run.results)
+    assert run.plan and run.plan.gaps == ("AC-1 missing path",)

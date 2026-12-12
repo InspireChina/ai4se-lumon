@@ -244,16 +244,14 @@ export function App(): React.JSX.Element {
 
   async function saveAutoTestSettings(update: Partial<AutoTestSettings>): Promise<AutoTestSettings | undefined> {
     if (!selectedId || selectedWorkspace.current !== workspaceSelection) return;
-    try {
-      const saved = await dashboardApi.saveAutoTestSettings(selectedId, update);
-      if (selectedWorkspace.current === workspaceSelection) {
-        setNotice(t("app.settingsSaved"));
-        setError(null);
-      }
-      return saved;
-    } catch (reason) {
-      if (selectedWorkspace.current === workspaceSelection) setError(messageFor(reason, t));
+    // The active Auto Test form shows any save error, including inside a modal.
+    setNotice(null);
+    const saved = await dashboardApi.saveAutoTestSettings(selectedId, update);
+    if (selectedWorkspace.current === workspaceSelection) {
+      setNotice(t("app.settingsSaved"));
+      setError(null);
     }
+    return saved;
   }
 
   async function saveAgentSettings(update: AgentSettingsUpdate): Promise<boolean> {

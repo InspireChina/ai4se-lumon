@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import cast
+from typing import Literal, cast
 
+from pydantic import Field, ValidationError
+
+from lumon.auto_test.codex_runner import AutoTestTool
 from lumon.auto_test.config import TargetSetup
 from lumon.auto_test.drivers import Screen, UiAction
+from lumon.auto_test.model import Record
 from lumon.auto_test.process import build_environment, command, owned_process
 from lumon.errors import PreflightError
 
@@ -78,6 +83,14 @@ async def prepare_ios_computer_use(simulator_id: str) -> IosComputerUse:
     return IosComputerUse(executable, axe, simulator_id)
 
 
+class _PreviewAction(Record):
+    action: Literal["observe", "tap", "input", "wait"]
+    label: str | None = Field(default=None, max_length=200)
+    x: int | None = None
+    y: int | None = None
+    text: str | None = Field(default=None, max_length=500)
+
+
 class IosScreen(Screen):
     def __init__(self, computer: IosComputerUse, app_pid: int, directory: Path) -> None:
         super().__init__()
@@ -137,6 +150,91 @@ class IosScreen(Screen):
         del action
         raise PreflightError("Use the iOS computer-use skill for simulator actions.")
 
+    async def preview_start(self) -> bytes | None:
+        try:
+            return await self.screenshot()
+        except PreflightError:
+            # A cold automation session can time out before the agent gets its turn.
+            # Every subsequent observation and input still checks the foreground PID.
+            return None
+
+    def preview_tool(self, documents: Path) -> AutoTestTool:
+        # Address the owned simulator directly. Closing a Device Hub window cannot
+        # change the device, restart the app or lose an in-progress form.
+        async def interact(arguments: object) -> dict[str, str]:
+            try:
+                request = _PreviewAction.model_validate(arguments)
+                if request.action in {"tap", "input"}:
+                    await self.require_target()
+                if request.action == "tap":
+                    await self._tap(request)
+                elif request.action == "input" and request.text:
+                    await self._preview_input(documents, request.text)
+                await asyncio.sleep(1 if request.action == "wait" else 0.35)
+                image = await self.screenshot()
+            except (ValidationError, PreflightError, OSError):
+                return {
+                    "type": "inputText",
+                    "text": "Action unconfirmed. Observe again. Do not repeat a submission.",
+                }
+            self.actions += 1
+            return {
+                "type": "inputImage",
+                "imageUrl": "data:image/png;base64," + base64.b64encode(image).decode(),
+            }
+
+        return AutoTestTool(
+            "test_screen",
+            "Observe or wait. Tap by visible label or latest screenshot pixels. Focus a field "
+            "before input. This replaces text synthetically. Confirm it on the next screen.",
+            _PreviewAction.model_json_schema(),
+            interact,
+            60,
+        )
+
+    async def _tap(self, request: _PreviewAction) -> None:
+        if request.label and self._element(request.label):
+            await self.setup_step(TargetSetup(action="click", selector=request.label), "")
+            return
+        frame = _bounds(self._root.get("frame"))
+        if not frame or request.x is None or request.y is None or not self.image_size:
+            raise PreflightError("Observe the app and tap within the current screenshot.")
+        x, y = self.point(request.x, request.y, (int(frame[2]), int(frame[3])))
+        await command(
+            (
+                str(self.computer.axe),
+                "tap",
+                "-x",
+                str(x),
+                "-y",
+                str(y),
+                "--tap-style",
+                "physical",
+                "--udid",
+                self.computer.simulator_id,
+            ),
+            label="Tap the isolated screen",
+            timeout=15,
+        )
+
+    async def _preview_input(self, documents: Path, text: str) -> None:
+        # Only the offline preview has a receiver. Never use a shared pasteboard.
+        inbox = documents / "lumon-input"
+        with TemporaryDirectory(dir=documents) as temp:
+            pending = Path(temp) / "text"
+            pending.write_text(text)
+            pending.replace(inbox)
+        try:
+            for _ in range(12):
+                await asyncio.sleep(0.25)
+                if not inbox.exists():
+                    # The next screenshot is the evidence. Some native controls expose
+                    # placeholders instead of their value in the accessibility tree.
+                    return
+            raise PreflightError("The focused input did not confirm the test value.")
+        finally:
+            inbox.unlink(missing_ok=True)
+
     async def element(
         self, selector: str, *, read_text: bool, wait: bool = True
     ) -> tuple[bool, str]:
@@ -192,6 +290,11 @@ class IosScreen(Screen):
         )
         if step.action == "fill":
             await self._fill(value)
+
+    async def fill_focused_login(self, value: str) -> None:
+        """Send a local QA value only to the owned app on this simulator."""
+        await self.require_target()
+        await self._fill(value)
 
     async def _fill(self, value: str) -> None:
         if len(value) > 4096 or any(not 32 <= ord(char) <= 126 for char in value):

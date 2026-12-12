@@ -72,6 +72,10 @@ class AutoTestLaunch(Record):
     issue_key: str | None = Field(default=None, pattern=ISSUE_PATTERN)
 
 
+class AutoTestReset(Record):
+    attempt_ids: tuple[UUID, ...] = Field(min_length=1)
+
+
 class WorkflowSource(Record):
     source: str = Field(max_length=MAX_SOURCE_LENGTH)
 
@@ -477,6 +481,16 @@ def add_auto_test_routes(
         check_origin(request)
         service.store(workspace_id).stop(run_id)
         return {"accepted": True}
+
+    @router.post(path + "/runs/{run_id}/reset", status_code=204)
+    async def reset_card(
+        request: Request, workspace_id: UUID, run_id: UUID, payload: AutoTestReset
+    ) -> Response:
+        check_origin(request)
+        if workspace_id in children:
+            raise PreflightError("Wait for the active Auto Test worker before resetting.")
+        service.reset_card(workspace_id, run_id, payload.attempt_ids)
+        return Response(status_code=204)
 
     @router.post(path + "/runs/{run_id}/publish")
     async def publish(request: Request, workspace_id: UUID, run_id: UUID) -> JiraReceipt:
