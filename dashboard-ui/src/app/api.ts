@@ -1,3 +1,4 @@
+import type { UsagePage } from "../features/usage/metrics";
 import type {
   AgentModel,
   AgentSettings,
@@ -85,6 +86,9 @@ async function request<T>(path: string, init?: RequestInit, format: "json" | "te
 }
 
 export const dashboardApi = {
+  getUsage(query: URLSearchParams, signal: AbortSignal): Promise<UsagePage> {
+    return request(`/api/usage?${query}`, { cache: "no-store", signal });
+  },
   autoTestSettings(workspaceId: string): Promise<AutoTestSettings> {
     return request(`/api/workspaces/${workspaceId}/auto-test/settings`, { cache: "no-store" });
   },

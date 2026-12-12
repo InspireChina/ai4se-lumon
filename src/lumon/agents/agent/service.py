@@ -57,6 +57,7 @@ from lumon.observability import (
 )
 from lumon.tools.safety import sanitize_output
 from lumon.tools.steering import SteeringControl, SteeringInput
+from lumon.usage import record_usage
 from lumon.workspace.layout import WorkspaceLayout
 from lumon.workspace.registry import WorkspaceRegistry
 
@@ -521,38 +522,48 @@ class AgentService:
                     ) as codex_span:
                         event_observer = _CodexTraceObserver(codex_span)
                         result: AgentResult | None = None
-                        try:
-                            result = await self._run_with_steering(
-                                runner,
-                                context,
-                                message,
-                                session_id,
-                                agent_prompt,
-                                resume_session_id,
-                                image_paths,
-                                image_root,
-                                reporter.notify,
-                                event_observer.observe,
-                            )
-                        finally:
-                            await event_observer.close(
-                                status=result.status if result is not None else "aborted"
-                            )
-                        assert result is not None
-                        failure_diagnostic = result.failure_diagnostic
-                        result_return_code = result.return_code
-                        (
-                            marker_flow_id,
-                            _marker_status,
-                            cleaned_result_text,
-                        ) = extract_flow_selection(result.final_text)
-                        if result.final_text is not None:
-                            result = replace(
-                                result,
-                                final_text=cleaned_result_text,
-                                flow_id=result.flow_id or marker_flow_id,
-                            )
-                        flow_id = _validated_flow_id(result.flow_id, context)
+                        with record_usage(
+                            self.registry.layout.root,
+                            workspace_id,
+                            "agent",
+                            run_id=run_id,
+                            model=config.agent_model,
+                            effort=config.agent_reasoning_effort,
+                        ) as usage:
+                            try:
+                                result = await self._run_with_steering(
+                                    runner,
+                                    context,
+                                    message,
+                                    session_id,
+                                    agent_prompt,
+                                    resume_session_id,
+                                    image_paths,
+                                    image_root,
+                                    reporter.notify,
+                                    event_observer.observe,
+                                )
+                            finally:
+                                await event_observer.close(
+                                    status=result.status if result is not None else "aborted"
+                                )
+                            assert result is not None
+                            failure_diagnostic = result.failure_diagnostic
+                            result_return_code = result.return_code
+                            (
+                                marker_flow_id,
+                                _marker_status,
+                                cleaned_result_text,
+                            ) = extract_flow_selection(result.final_text)
+                            if result.final_text is not None:
+                                result = replace(
+                                    result,
+                                    final_text=cleaned_result_text,
+                                    flow_id=result.flow_id or marker_flow_id,
+                                )
+                            flow_id = _validated_flow_id(result.flow_id, context)
+                            usage.flow_id = flow_id
+                            usage.status = result.status
                         if flow_id is not None:
                             trace.update(metadata={"flow_id": flow_id})
                         result_metadata: dict[str, str | int | bool] = {

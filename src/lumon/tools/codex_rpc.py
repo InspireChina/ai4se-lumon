@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import cast
 
 from lumon.tools.codex import is_missing_session_error
+from lumon.tools.codex_usage import RpcUsage
 
 
 class CodexRpcError(Exception):
@@ -40,6 +41,8 @@ class CodexRpc:
         self._stderr: asyncio.Task[None] | None = None
         self._pending: dict[int, tuple[asyncio.Future[dict[str, object]], str | None]] = {}
         self._sequence = 0
+        self._usage = RpcUsage()
+        self._turn_request: int | None = None
 
     async def start(
         self,
@@ -78,6 +81,9 @@ class CodexRpc:
     ) -> dict[str, object]:
         self._sequence += 1
         request_id = self._sequence
+        if method == "turn/start":
+            self._turn_request = request_id
+            self._usage.start(params.get("threadId"))
         future: asyncio.Future[dict[str, object]] = asyncio.get_running_loop().create_future()
         resume_thread = params.get("threadId") if method == "thread/resume" else None
         self._pending[request_id] = (
@@ -131,6 +137,7 @@ class CodexRpc:
             )
             return
         try:
+            self._usage.observe(message)
             self.notifications.put_nowait(message)
         except asyncio.QueueFull as exc:
             raise CodexRpcError() from exc
@@ -169,7 +176,10 @@ class CodexRpc:
                 )
             )
         else:
-            future.set_result(cast(dict[str, object], result))
+            fields = cast(dict[str, object], result)
+            if request_id == self._turn_request:
+                self._usage.bind(fields.get("turn"))
+            future.set_result(fields)
 
     async def _drain_stderr(self) -> None:
         assert self.process is not None and self.process.stderr is not None

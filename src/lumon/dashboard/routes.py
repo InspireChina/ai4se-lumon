@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, cast
 from urllib.parse import urlsplit
@@ -110,6 +112,7 @@ from lumon.tools.github_repositories import (
     search_repositories,
 )
 from lumon.tools.github_repositories import repository_branches as source_repository_branches
+from lumon.usage import UsagePage, usage_page
 from lumon.visual.environment import EnvironmentSnapshot
 from lumon.workspace.settings import validate_jira_settings
 
@@ -429,6 +432,35 @@ def create_app(service: DashboardService | None = None) -> FastAPI:
                 for item in result.repositories
             ],
         )
+
+    @router.get("/usage", response_model=UsagePage)
+    def token_usage(
+        request: Request,
+        response: Response,
+        start: datetime,
+        end: datetime,
+        workspace_id: UUID | None = None,
+        before: Annotated[int | None, Query(gt=0, lt=2**63)] = None,
+    ) -> UsagePage:
+        response.headers["Cache-Control"] = "no-store"
+        if (
+            start.tzinfo is None
+            or end.tzinfo is None
+            or not (timedelta(0) < end - start <= timedelta(days=367))
+        ):
+            raise HTTPException(422, "Specify a time zone and a range of up to 366 days.")
+        registry = _service(request).registry
+        workspaces = {
+            registration.workspace_id: registration.name
+            for registration in registry.list()
+            if workspace_id is None or workspace_id == registration.workspace_id
+        }
+        if workspace_id is not None and not workspaces:
+            raise HTTPException(404, "Workspace is not registered.")
+        try:
+            return usage_page(registry.layout.root, workspaces, start, end, before)
+        except sqlite3.Error as exc:
+            raise HTTPException(503, "Usage history is unavailable.") from exc
 
     @router.get(
         "/workspaces/{workspace_id}/overview",
