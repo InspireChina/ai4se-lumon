@@ -59,6 +59,7 @@ from lumon.flows.service import FlowService
 from lumon.scan.model import ScanRun, ScanState
 from lumon.scan.scheduler import LaunchdScanScheduler, ScanScheduler
 from lumon.scan.service import ScanService
+from lumon.scenarios import ScenarioOverrides
 from lumon.skills.manager import CodexSkillManager, SkillInventory
 from lumon.skills.settings import WorkspaceSkillSettings
 from lumon.tools.codex_mcp import CodexMcpManager, McpDiscovery, McpInventory, McpNewServer
@@ -202,6 +203,7 @@ class AutoDeliverySettingsView:
     """Display-safe Auto Delivery permission for one Workspace."""
 
     enabled: bool
+    feishu_notifications: bool
     trigger_hooks: tuple[str, ...]
     schedule_expression: str
     jira_site: str
@@ -312,6 +314,7 @@ class AgentSettingsView:
     agent_provider: str
     agent_model: str
     agent_reasoning_effort: str
+    scenario_overrides: ScenarioOverrides
     feishu_app_id: str
     feishu_app_configured: bool
     feishu_app_secret_masked: str | None
@@ -341,6 +344,7 @@ class AgentSettingsUpdate:
     feishu_app_id: str
     feishu_app_secret: str | None
     observability: AgentObservabilitySettingsUpdate
+    scenario_overrides: ScenarioOverrides | None = None
 
 
 class DashboardService:
@@ -1128,6 +1132,11 @@ class DashboardService:
             agent_provider=current.agent_provider,
             agent_model=update.agent_model.strip(),
             agent_reasoning_effort=update.agent_reasoning_effort,
+            scenario_overrides=(
+                current.scenario_overrides
+                if update.scenario_overrides is None
+                else update.scenario_overrides
+            ),
             feishu_app_id=update.feishu_app_id.strip(),
             feishu_app_secret=_updated_secret(
                 current.feishu_app_secret,
@@ -1160,6 +1169,7 @@ class DashboardService:
         url_provided: bool,
         url: str | None,
         auto_delivery_enabled: bool | None = None,
+        auto_delivery_feishu_notifications: bool | None = None,
         auto_delivery_trigger_hooks: tuple[str, ...] | None = None,
         auto_delivery_schedule_expression: str | None = None,
         auto_delivery_jira_site: str | None = None,
@@ -1199,6 +1209,11 @@ class DashboardService:
                     current.auto_delivery.enabled
                     if auto_delivery_enabled is None
                     else auto_delivery_enabled
+                ),
+                feishu_notifications=(
+                    current.auto_delivery.feishu_notifications
+                    if auto_delivery_feishu_notifications is None
+                    else auto_delivery_feishu_notifications
                 ),
                 trigger_hooks=(
                     current.auto_delivery.trigger_hooks
@@ -1382,6 +1397,7 @@ def _settings_view(settings: WorkspaceSettings) -> WorkspaceSettingsView:
         ),
         auto_delivery=AutoDeliverySettingsView(
             enabled=settings.auto_delivery.enabled,
+            feishu_notifications=settings.auto_delivery.feishu_notifications,
             trigger_hooks=settings.auto_delivery.trigger_hooks,
             schedule_expression=settings.auto_delivery.schedule_expression,
             jira_site=settings.auto_delivery.jira_site,
@@ -1521,6 +1537,7 @@ def _agent_settings_view(config: AgentConfig) -> AgentSettingsView:
         agent_provider=config.agent_provider,
         agent_model=config.agent_model,
         agent_reasoning_effort=config.agent_reasoning_effort,
+        scenario_overrides=config.scenario_overrides,
         feishu_app_id=config.feishu_app_id,
         feishu_app_configured=feishu_app_secret is not None,
         feishu_app_secret_masked=masked_secret(feishu_app_secret),

@@ -59,13 +59,20 @@ export function UsageDrawer({ title, rows, workspaces, price, onClose }: DrawerP
     if (list.current) list.current.scrollTop = 0;
   }
 
+  function tokenCount(summary: Totals) {
+    const exact = metricText(summary, "tokens", locale);
+    const compact = metricText(summary, "tokens", locale, true);
+    if (compact === exact) return exact + " tokens";
+    return <span title={exact + " tokens"}>{compact} tokens</span>;
+  }
+
   return <dialog className="usage-drawer" ref={ref} aria-labelledby="usage-drawer-title"
     onCancel={e => { e.preventDefault(); onClose(); }}
     onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
     <div className="usage-drawer-inner">
       <header>
         <div><h3 id="usage-drawer-title">{title}</h3>
-          <span>{l.runs} {rows.length} · {metricText(totals, "tokens", locale)} tokens · {l[price]} {metricText(totals, price, locale)}</span>
+          <span>{l.runs} {rows.length} · {tokenCount(totals)} · {l[price]} {metricText(totals, price, locale)}</span>
         </div>
         <button type="button" aria-label={l.close} autoFocus onClick={onClose}><X size={18}/></button>
       </header>
@@ -75,21 +82,28 @@ export function UsageDrawer({ title, rows, workspaces, price, onClose }: DrawerP
           const rowTotals = summarize([row]);
           const expanded = open === index;
           const when = new Date(row.started_at).toLocaleString(locale, { dateStyle: "medium", timeStyle: "medium" });
-          const model = [...new Set(row.turns.map(turn => turn.model))].join(", ");
+          const models = [...new Set(row.turns.map(turn => turn.model?.trim() || "—"))].join(", ") || "—";
+          const effort = row.effort?.trim() || "—";
           const status = Object.hasOwn(l, row.status) ? l[row.status as keyof Labels] : row.status;
           const label = [featureNames[row.feature], row.issue_key ?? row.flow_id].filter(Boolean).join(" · ");
           return <div className="usage-entry" key={offset + index}>
             <button className="usage-entry-toggle" type="button" aria-expanded={expanded}
               onClick={() => setOpen(expanded ? null : index)}>
               <i style={{ background: colors[row.feature] }} />
-              <span><strong>{label}</strong><small>{workspaces[row.workspace_id]} · {when}</small></span>
-              <span><strong>{metricText(rowTotals, "tokens", locale)} tokens</strong>
-                <small>{metricText(rowTotals, price, locale)} · {metricText(rowTotals, "speed", locale)}</small></span>
+              <span className="usage-entry-heading">
+                <strong>{label}</strong>
+                <span className="usage-entry-model">
+                  <span title={l.model}><span className="sr-only">{l.model} </span>{models}</span>
+                  <span title={l.effort}><span className="sr-only">{l.effort} </span>{effort}</span>
+                </span>
+              </span>
+              <strong className="usage-entry-tokens">{tokenCount(rowTotals)}</strong>
+              <small className="usage-entry-time">{workspaces[row.workspace_id]} · {when}</small>
+              <small className="usage-entry-price">{metricText(rowTotals, price, locale)} · {metricText(rowTotals, "speed", locale)}</small>
               <ChevronDown size={15}/>
             </button>
             {expanded && <div className="usage-entry-detail">
               <dl className="usage-breakdown">
-                <div><dt>{l.model}</dt><dd>{model}</dd></div><div><dt>{l.effort}</dt><dd>{row.effort}</dd></div>
                 <div><dt>{l.status}</dt><dd>{status}</dd></div><div><dt>{l.duration}</dt><dd>{duration(row.duration_ms)}</dd></div>
               </dl>
               <TokenBreakdown totals={rowTotals}/>

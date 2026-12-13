@@ -183,6 +183,14 @@ export interface ChatInteractionDetail {
 
 export type AgentReasoningEffort = string;
 
+export const agentScenarios = ["agent", "auto-delivery", "auto-scan", "auto-test", "workflow"] as const;
+export type AgentScenario = typeof agentScenarios[number];
+export interface ScenarioOverride {
+  model?: string | null;
+  reasoning_effort?: AgentReasoningEffort | null;
+}
+export type ScenarioOverrides = Partial<Record<AgentScenario, ScenarioOverride>>;
+
 export interface DeliveryRun {
   run_id: string;
   story_key: string;
@@ -323,6 +331,7 @@ export type DeliveryPublishMode = "local" | "branch" | "pr" | "direct";
 
 export interface AutoDeliverySettings {
   enabled: boolean;
+  feishu_notifications?: boolean;
   trigger_hooks: string[];
   schedule_expression: string;
   jira_site: string;
@@ -399,6 +408,7 @@ export interface AgentSettings {
   agent_provider: string;
   agent_model: string;
   agent_reasoning_effort: AgentReasoningEffort;
+  scenario_overrides?: ScenarioOverrides;
   feishu_app_id: string;
   feishu_app_configured: boolean;
   feishu_app_secret_masked: string | null;
@@ -413,6 +423,7 @@ export interface SettingsUpdate {
   };
   auto_delivery?: {
     enabled?: boolean;
+    feishu_notifications?: boolean;
     trigger_hooks?: string[];
     schedule_expression?: string;
     jira_site?: string;
@@ -487,6 +498,7 @@ export interface AgentSettingsUpdate {
   default_workspace_id: string | null;
   agent_model: string;
   agent_reasoning_effort: AgentReasoningEffort;
+  scenario_overrides?: ScenarioOverrides;
   feishu_app_id: string;
   feishu_app_secret?: string;
   observability: AgentObservabilityUpdate;

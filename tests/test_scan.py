@@ -39,6 +39,7 @@ from lumon.scan.report import ReportResult, write_report
 from lumon.scan.scheduler import LaunchdScanScheduler
 from lumon.scan.service import ScanRepositories, ScanService
 from lumon.scan.store import ScanRunStore
+from lumon.scenarios import ScenarioOverride
 from lumon.skills.installer import SkillInstaller
 from lumon.tools.codex import CodexTool
 from lumon.tools.feishu_webhook import FeishuWebhookError, FeishuWebhookSender
@@ -50,6 +51,7 @@ from lumon.workspace.model import InitRequest, RepositoryRecord
 from lumon.workspace.registry import WorkspaceRegistry
 from lumon.workspace.repository_worktree import PreparedWorktree
 from lumon.workspace.settings import (
+    AutoDeliverySettings,
     AutoScanSettings,
     FeishuWebhookSettings,
     JiraSettings,
@@ -319,6 +321,7 @@ def test_scan_service_keeps_review_provider_neutral_and_publishes_jira_bugs(
             feishu_webhook=FeishuWebhookSettings(
                 webhook_change != "enabled", "https://example.test/hook"
             ),
+            auto_delivery=AutoDeliverySettings(feishu_notifications=False),
             auto_scan=AutoScanSettings(
                 enabled=True,
                 create_jira_bugs=True,
@@ -332,6 +335,9 @@ def test_scan_service_keeps_review_provider_neutral_and_publishes_jira_bugs(
             default_workspace_id=registration.workspace_id,
             feishu_app_id="cli_test",
             feishu_app_secret="secret-value",
+            scenario_overrides={
+                "auto-scan": ScenarioOverride(model="scan-model", reasoning_effort="low")
+            },
         )
     )
     runner = _FakeRunner()
@@ -340,6 +346,8 @@ def test_scan_service_keeps_review_provider_neutral_and_publishes_jira_bugs(
     def fake_pdf(html_path: Path, pdf_path: Path) -> None:
         del html_path
         pdf_path.write_bytes(b"%PDF")
+        store = AgentConfigStore(state_root)
+        store.save(replace(store.load(), scenario_overrides={}))
         webhook_updates = {
             "replaced": FeishuWebhookSettings(True, "https://example.test/new-hook"),
             "enabled": FeishuWebhookSettings(True, "https://example.test/hook"),
@@ -370,12 +378,17 @@ def test_scan_service_keeps_review_provider_neutral_and_publishes_jira_bugs(
         return WebhookSendResult(True, "sent")
 
     monkeypatch.setattr(FeishuWebhookSender, "send_card", send_card)
+
+    def create_runner(config: AgentConfig) -> AgentRunner:
+        assert (config.agent_model, config.agent_reasoning_effort) == ("scan-model", "low")
+        return cast(AgentRunner, runner)
+
+    monkeypatch.setattr("lumon.scan.service.create_agent_runner", create_runner)
     service = ScanService(
         state_root=state_root,
         registry=registry,
         settings_store=settings_store,
         agent_config_store=AgentConfigStore(state_root),
-        runner=cast(AgentRunner, runner),
     )
 
     result = service.run(registration.workspace_id)
@@ -394,6 +407,7 @@ def test_scan_service_keeps_review_provider_neutral_and_publishes_jira_bugs(
         )
         assert urls == [expected_url]
         assert len(cards) == 1
+        assert "scan-model" in json.dumps(cards)
         assert "Lumon — Code Quality & Security Scan Report" in json.dumps(
             cards, ensure_ascii=False
         )

@@ -191,7 +191,7 @@ class AutoTestService:
     async def preflight(self, workspace_id: UUID) -> PreflightReport:
         workspace = self._workspace(workspace_id)
         settings = self.effective_settings(workspace_id)
-        agent = self.agent_config_store.load_or_default()
+        agent = self.agent_config_store.load_or_default().for_scenario("auto-test")
         return await inspect_preflight(
             settings,
             codex=agent_test_runner(agent, self.agent_config_store.codex_home),
@@ -281,7 +281,7 @@ class AutoTestService:
         store.save(run)
         store.save_poll(PollResult(status="ran", run_id=run.run_id))
         try:
-            agent = self.agent_config_store.load_or_default()
+            agent = self.agent_config_store.load_or_default().for_scenario("auto-test")
             codex = agent_test_runner(agent, self.agent_config_store.codex_home)
             await codex.require_ready()
             run = _update(

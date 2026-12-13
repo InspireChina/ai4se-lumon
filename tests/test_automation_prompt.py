@@ -41,6 +41,7 @@ def test_delivery_document_preserves_literal_hook_text_and_lifecycle() -> None:
     assert "--poll-id poll-123" in prompt
     assert "AUTO_DELIVERY_IDLE" in prompt
     assert "exactly one terminal command" in prompt
+    assert "Send no additional notifications." in prompt
     assert "For email output, a preview screenshot is sufficient for Auto Delivery" in normalized
     assert "chromium.launch(headless=True)" in prompt
     assert "offline=True" in prompt

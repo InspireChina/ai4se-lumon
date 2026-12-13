@@ -267,7 +267,7 @@ class AgentService:
     def _ensure_runtime(self) -> None:
         if self._config is not None:
             return
-        config = self.config_store.load()
+        config = self.config_store.load().for_scenario("agent")
         if not config.enabled:
             raise AgentConfigError("Agent is disabled. Enable it with `lumon agent configure`.")
         self._config = config
@@ -288,7 +288,7 @@ class AgentService:
             self._channel = AgentFeishuChannel(config)
 
     def _load_execution_runtime(self, config: AgentConfig) -> tuple[AgentConfig, AgentRunner]:
-        saved_config = self.config_store.load()
+        saved_config = self.config_store.load().for_scenario("agent")
         execution_config = replace(
             config,
             agent_model=saved_config.agent_model,

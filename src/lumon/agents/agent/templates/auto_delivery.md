@@ -246,6 +246,7 @@ blocker. Reuse that comment and the final artifacts on the next attempt.
 ## Finish the run
 
 Use exactly one terminal command. Use `complete`, `fail` or `block` for the recorded outcome.
-Let the command send the Feishu notification. Send no additional notifications.
+The lifecycle commands handle Feishu notifications according to the saved settings.
+If a command skips a notification, keep the delivery outcome. Send no additional notifications.
 
 Report only confirmed results. Use short sentences with one fact or action in each sentence.

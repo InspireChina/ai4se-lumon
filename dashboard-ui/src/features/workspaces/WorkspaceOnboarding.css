@@ -29,12 +29,10 @@
 .setup-heading strong { font-size: 14px; font-weight: 500; }
 .setup-heading .button { min-height: 30px; padding: 6px 10px; font-size: 12px; }
 .setup-checklist ul { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; list-style: none; padding: 0; margin: 16px 0 0; }
-.setup-check-state { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; font-size: 13px; }
 .setup-ready { color: var(--success); }
 .setup-pending { color: #926b2e; }
-.setup-action { display: grid; gap: 8px; margin-top: 10px; font-size: 12px; }
-.setup-action code { user-select: all; white-space: pre-wrap; overflow-wrap: anywhere; padding: 8px; background: #f1f2ed; border-radius: 6px; }
-.setup-action a { width: fit-content; color: var(--muted); text-underline-offset: 3px; }
+.setup-checklist .setup-action code { background: #f1f2ed; }
+.setup-checklist .setup-action a { color: var(--muted); }
 .setup-checklist p { margin: 12px 0 0; color: var(--muted); font-size: 13px; }
 .setup-checklist [role="alert"] { color: #b13b36; }
 .setup-agent-state { color: var(--muted); font-size: 14px; }

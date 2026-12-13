@@ -1,0 +1,78 @@
+.scenario-models {
+  min-width: 0;
+  margin-top: 24px;
+  border-top: 1px solid var(--line);
+  padding-top: 20px;
+}
+
+.scenario-grid {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(140px, .82fr) minmax(0, 1.6fr) minmax(140px, 1fr) 32px;
+  gap: clamp(12px, 1.6cqi, 24px);
+}
+
+.scenario-head {
+  padding-bottom: 8px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.scenario-row { padding: 9px 0; }
+.scenario-row + .scenario-row { border-top: 1px solid var(--line-soft); }
+.scenario-row:last-child { padding-bottom: 0; }
+.scenario-name {
+  --tile-size: 30px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 500;
+  font-size: 14px;
+}
+.scenario-field { position: relative; display: block; min-width: 0; }
+.scenario-field > span { display: none; }
+.scenario-field .text-input {
+  display: block;
+  appearance: none;
+  cursor: pointer;
+  padding: 0 32px 0 12px;
+  font-size: 13px;
+  height: 38px;
+  text-overflow: ellipsis;
+}
+.scenario-field .text-input[data-inherited="true"] {
+  background: var(--surface);
+  border-color: transparent;
+  color: var(--muted);
+}
+.scenario-field > svg {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  pointer-events: none;
+  color: var(--muted);
+}
+.scenario-field .text-input:enabled:is(:hover, :focus-visible) {
+  background: var(--panel);
+  border-color: var(--accent-line);
+  color: var(--ink);
+}
+.scenario-row .icon-button { color: var(--muted); border-color: transparent; }
+.scenario-row .icon-button:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  border-color: transparent;
+}
+.model-picker-error { color: #b84939; }
+
+@container settings (max-width: 680px) {
+  .scenario-models { padding-top: 0; }
+  .scenario-head { display: none; }
+  .scenario-row { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 10px 12px; padding: 16px 0; }
+  .scenario-name { grid-column: 1 / -1; grid-row: 1; padding-right: 38px; }
+  .scenario-row .icon-button { grid-column: 2; grid-row: 1; justify-self: end; }
+  .scenario-field > span { display: block; font-size: 12px; font-weight: 500; margin-bottom: 6px; }
+}
+@container settings (max-width: 440px) {
+  .scenario-field { grid-column: 1 / -1; }
+}

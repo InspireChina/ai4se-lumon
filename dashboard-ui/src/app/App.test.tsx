@@ -117,6 +117,10 @@ it("merges history into Agent, moves global configuration to Settings and protec
     workspace_id: workspaceId, name: workspaceId, path: "/test", created_at: "2026-09-30T04:00:00Z", lumon_version: "1.4.9", repositories: [], workflow_schedules: [],
   }));
   vi.spyOn(dashboardApi, "listConversations").mockResolvedValue({ items: [], total: 0 });
+  const environment = vi.spyOn(dashboardApi, "getSetup").mockResolvedValue({
+    checks: [{ name: "git", state: "ready", action: null, documentation_url: null }],
+    ready: true, hosts: [], agent_configured: true,
+  });
   vi.spyOn(dashboardApi, "autoTestSettings").mockResolvedValue(testSettings);
   vi.spyOn(dashboardApi, "autoTestJiraColumns").mockResolvedValue(jiraColumns);
   const saveAgent = vi.spyOn(dashboardApi, "updateAgentSettings").mockImplementation(async (update) => ({
@@ -157,6 +161,10 @@ it("merges history into Agent, moves global configuration to Settings and protec
 
     await act(async () => navigation("Settings").click());
     expect(container.querySelectorAll("h1")).toHaveLength(1);
+    const generalRows = container.querySelectorAll('.settings-home [role="tabpanel"]:not([hidden]) > .settings-panel h2');
+    expect(Array.from(generalRows, heading => heading.textContent)).toEqual(["Environment checks", "Feishu Webhook", "Jira"]);
+    expect(container.querySelectorAll('[aria-label="Environment checks"]')).toHaveLength(1);
+    expect(container.querySelector('.setup-panel .status-ready')?.textContent).toBe("Ready");
     expect(container.querySelector("#feishu-webhook-url")).not.toBeNull();
     expect(container.querySelector(".jira-settings-panel .lucide-jira")).not.toBeNull();
     expect(container.querySelector(".feishu-panel .lucide-feishu")).not.toBeNull();
@@ -169,10 +177,10 @@ it("merges history into Agent, moves global configuration to Settings and protec
     expect(container.querySelector(".settings-home")?.textContent).not.toContain("Primary color");
     expect(container.querySelector("#agent-model")).not.toBeNull();
     expect(container.querySelector("#langfuse-base-url")).not.toBeNull();
-    expect(container.querySelector(".settings-panel .status-pill")).toBeNull();
+    expect(container.querySelector(".settings-panel:not(.setup-panel) .status-pill")).toBeNull();
     expect(container.textContent).not.toContain("Global Agent settings");
     expect(container.textContent).not.toContain("Applies to the local Agent across all Workspaces.");
-    expect(container.querySelectorAll('[role="switch"]')).toHaveLength(7);
+    expect(container.querySelectorAll('[role="switch"]')).toHaveLength(8);
     expect(container.querySelector("#auto-delivery-hooks")).not.toBeNull();
     expect(container.querySelector("#auto-scan-lookback")).not.toBeNull();
     expect(container.querySelector("#auto-scan-create-jira-bugs")).not.toBeNull();
@@ -180,7 +188,16 @@ it("merges history into Agent, moves global configuration to Settings and protec
     expect(container.querySelector<HTMLInputElement>("#feishu-webhook-url")?.value).toBe("https://example.test/…1234");
     expect(container.querySelector<HTMLInputElement>("#feishu-app-secret")?.placeholder).toBe("abcd…wxyz");
 
+    const tabs = container.querySelectorAll<HTMLButtonElement>(".settings-home [role=tab]");
+    await act(async () => tabs[4].click());
+    expect(container.querySelector('[role=tabpanel]:not([hidden]) .setup-panel')).toBeNull();
     await edit("#agent-model", "gpt-test");
+    await act(async () => tabs[0].click());
+    expect(environment).toHaveBeenCalledTimes(1);
+    await act(async () => container.querySelector<HTMLButtonElement>(".setup-panel button")!.click());
+    expect(environment).toHaveBeenCalledTimes(2);
+    await act(async () => tabs[4].click());
+    expect(container.querySelector<HTMLSelectElement>("#agent-model")?.value).toBe("gpt-test");
     await edit("#langfuse-base-url", "https://draft.langfuse.test");
     expect(container.querySelector(".agent-settings-panel .unsaved-label")?.textContent).toBe("Unsaved changes");
     await act(async () => navigation("Agent").click());
@@ -221,11 +238,11 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
   localStorage.setItem("lumon.locale", locale);
   window.history.replaceState(null, "", "?workspace=workspace-one&view=settings#auto-test-platforms");
   const testLabels = {
-    en: { title: "Auto Test", add: "Add platform", save: "Save platform settings", scheduleHint: "Every 5 minutes" },
-    "zh-CN": { title: "自动测试", add: "添加平台", save: "保存平台配置", scheduleHint: "每 5 分钟" },
-    "zh-TW": { title: "自動測試", add: "新增平台", save: "儲存平台設定", scheduleHint: "每 5 分鐘" },
+    en: { add: "Add platform", save: "Save platform settings", scheduleHint: "Every 5 minutes" },
+    "zh-CN": { add: "添加平台", save: "保存平台配置", scheduleHint: "每 5 分钟" },
+    "zh-TW": { add: "新增平台", save: "儲存平台設定", scheduleHint: "每 5 分鐘" },
   }[locale];
-  const autoTestNavigation = `.side-nav button[aria-label="${testLabels.title}"]`;
+  const autoTestNavigation = '.side-nav button[aria-label="Auto Test"]';
   let persisted: WorkspaceSettings = {
     ...structuredClone(settings),
     jira: { site: "example.atlassian.net", project: "TEST", configured: true },
@@ -305,10 +322,12 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     const testPanel = container.querySelector("#auto-test-settings")!;
     const tabs = container.querySelectorAll<HTMLButtonElement>(".settings-home .section-tabs button");
     expect(tabs).toHaveLength(5);
+    expect(container.querySelector(autoTestNavigation)?.textContent).toBe("Auto Test");
+    expect(tabs[3].textContent).toBe("Auto Test");
     expect(tabs[3].getAttribute("aria-selected")).toBe("true");
     expect(testPanel.closest<HTMLElement>('[role="tabpanel"]')?.hidden).toBe(false);
     expect(container.querySelectorAll('[role="tabpanel"]:not([hidden])')).toHaveLength(1);
-    expect(Array.from(testPanel.querySelectorAll("h2"), (heading) => heading.textContent)).toEqual([testLabels.title]);
+    expect(Array.from(testPanel.querySelectorAll("h2"), (heading) => heading.textContent)).toEqual(["Auto Test"]);
     expect(testPanel.querySelector(".at-platform-toolbar button")?.textContent).toBe(testLabels.add);
     expect(testPanel.querySelector(".at-card h4")?.textContent).toBe("Admin Portal");
     expect(testPanel.querySelector("#auto-test-schedule-hint")?.textContent).toBe(testLabels.scheduleHint);
@@ -331,7 +350,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     await edit("#feishu-webhook-url", "https://example.test/replacement");
     await act(async () => tabs[1].click());
     expect(field("#auto-delivery-hooks").value).toContain("Check approved Stories.");
-    await click(".auto-delivery-settings-panel .settings-actions button");
+    await click(".auto-delivery-settings-panel .settings-actions .button-primary");
     expect(container.querySelector(".notice-success > span")?.textContent).not.toMatch(/[.。]$/u);
     expect(container.querySelector(".notice-success > span")?.textContent).toBeTruthy();
     expect(save.mock.calls[0][1].auto_scan).toBeUndefined();
@@ -364,7 +383,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     expect(window.location.hash).toBe("#auto-scan-settings");
     expect(container.querySelector('[role="tabpanel"]:not([hidden]) .auto-scan-settings-panel')).not.toBeNull();
     await click(autoTestNavigation);
-    expect(container.querySelector(".auto-test h1")?.textContent).toBe(testLabels.title);
+    expect(container.querySelector(".auto-test h1")?.textContent).toBe("Auto Test");
     expect(container.querySelector("#auto-test-settings")).toBeNull();
     expect(container.querySelector(".auto-test-history tbody")?.children).toHaveLength(2);
     expect(container.querySelector("#auto-test-run-title")).toBeNull();
@@ -479,7 +498,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
       platforms: [{ ...adminPortal, environments: [{ ...adminPortal.environments[0], startup_command: "yarn start:dev" }] }],
       platforms_version: "saved-platforms",
     });
-    await click(".auto-delivery-settings-panel .settings-actions button");
+    await click(".auto-delivery-settings-panel .settings-actions .button-primary");
     expect(persisted.auto_delivery.trigger_jql).toBe('status = "Ready for Dev"');
     expect(persisted.auto_delivery.jira_site).toBe("qa.atlassian.net");
     await click(autoTestNavigation);

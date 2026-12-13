@@ -107,6 +107,8 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("shows every recorded issue with deta
     expect(tags?.classList.contains("scan-finding-tags")).toBe(true);
     expect(tags?.querySelectorAll(".scan-finding-tag")).toHaveLength(2);
     expect(tags?.querySelector(".status-pill")?.textContent).toBe(translate(locale, "autoScan.open"));
+    const metadata = container.querySelector(".scan-finding-meta")!;
+    expect([...metadata.querySelectorAll("span")].map((item) => item.textContent)).toEqual([finding.issue_id, finding.repository]);
     const detail = container.querySelector("details");
     expect(detail?.open).toBe(false);
     await act(async () => { detail!.open = true; detail!.dispatchEvent(new Event("toggle")); });

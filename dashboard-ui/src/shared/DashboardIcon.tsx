@@ -1,6 +1,6 @@
 import {
   BookOpenCheck, createLucideIcon, FlaskConical, FolderGit2, GitBranch, KeyRound, Layers,
-  LayoutDashboard, Monitor, Plug, Puzzle, Rocket, ScanSearch, Settings,
+  LayoutDashboard, Monitor, MonitorCheck, Plug, Puzzle, Rocket, ScanSearch, Settings,
 } from "lucide-react";
 import "./DashboardIcon.css";
 
@@ -67,7 +67,7 @@ export const dashboardIcons = {
   "auto-delivery": Rocket, "auto-scan": ScanSearch, "auto-test": FlaskConical,
   flows: WorkflowSteps, capabilities: Puzzle, skills: BookOpenCheck,
   workspace: Layers, map: WorkspaceMap, branch: GitBranch,
-  jira: Jira, feishu: Feishu, mcp: Plug, langfuse: Trace,
+  jira: Jira, feishu: Feishu, mcp: Plug, langfuse: Trace, environment: MonitorCheck,
   web: Monitor, ios: Ios, android: Android, docker: Docker, accounts: KeyRound,
 };
 

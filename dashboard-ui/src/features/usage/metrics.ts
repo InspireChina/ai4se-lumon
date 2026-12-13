@@ -1,5 +1,7 @@
-export const features = ["agent", "auto-scan", "auto-test", "auto-delivery", "workflow"] as const;
-export type Feature = typeof features[number];
+import type { AgentScenario } from "../../shared/types";
+
+export type Feature = AgentScenario;
+export const features = ["agent", "auto-scan", "auto-test", "auto-delivery", "workflow"] as const satisfies readonly Feature[];
 export type Dimension = "feature" | "workflow" | "model" | "workspace";
 export type Price = "usd" | "credits";
 export type Metric = "tokens" | Price | "speed" | "runs";

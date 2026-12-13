@@ -85,6 +85,7 @@ def configure() -> None:
         agent_reasoning_effort=(
             existing.agent_reasoning_effort if existing else DEFAULT_AGENT_REASONING_EFFORT
         ),
+        scenario_overrides=existing.scenario_overrides if existing else {},
         feishu_app_id=app_id.strip(),
         feishu_app_secret=app_secret,
         observability=existing.observability if existing else ObservabilityConfig(),
@@ -208,7 +209,7 @@ def _inspect_agent() -> AgentDoctorReport:
     checks: list[AgentDoctorCheck] = []
     config: AgentConfig | None = None
     try:
-        config = store.load()
+        config = store.load().for_scenario("agent")
     except AgentConfigError as exc:
         checks.append(AgentDoctorCheck("configuration", False, str(exc)))
     else:
@@ -329,7 +330,7 @@ def _inspect_agent() -> AgentDoctorReport:
 
 def _require_agent_login() -> None:
     store = AgentConfigStore()
-    config = store.load()
+    config = store.load().for_scenario("agent")
     if not config.enabled:
         raise AgentConfigError("Agent is disabled. Enable it with `lumon agent configure`.")
     runner = create_agent_runner(config, codex_home=store.codex_home)

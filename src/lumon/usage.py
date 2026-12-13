@@ -12,12 +12,12 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-Feature = Literal["agent", "auto-scan", "auto-test", "auto-delivery", "workflow"]
+from lumon.scenarios import Feature as Feature
+
 _logger = logging.getLogger(__name__)
 
 

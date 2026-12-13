@@ -12,6 +12,7 @@ from lumon.agents.agent.config import AgentConfig, AgentConfigStore, Observabili
 from lumon.agents.agent.runner import AgentRunner, CodexAgentRunner
 from lumon.cli.app import app
 from lumon.cli.commands import agent as agent_commands
+from lumon.scenarios import ScenarioOverride
 from lumon.tools.codex import CodexTool
 
 
@@ -27,6 +28,22 @@ def test_agent_configure_collects_secret_without_printing_it(
     config = AgentConfigStore(tmp_path / "lumon").load()
     assert config.feishu_app_id == "cli_test"
     assert config.feishu_app_secret == "secret-value"
+
+
+def test_agent_configure_preserves_scenario_selections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LUMON_HOME", str(tmp_path))
+    store = AgentConfigStore(tmp_path)
+    config = AgentConfig(
+        feishu_app_id="cli_test",
+        feishu_app_secret="fixture",
+        scenario_overrides={"workflow": ScenarioOverride(model="workflow-model")},
+    )
+    store.save(config)
+    result = CliRunner().invoke(app, ["agent", "configure"], input="new_id\n\n\n")
+    assert result.exit_code == 0
+    assert store.load().scenario_overrides == config.scenario_overrides
 
 
 def test_agent_doctor_json_is_safe_when_not_configured(

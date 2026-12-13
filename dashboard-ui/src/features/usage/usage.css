@@ -142,17 +142,41 @@ body:has(.usage-drawer[open]) { overflow: hidden; }
 .usage-entry:last-child { border-bottom: 1px solid var(--line); }
 .usage-drawer .usage-entry-toggle {
   display: grid;
-  grid-template-columns: 7px 1fr auto 15px;
+  grid-template-columns: 7px minmax(0, 1fr) auto 15px;
+  grid-template-areas: "dot heading tokens arrow" "dot time price arrow";
   width: 100%;
   align-items: center;
   text-align: left;
   padding: 16px 24px;
-  gap: 12px;
+  gap: 4px 12px;
   font-size: 13px;
+  overflow-wrap: anywhere;
 }
-.usage-entry-toggle > span { min-width: 0; overflow-wrap: anywhere; }
-.usage-entry-toggle > span + span { text-align: right; }
-.usage-entry-toggle small { display: block; margin-top: 4px; }
+.usage-entry-toggle > i { grid-area: dot; }
+.usage-entry-toggle > svg { grid-area: arrow; }
+.usage-entry-heading { grid-area: heading; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 9px; }
+.usage-entry-tokens { grid-area: tokens; text-align: right; }
+.usage-entry-time { grid-area: time; }
+.usage-entry-price { grid-area: price; text-align: right; }
+.usage-entry-model {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  gap: 7px;
+  padding: 3px 7px;
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.3;
+  font-weight: 500;
+}
+.usage-entry-model > span + span {
+  flex-shrink: 0;
+  max-width: 50%;
+  border-left: 1px solid var(--line);
+  padding-left: 7px;
+}
 .usage-entry-toggle[aria-expanded=true] > svg, .usage-link[aria-expanded=true] svg { transform: rotate(180deg); }
 .usage-entry-detail { padding: 16px 24px 20px; background: #fafaf8; }
 .usage-entry-detail dl + dl { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
@@ -194,6 +218,13 @@ body:has(.usage-drawer[open]) { overflow: hidden; }
 @media (max-width: 500px) {
   .usage-drawer .usage-breakdown { grid-template-columns: 1fr; }
   .usage-drawer header, .usage-drawer-list > .usage-breakdown, .usage-drawer .usage-entry-toggle, .usage-entry-detail { padding-inline: 14px; }
-  .usage-drawer .usage-entry-toggle { gap: 7px; font-size: 12px; }
+  .usage-drawer .usage-entry-toggle {
+    grid-template-areas: "dot heading tokens arrow" "dot model price arrow" "dot time time arrow";
+    gap: 5px 7px;
+    font-size: 12px;
+  }
+  .usage-entry-heading { display: contents; }
+  .usage-entry-heading > strong { grid-area: heading; }
+  .usage-entry-model { grid-area: model; }
   .usage-entry-toggle small { font-size: 11px; }
 }

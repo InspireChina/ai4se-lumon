@@ -22,6 +22,7 @@ from lumon.delivery.scheduler import launchd_path, launchd_timing
 from lumon.delivery.service import DeliveryService
 from lumon.delivery.store import DeliveryRunStore
 from lumon.errors import AgentRuntimeError, InvalidInputError, PreflightError
+from lumon.scenarios import ScenarioOverride
 from lumon.skills.installer import SkillInstaller
 from lumon.tools.jira_delivery import JiraDeliveryCandidate, JiraDeliveryTrigger
 from lumon.workspace.initializer import WorkspaceInitializer
@@ -114,7 +115,14 @@ def test_scheduled_poll_runs_saved_instructions_and_loads_edits_on_next_poll(
     ).initialize(InitRequest(workspace, name="delivery-lab"))
     workspace_id = registry.list()[0].workspace_id
     AgentConfigStore(state_root).save(
-        AgentConfig(enabled=True, feishu_app_id="test-app", feishu_app_secret="test-secret")
+        AgentConfig(
+            enabled=True,
+            feishu_app_id="test-app",
+            feishu_app_secret="test-secret",
+            scenario_overrides={
+                "auto-delivery": ScenarioOverride(model="delivery", reasoning_effort="high")
+            },
+        )
     )
     prompts: list[str] = []
 
@@ -153,6 +161,7 @@ def test_scheduled_poll_runs_saved_instructions_and_loads_edits_on_next_poll(
 
     def create_runner(config: AgentConfig) -> PollRunner:
         assert config.enabled
+        assert (config.agent_model, config.agent_reasoning_effort) == ("delivery", "high")
         return PollRunner()
 
     monkeypatch.setattr("lumon.cli.commands.delivery.create_agent_runner", create_runner)

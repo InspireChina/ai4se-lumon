@@ -34,20 +34,19 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves a multiline trigger prompt and
     await render(settings);
     expect(container.querySelector(".settings-description")).toBeNull();
     const field = container.querySelector<HTMLTextAreaElement>("#auto-delivery-hooks")!;
-    const save = container.querySelector<HTMLButtonElement>(".settings-actions button")!;
+    const save = container.querySelector<HTMLButtonElement>(".settings-actions .button-primary")!;
     expect(field.value).toBe("jira.delivery_ready\nmail.delivery_ready");
     expect(document.querySelector("#auto-delivery-target-help")?.textContent).toContain("lumon/delivery-<Story key>");
     expect(document.body.textContent).not.toContain("codex/delivery-");
     expect(field.maxLength).toBe(8000);
-    expect(field.getAttribute("aria-describedby")).toBeNull();
-    expect(container.querySelector("#auto-delivery-hooks-help")).toBeNull();
+    expect(field.getAttribute("aria-describedby")).toBe("auto-delivery-hooks-help");
     expect(field.classList.contains("mono")).toBe(false);
     expect(field.placeholder).not.toBe("jira.delivery_ready");
     expect(save.disabled).toBe(true);
     expect(save.textContent).toBe({ en: "Save", "zh-CN": "保存", "zh-TW": "儲存" }[locale]);
 
     const helpButtons = Array.from(container.querySelectorAll<HTMLButtonElement>(".field-help-toggle"));
-    expect(helpButtons).toHaveLength(4);
+    expect(helpButtons).toHaveLength(6);
     for (const button of helpButtons) {
       const helpId = button.getAttribute("aria-controls")!;
       const help = document.querySelector<HTMLParagraphElement>(`#${helpId}`)!;
@@ -132,6 +131,57 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves a multiline trigger prompt and
   }
 });
 
+it("saves only the delivery notification preference and retains it while the webhook is off", async () => {
+  const settings: WorkspaceSettings = {
+    workspace_id: "notifications",
+    feishu_webhook: { enabled: true, configured: true, masked_url: null },
+    auto_delivery: {
+      enabled: true, trigger_hooks: ["jira.delivery_ready", "mail.delivery_ready"],
+      schedule_expression: "*/5 * * * *", jira_site: "team.atlassian.net", trigger_jql: "project = TEAM",
+      publish_mode: "local", target_branch: "",
+    },
+    auto_scan: { enabled: false, create_jira_bugs: false, schedule_expression: "0 12 * * 1-5", lookback_days: 7, workflow_description: "" },
+  };
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const onSave = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
+  const onDirtyChange = vi.fn();
+  const render = (next: WorkspaceSettings) => act(async () => root.render(<I18nProvider>
+    <AutoDeliverySettingsPanel settings={next} onSave={onSave} onDirtyChange={onDirtyChange} />
+  </I18nProvider>));
+  try {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    localStorage.setItem("lumon.locale", "en");
+    await render(settings);
+    const toggle = container.querySelector<HTMLInputElement>("#auto-delivery-feishu")!;
+    const save = container.querySelector<HTMLButtonElement>(".settings-actions .button-primary")!;
+    expect(toggle.checked).toBe(true);
+    expect(toggle.labels?.[0].textContent).toBe("Feishu notifications");
+    await act(async () => toggle.click());
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    await act(async () => save.click());
+    expect(onSave).toHaveBeenCalledExactlyOnceWith({ auto_delivery: { feishu_notifications: false } });
+    expect(save.disabled).toBe(false);
+    expect(toggle.checked).toBe(false);
+    await act(async () => save.click());
+    await render({
+      ...settings,
+      feishu_webhook: { ...settings.feishu_webhook, enabled: false },
+      auto_delivery: { ...settings.auto_delivery, feishu_notifications: false },
+    });
+    expect(save.disabled).toBe(true);
+    expect(toggle.checked).toBe(false);
+    await act(async () => toggle.click());
+    expect(container.querySelector("#auto-delivery-feishu-setup")?.textContent).toContain("General");
+    await act(async () => save.click());
+    expect(onSave).toHaveBeenLastCalledWith({ auto_delivery: { feishu_notifications: true } });
+  } finally {
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+    localStorage.removeItem("lumon.locale");
+  }
+});
+
 it("requires saved Jira settings before enabling and retains publication edits after a failed save", async () => {
   const settings: WorkspaceSettings = {
     workspace_id: "workspace-id",
@@ -151,7 +201,7 @@ it("requires saved Jira settings before enabling and retains publication edits a
       settings={settings} onSave={onSave} onDirtyChange={onDirtyChange}
     /></I18nProvider>));
     const policy = container.querySelector<HTMLSelectElement>("#auto-delivery-publish-mode")!;
-    const save = container.querySelector<HTMLButtonElement>(".settings-actions button")!;
+    const save = container.querySelector<HTMLButtonElement>(".settings-actions .button-primary")!;
     const toggle = container.querySelector<HTMLInputElement>('[role="switch"]')!;
     expect(policy.value).toBe("local");
     expect(Array.from(policy.options, (option) => option.value)).toEqual(["local", "branch", "pr", "direct"]);

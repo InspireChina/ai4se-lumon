@@ -503,6 +503,7 @@ def test_agent_settings_are_available_with_safe_defaults(
         "agent_provider": "codex",
         "agent_model": "gpt-5.6-luna",
         "agent_reasoning_effort": "max",
+        "scenario_overrides": {},
         "feishu_app_id": "",
         "feishu_app_configured": False,
         "feishu_app_secret_masked": None,
@@ -660,6 +661,51 @@ def test_agent_settings_supports_provider_efforts_but_rejects_invalid_tokens(
         assert response.status_code == 200
         assert service.agent_config_store.load().agent_reasoning_effort == effort
         assert "secret-value" not in response.text
+
+
+def test_agent_scenario_settings_round_trip_and_legacy_edits(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    client = _client(service)
+    path = "/api/agent/settings"
+    payload = {
+        "enabled": True,
+        "default_workspace_id": None,
+        "agent_model": "shared-model",
+        "agent_reasoning_effort": "medium",
+        "feishu_app_id": "cli_test",
+        "observability": {"enabled": False, "base_url": "https://example.test", "sample_rate": 1},
+    }
+    overrides = {
+        "agent": {"model": "chat", "reasoning_effort": "none"},
+        "auto-test": {"reasoning_effort": "high"},
+        "workflow": {"model": "flow"},
+    }
+    response = client.put(
+        path, json=payload | {"feishu_app_secret": "fixture", "scenario_overrides": overrides}
+    )
+    assert response.status_code == 200
+    assert response.json() == client.get(path).json()
+    assert response.json()["scenario_overrides"]["agent"] == overrides["agent"]
+    legacy = client.put(path, json=payload | {"agent_model": "second-model"})
+    assert legacy.json()["scenario_overrides"] == response.json()["scenario_overrides"]
+    config = service.agent_config_store.load()
+    assert config.for_scenario("auto-test").agent_model == "second-model"
+    assert config.for_scenario("auto-test").agent_reasoning_effort == "high"
+    assert config.for_scenario("workflow").agent_model == "flow"
+    invalid_scenarios: tuple[dict[str, dict[str, str]], ...] = (
+        {"unknown": {"model": "new"}},
+        {"agent": {}},
+        {"auto-test": {"model": "  "}},
+        {"auto-delivery": {"reasoning_effort": "unsafe token"}},
+        {"workflow": {"model": "x", "extra": "unrecognized"}},
+    )
+    for invalid in invalid_scenarios:
+        rejected = client.put(path, json=payload | {"scenario_overrides": invalid})
+        assert rejected.status_code == 422
+        assert service.agent_config_store.load() == config
+    cleared = client.put(path, json=payload | {"scenario_overrides": {}})
+    assert cleared.json()["scenario_overrides"] == {}
+    assert not service.agent_config_store.load().scenario_overrides
 
 
 def test_agent_settings_update_persists_secrets_and_returns_only_masks(
@@ -1215,6 +1261,7 @@ def test_settings_update_masks_webhook_and_test_does_not_persist_draft(
     }
     assert saved.json()["auto_delivery"] == {
         "enabled": False,
+        "feishu_notifications": True,
         "trigger_hooks": ["jira.delivery_ready"],
         "schedule_expression": "*/5 * * * *",
         "jira_site": "",
@@ -1240,6 +1287,7 @@ def test_settings_update_masks_webhook_and_test_does_not_persist_draft(
     assert enabled.status_code == 200
     assert enabled.json()["auto_delivery"] == {
         "enabled": True,
+        "feishu_notifications": True,
         "trigger_hooks": ["jira.delivery_ready", "mail.delivery_ready"],
         "schedule_expression": "0 9 * * 1-5",
         "jira_site": "test.atlassian.net",
@@ -1407,6 +1455,7 @@ def test_delivery_query_and_publish_policy_are_saved_without_rescheduling(
     before = client.get(endpoint).json()
     delivery = {
         "enabled": False,
+        "feishu_notifications": False,
         "trigger_hooks": ["Use the optional Technical Plan when present."],
         "schedule_expression": "*/5 * * * *",
         "jira_site": "test.atlassian.net",
@@ -1447,8 +1496,16 @@ def test_delivery_query_and_publish_policy_are_saved_without_rescheduling(
     )
     assert changed.status_code == 200 and len(scheduler.calls) == 1
     assert changed.json()["auto_delivery"]["target_branch"] == "release"
+    assert changed.json()["auto_delivery"]["feishu_notifications"] is False
     assert changed.json()["auto_delivery"]["trigger_hooks"] == delivery["trigger_hooks"]
     assert client.get(endpoint).json()["auto_delivery"] == changed.json()["auto_delivery"]
+
+    notifications = client.put(endpoint, json={"auto_delivery": {"feishu_notifications": True}})
+    assert notifications.status_code == 200
+    expected = changed.json()
+    expected["auto_delivery"]["feishu_notifications"] = True
+    assert notifications.json() == client.get(endpoint).json() == expected
+    assert len(scheduler.calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -1460,6 +1517,7 @@ def test_delivery_query_and_publish_policy_are_saved_without_rescheduling(
         {"enabled": False, "target_branch": "--force"},
         {"enabled": False, "trigger_jql": "private-query\x00"},
         {"enabled": False, "publish_mode": "merge"},
+        {"feishu_notifications": "false"},
     ],
 )
 def test_invalid_delivery_trigger_policy_does_not_change_settings(

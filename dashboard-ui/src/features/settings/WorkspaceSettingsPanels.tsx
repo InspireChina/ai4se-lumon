@@ -8,6 +8,7 @@ import type { AutoTestSettings, SettingsUpdate, WorkspaceSettings } from "../../
 import { AutoDeliverySettingsPanel } from "./AutoDeliverySettingsPanel";
 import { AutoScanSettingsPanel } from "./AutoScanSettingsPanel";
 import { AutoTestSettingsPanel } from "./AutoTestSettingsPanel";
+import { EnvironmentChecksPanel } from "./EnvironmentChecksPanel";
 import { JiraSettingsPanel } from "./JiraSettingsPanel";
 import { SettingsPage } from "./SettingsPage";
 
@@ -76,11 +77,12 @@ export function WorkspaceSettingsPanels({
     <SectionTabs<SettingsSection> label={t("settings.title")} selected={section} onChange={onSelect} items={[
       {
         id: "general", label: t("settings.general"), icon: SlidersHorizontal, dirty: webhookDirty || jiraDirty,
-        content: <div className="integration-grid">
+        content: <>
+          <EnvironmentChecksPanel visible={section === "general"} />
           <SettingsPage settings={settings} onSave={saveSettings} onTest={onTest} onDirtyChange={setWebhookDirty} />
           <JiraSettingsPanel workspaceId={settings.workspace_id} settings={settings.jira} onSave={saveSettings}
             onDirtyChange={setJiraDirty} />
-        </div>,
+        </>,
       },
       {
         id: "auto-delivery", label: t("app.autoDelivery"), icon: dashboardIcons["auto-delivery"], dirty: deliveryDirty,

@@ -26,6 +26,7 @@ const settings: WorkspaceSettings = {
 };
 const agent: AgentSettings = {
   enabled: true, default_workspace_id: "other", agent_provider: "codex", agent_model: "example-model", agent_reasoning_effort: "high",
+  scenario_overrides: { agent: { model: "chat" }, "auto-test": { reasoning_effort: "low" }, workflow: { model: "flow" } },
   feishu_app_id: "", feishu_app_configured: false, feishu_app_secret_masked: null,
   observability: { enabled: false, provider: "langfuse", base_url: "", sample_rate: 1, public_key_configured: false, secret_key_configured: false, public_key_masked: null, secret_key_masked: null },
 };
@@ -74,8 +75,11 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("shows saved states and opens details
     expect(container.querySelector("dialog h3")?.textContent).toBe(overview.name);
     await click(".workspace-map-dialog-action");
     expect(onNavigate).toHaveBeenLastCalledWith("settings");
+    expect(container.querySelector(".workspace-map-node small")?.textContent).toBe("chat · high");
     for (const [index, view] of ["agent", "auto-scan", "auto-delivery", "auto-test"].entries()) {
       await click(`.workspace-map-node:nth-child(${index + 1})`);
+      const models = ["chat · high", "example-model · high", "example-model · high", "example-model · low"];
+      expect(container.querySelector("dialog")?.textContent).toContain(models[index]);
       if (view === "auto-test") expect(container.querySelector("dialog")?.textContent).toContain("*/5 * * * *");
       if (index === 0) expect(container.querySelector("dialog")?.textContent).toContain(translate(locale, "map.notDefault"));
       await click(".workspace-map-dialog-action");
@@ -91,6 +95,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("shows saved states and opens details
     expect(onNavigate).toHaveBeenLastCalledWith("capabilities");
     await click(".workspace-map-flow-list button");
     expect(container.querySelector("dialog p")?.textContent).toBe(flows[0].brief);
+    expect(container.querySelector("dialog")?.textContent).toContain("flow · high");
     await click(".workspace-map-dialog-action");
     expect(onOpenWorkflow).toHaveBeenCalledWith("review");
     const filters = container.querySelectorAll<HTMLButtonElement>(".workspace-map-filters button");

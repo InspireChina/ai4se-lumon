@@ -20,7 +20,7 @@ const labels = {
   },
   "zh-CN": {
     default: "默认", custom: "已自定义", reset: "恢复默认", confirmReset: "恢复默认流程？", restored: "已恢复默认流程",
-    title: "自动测试流程",
+    title: "Auto Test 流程",
     preview: "时序图",
     rendering: "正在生成预览…",
     syntax: "无法显示时序图。请检查 PlantUML 语法。",
@@ -32,7 +32,7 @@ const labels = {
   },
   "zh-TW": {
     default: "預設", custom: "已自訂", reset: "恢復預設", confirmReset: "恢復預設流程？", restored: "已恢復預設流程",
-    title: "自動測試流程",
+    title: "Auto Test 流程",
     preview: "循序圖",
     rendering: "正在產生預覽…",
     syntax: "無法顯示循序圖。請檢查 PlantUML 語法。",

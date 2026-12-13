@@ -9,8 +9,8 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from lumon.agents.agent.config import AGENT_REASONING_EFFORT_PATTERN
 from lumon.errors import AgentRuntimeError
+from lumon.scenarios import AGENT_REASONING_EFFORT_PATTERN
 from lumon.tools.codex import resolve_codex_binary
 from lumon.version import __version__
 

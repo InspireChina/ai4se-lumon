@@ -45,27 +45,22 @@
 .settings-home .section-tabs { margin-top: 4px; }
 .settings-home .settings-panel .panel-heading { padding: 17px 22px; }
 .settings-home .settings-panel .panel-heading h2 { font-size: 16px; }
-.integration-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
-.integration-grid .settings-panel { display: flex; flex-direction: column; }
-.integration-grid .jira-settings-form { display: flex; flex-direction: column; flex: 1; }
-.integration-grid .settings-actions { margin-top: auto; flex-wrap: wrap; }
-.integration-grid .field-label-heading, .integration-grid .jira-settings-fields .field-label { min-height: 18px; }
 .settings-home .agent-settings-body .form-grid { row-gap: 0; }
 .settings-home .auto-delivery-fields .form-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
 .auto-delivery-fields .form-grid > div { grid-column: span 3; }
 .auto-delivery-fields .with-branch > div:not(.delivery-editor) { grid-column: span 2; }
 .auto-delivery-fields .delivery-editor { min-width: 0; }
 .auto-delivery-fields .delivery-editor .field-label-heading { min-height: 18px; }
-.auto-delivery-fields .delivery-editor > label { line-height: 18px; }
+.delivery-actions { align-items: center; justify-content: space-between; }
+.delivery-actions .settings-toggle { white-space: normal; font-size: 13px; }
+.delivery-actions .button { flex-shrink: 0; }
 @media (max-width: 1000px) {
   .settings-home .auto-delivery-fields .form-grid { display: flex; flex-direction: column; }
   .auto-delivery-fields .text-area { height: 130px; }
 }
 
-@media (max-width: 1180px) {
-  .integration-grid { grid-template-columns: minmax(0, 1fr); }
-}
 @container settings (max-width: 560px) {
+  .delivery-actions { flex-direction: column; align-items: stretch; gap: 16px; }
   .settings-home .page-heading { flex-direction: row; }
   .settings-home .settings-panel .panel-heading { padding: 14px 16px; gap: 10px; }
   .settings-home .section-tabs { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 2px; }
@@ -116,6 +111,8 @@
   border-top: 1px solid #d7dfeb;
 }
 .automation-page .delivery-stages .is-complete:not(:last-child)::after { border-color: #a5d8bd; }
+.automation-page .scan-stages li { text-wrap: balance; }
+.automation-page .scan-stages li:not(:last-child)::after { flex: 1 0 18px; }
 .automation-page .delivery-stages .is-running::before { content: none; }
 .automation-page .delivery-stage-marker { width: 25px; height: 25px; background: #e8ecf3; }
 .automation-page .is-complete .delivery-stage-marker { background: #ddf3e8; color: #18704b; }
@@ -148,7 +145,6 @@
 .automation-page .delivery-inspection .delivery-activity-list { margin: 0; }
 .automation-page .delivery-inspection .delivery-rework { margin: 0 0 14px; }
 .finding-total { align-self: center; margin-left: auto; font-size: 12px; }
-.scan-finding-meta code { color: var(--accent-ink); }
 .scan-finding summary { width: fit-content; font-weight: 500; }
 .scan-finding summary:hover { text-decoration: underline; }
 

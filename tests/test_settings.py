@@ -100,6 +100,31 @@ def test_auto_delivery_settings_round_trip_trigger_hooks_and_schedule(
     assert store.load(workspace_id).auto_delivery == expected.auto_delivery
 
 
+def test_legacy_delivery_notifications_default_on_and_reject_invalid_flags(tmp_path: Path) -> None:
+    store = WorkspaceSettingsStore(tmp_path)
+    workspace_id = uuid4()
+    path = store.path_for(workspace_id)
+    path.parent.mkdir(parents=True)
+    legacy = f'schema_version = 1\nworkspace_id = "{workspace_id}"\n[auto_delivery]\n'
+    path.write_text(legacy, encoding="utf-8")
+    assert store.load(workspace_id).auto_delivery.feishu_notifications is True
+    assert path.read_text(encoding="utf-8") == legacy
+    path.write_text(legacy + 'feishu_notifications = "false"\n', encoding="utf-8")
+    with pytest.raises(PreflightError, match="Feishu notifications"):
+        store.load(workspace_id)
+
+
+def test_muting_feishu_preserves_the_delivery_execution_policy() -> None:
+    original = AutoDeliverySettings(enabled=True)
+    muted = AutoDeliverySettings(enabled=True, feishu_notifications=False)
+    assert original.same_execution_policy(muted)
+    assert not muted.same_execution_policy(AutoDeliverySettings(enabled=False))
+    assert not muted.same_execution_policy(AutoDeliverySettings(enabled=True, trigger_jql="x"))
+    assert not muted.same_execution_policy(
+        AutoDeliverySettings(enabled=True, publish_mode=DeliveryPublishMode.DIRECT)
+    )
+
+
 @pytest.mark.parametrize("mode", list(DeliveryPublishMode))
 def test_delivery_trigger_and_publish_policy_round_trip(
     tmp_path: Path, mode: DeliveryPublishMode

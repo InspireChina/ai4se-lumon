@@ -86,17 +86,26 @@ before changing the registry or default selection.
 
 ## Global Agent settings
 
-The **Settings** page manages configuration that applies to the local Agent
-across all Workspaces: enabled state, Codex model, reasoning effort, default
-Workspace, Feishu App credentials, and Langfuse Cloud observability.
+**Settings → Agent** applies across all Workspaces. It controls the Agent,
+Codex model and reasoning effort, default Workspace, Feishu App credentials,
+and Langfuse Cloud observability.
+
+Use **Shared default** to set the model and reasoning effort for new runs.
+Agent, Auto Delivery, Auto Scan, Auto Test, and Workflows each have a row.
+Set either field independently. For example, select a lower reasoning effort
+for Auto Scan and leave its model on **Default** to follow future model changes.
+Select **Default** in one field or use the row's reset button to restore both.
+Click **Save** to apply the changes. All saved workflows use the Workflows row.
+
 The default Workspace picker labels missing paths and invalid configurations
 and disables those options. An unavailable saved default remains selected
 until the user explicitly changes it; opening Settings never rewrites it.
 The model picker loads `GET /api/agent/models` when the page opens. Its refresh
 button queries the local Codex CLI's `model/list` catalog again without starting
 an Agent turn or changing saved settings. Reasoning choices come from each
-model's supported efforts. Switching models retains a compatible effort or
-selects the new model's default effort; neither value is persisted until Save.
+model's supported efforts. If a model change makes the current effort
+unavailable, the picker selects that model's recommended effort. Refreshing
+the catalog keeps your current selections.
 
 The catalog depends on the installed Codex version and its account/provider
 configuration, not a hard-coded Lumon model list. Refreshing does not upgrade
@@ -324,23 +333,25 @@ after selecting a flow. A resumed Codex session receives a
 fresh brief list on every turn, so Dashboard edits are picked up without
 restarting the Agent.
 
+## Environment checks
+
+Open **Settings → General** to check Git, GitHub CLI, Codex CLI and the optional
+Lark CLI. Select **Check again** after installing a tool or signing in. The
+check leaves unsaved settings intact.
+
 ## Feishu Webhook
 
-The Settings page supports:
-
-- enabling or disabling Feishu notifications;
-- saving a new HTTPS Webhook URL;
-- sending a test message without saving a draft URL.
+In **Settings → General**, use **Feishu Webhook** to control notifications
+for the workspace. You can save an HTTPS webhook URL or test a draft URL
+without saving it.
 
 The API returns only whether a URL is configured and a display-safe masked
 value that keeps the URL structure plus a short token prefix and suffix. The
-profile file is created with owner-only permissions. Future settings such as
-Auto Delivery are exposed as typed settings with their own validation rather
-than an arbitrary key-value editor.
+profile file is created with owner-only permissions.
 
 ## Auto Delivery
 
-Set the shared Jira Cloud site and exact project key in **Settings → Jira**.
+Set the shared Jira Cloud site and exact project key in **Settings → General → Jira**.
 **Test connection** checks project access through the configured TWG CLI
 without saving the values. Saving the connection applies it to Auto Delivery
 and Auto Test. Existing profiles use their previous connections until the
@@ -349,21 +360,22 @@ shared connection is saved.
 The **Auto Delivery** panel has its own enable switch and Save button. Use it to
 configure the following fields.
 
-- **Trigger conditions (JQL)** that select Stories in the configured project.
+- **Trigger conditions (JQL)** select Stories in the configured project.
   Use the actual status IDs behind the board column.
-- a multiline **Execution prompt** (up to 8000 characters) describing delivery
-  conditions and verification requirements. A Technical Plan is optional;
-- a five-field numeric cron **Schedule Expression** (the default is
-  `*/5 * * * *`);
-- a **Code submission policy**: local uncommitted handoff (default), commit/push
-  feature branch, feature branch plus PR, or direct fast-forward push to the target
-  branch. An optional target/PR-base override applies to this Workspace; blank
-  means each Repository's registered branch, not an assumed main/master.
+- **Execution prompt** gives the agent workspace rules for the selected issue,
+  such as Jira status changes and required tests. The limit is 8000 characters.
+  A Technical Plan is optional.
+- **Feishu notifications** are on by default for new and existing workspaces.
+  Turn the switch off and save to mute delivery messages without changing Auto Scan.
+- **Schedule expression** uses five numeric cron fields. The default is `*/5 * * * *`.
+- **Code submission policy** defaults to a local handoff with uncommitted changes.
+  You can also push a feature branch, open a PR, or push a fast-forward update
+  directly to the target branch. Leave the target or PR base blank to use each
+  repository's registered branch.
 
-Schedule, JQL, submission-policy and target-branch guidance is hidden by
-default. Click the question-mark button beside a field label to open a floating
+Click the question-mark button beside a field label to open a floating
 tooltip without shifting the form layout. Click again, click outside, or press
-Escape to close it; moving focus away, scrolling or resizing also closes it.
+Escape to close it. Moving focus away, scrolling or resizing also closes it.
 Tooltips stay inside the viewport and are not clipped by the panel. Help controls
 do not change or save Workspace settings.
 
@@ -484,9 +496,11 @@ automation. Auto-merges, releases and manually triggered
 deployment jobs are outside the publishing mode. Missing tools or credentials fail/block
 instead of triggering automatic credential repair.
 
-An eligible Story must use the existing Delivery lifecycle commands so
-the configured Feishu Webhook receives the normal started, completed, failed,
-or blocked notification.
+The delivery commands handle Feishu notifications when a run starts, completes,
+fails, or is blocked. Each event checks both the shared webhook in General and
+**Feishu notifications** in Auto Delivery. You can set this preference while the shared
+webhook is off. Saving only this preference leaves the schedule and any active
+Jira check in place. No notification instructions are needed in the prompt.
 
 The prompt is saved only for the current Workspace, with its line breaks preserved.
 It may be cleared while Auto Delivery is disabled; enabling in Settings requires
@@ -494,8 +508,8 @@ the Jira site, query and execution prompt. Older profiles keep their pause state
 and acquire neither Jira query assumptions nor publishing permission; their
 unconfigured polls fail before starting Codex until a query is configured.
 Editing only the query, prompt or submission policy does not reload the job or
-interrupt active work. The next poll loads the saved settings. If settings change
-during native detection, that check stops before starting an Agent.
+interrupt active work. The next poll loads the saved settings. If the delivery
+rules change during a Jira check, Lumon stops the check before starting an agent.
 
 The scheduler currently supports interval expressions such as `*/5 * * * *`
 and fixed minute/hour expressions such as `0 9 * * 1-5`. The LaunchAgent and
@@ -525,11 +539,14 @@ without restarting the scheduled job.
 
 The **Auto Scan** page is an execution/history view, with the manual scan action,
 and a **Current progress** panel that prioritizes a running scan, otherwise the
-latest scan. It uses the same animated stage bars as Auto Delivery, following
-the stored Review, Reports and Jira publication phases without estimating a percentage
-or claiming per-repository progress. The elapsed timer updates every second
-while running and freezes on completion; partial and failed scans retain their
-warning/error state. Jira publication appears when a scan runs that stage.
+latest scan. The animated diagram shows code review, report generation, optional
+Jira publication and **Send Feishu notification**. It tracks recorded stages
+without estimating percentages or progress per repository.
+The last step shows a check mark
+only when the webhook reports success. Skipped and failed sends appear separately
+from the scan result. A question mark means the run has no recorded notification
+result. The elapsed timer updates every second while running and freezes on
+completion. Partial and failed scans retain their warning or error state.
 Visible pages poll every three seconds during a scan or pending manual start,
 and every fifteen seconds when idle to discover scheduled/external starts;
 hidden/unmounted pages do not poll. Refresh reloads history without starting a
@@ -594,9 +611,9 @@ validate evidence structure and consistency, not the factual truth of Agent reas
 Pending saves prevent double submissions; failures leave the issue unchanged and
 allow retry. This does not import the old project's separate issue registry or
 add resolve/restore actions. Loading failures are not presented as zero issues.
-The **Auto Delivery** product label remains English in every interface language.
-Its page is also execution-only: live delivery progress, Story history and scheduler
-activity remain available, without configuration forms.
+The **Auto Delivery**, **Auto Scan** and **Auto Test** product names stay in English
+in every interface language. The Auto Delivery page shows live progress, Story
+history and scheduler activity. Use Settings to configure Auto Delivery.
 
 ## Repository freshness for Agent work
 

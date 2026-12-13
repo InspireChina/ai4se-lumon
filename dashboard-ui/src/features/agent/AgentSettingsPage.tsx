@@ -1,19 +1,17 @@
 import { LoaderCircle, Save } from "lucide-react";
 import { useEffect, useState } from "react";
-import { dashboardApi } from "../../app/api";
-import { SetupChecklist } from "../workspaces/SetupChecklist";
-import "../workspaces/WorkspaceOnboarding.css";
 import { IconTile } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import type {
   AgentReasoningEffort,
   AgentSettings,
   AgentSettingsUpdate,
+  ScenarioOverrides,
   WorkspaceListItem,
-  SetupReport,
 } from "../../shared/types";
 import { buildAgentSectionUpdate, type AgentSettingsDraft, type AgentSettingsSection } from "./agentSettingsForm";
 import { AgentModelPicker } from "./AgentModelPicker";
+import { sameOverrides } from "./scenarioModels";
 import { CodexCliNotice } from "./CodexCliNotice";
 import { HelpTooltip } from "../shared/HelpTooltip";
 import { McpPanel } from "./McpPanel";
@@ -41,6 +39,9 @@ export function AgentSettingsPage({
   const [agentReasoningEffort, setAgentReasoningEffort] = useState<AgentReasoningEffort>(
     settings.agent_reasoning_effort,
   );
+  const [scenarioDraft, setScenarioDraft] = useState<ScenarioOverrides | null>(null);
+  const overrides = scenarioDraft ?? settings.scenario_overrides ?? {};
+  const scenariosChanged = !sameOverrides(overrides, settings.scenario_overrides ?? {});
   const [feishuAppId, setFeishuAppId] = useState(settings.feishu_app_id);
   const [feishuAppSecret, setFeishuAppSecret] = useState("");
   const [langfuseEnabled, setLangfuseEnabled] = useState(settings.observability.enabled);
@@ -48,22 +49,6 @@ export function AgentSettingsPage({
   const [langfusePublicKey, setLangfusePublicKey] = useState("");
   const [langfuseSecretKey, setLangfuseSecretKey] = useState("");
   const [saving, setSaving] = useState<AgentSettingsSection | null>(null);
-  const [setup, setSetup] = useState<SetupReport | null>(null);
-  const [setupError, setSetupError] = useState("");
-  const [checkingSetup, setCheckingSetup] = useState(false);
-
-  useEffect(() => {
-    let active = true;
-    void dashboardApi.getSetup().then((report) => { if (active) setSetup(report); }).catch(() => { if (active) setSetupError(t("setup.failed")); });
-    return () => { active = false; };
-  }, [t]);
-
-  async function refreshSetup(): Promise<void> {
-    setCheckingSetup(true); setSetupError("");
-    try { setSetup(await dashboardApi.getSetup()); }
-    catch { setSetupError(t("setup.failed")); }
-    finally { setCheckingSetup(false); }
-  }
 
   useEffect(() => {
     setEnabled(settings.enabled);
@@ -96,6 +81,7 @@ export function AgentSettingsPage({
         defaultWorkspaceId,
         agentModel,
         agentReasoningEffort,
+        scenarioOverrides: scenariosChanged ? overrides : undefined,
         feishuAppId,
         feishuAppSecret,
         langfuseEnabled,
@@ -108,6 +94,7 @@ export function AgentSettingsPage({
       const saved = await onSave(buildAgentSectionUpdate(draft, settings, section));
       if (!saved) return;
       if (section === "agent") {
+        setScenarioDraft(null);
         setFeishuAppSecret("");
       } else {
         setLangfusePublicKey("");
@@ -123,6 +110,7 @@ export function AgentSettingsPage({
     defaultWorkspaceId !== (settings.default_workspace_id ?? "") ||
     agentModel.trim() !== settings.agent_model ||
     agentReasoningEffort !== settings.agent_reasoning_effort ||
+    scenariosChanged ||
     feishuAppId.trim() !== settings.feishu_app_id ||
     Boolean(feishuAppSecret.trim());
   const hasLangfuseChanges =
@@ -138,7 +126,6 @@ export function AgentSettingsPage({
 
   return (
     <div className="page-stack">
-      {(setupError || setup) && <SetupChecklist report={setup} loading={checkingSetup} error={setupError} onRefresh={() => void refreshSetup()} />}
       <section className="panel agent-settings-panel" aria-labelledby="agent-runtime-title" aria-busy={saving === "agent"}>
         <div className="panel-heading">
           <div className="settings-title">
@@ -174,13 +161,6 @@ export function AgentSettingsPage({
                 <CodexCliNotice modelRefresh={modelRefreshVersion} />
               </div>
             </div>
-            <AgentModelPicker
-              model={agentModel}
-              reasoningEffort={agentReasoningEffort}
-              refreshVersion={modelRefreshVersion}
-              onRefresh={() => setModelRefreshVersion((previous) => previous + 1)}
-              onChange={(model, effort) => { setAgentModel(model); setAgentReasoningEffort(effort); }}
-            />
             <div>
               <label className="field-label" htmlFor="agent-default-workspace">{t("agent.defaultWorkspace")}</label>
               <select
@@ -224,6 +204,18 @@ export function AgentSettingsPage({
                 autoComplete="new-password"
               />
             </div>
+            <AgentModelPicker
+              model={agentModel}
+              reasoningEffort={agentReasoningEffort}
+              overrides={overrides}
+              refreshVersion={modelRefreshVersion}
+              onRefresh={() => setModelRefreshVersion((previous) => previous + 1)}
+              onChange={(model, effort, nextOverrides) => {
+                setAgentModel(model);
+                setAgentReasoningEffort(effort);
+                setScenarioDraft(sameOverrides(nextOverrides, settings.scenario_overrides ?? {}) ? null : nextOverrides);
+              }}
+            />
           </fieldset>
           <div className="settings-actions agent-settings-actions">
             <button className="button button-primary" type="button" aria-label={`${t("agent.save")} ${t("agent.title")}`} onClick={() => void save("agent")} disabled={saving !== null || !hasAgentChanges}>

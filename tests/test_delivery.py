@@ -163,6 +163,40 @@ def test_delivery_notifications_are_deduplicated_per_attempt(
     assert len(requests) == 2
 
 
+@pytest.mark.parametrize("event", tuple(DeliveryEvent))
+def test_delivery_checks_both_feishu_switches_at_send_time(
+    tmp_path: Path, event: DeliveryEvent
+) -> None:
+    workspace_id = uuid4()
+    store = WorkspaceSettingsStore(tmp_path / "state")
+    workspace = tmp_path / "workspace"
+    run = _run()
+    requests: list[Request] = []
+
+    def opener(request: Request, timeout: float) -> _Response:
+        del timeout
+        requests.append(request)
+        return _Response()
+
+    service = DeliveryService(
+        settings_store=store, webhook_sender=FeishuWebhookSender(opener=opener)
+    )
+    for general, delivery in ((True, False), (False, True), (True, True)):
+        store.save(
+            WorkspaceSettings(
+                workspace_id,
+                feishu_webhook=FeishuWebhookSettings(
+                    enabled=general, url="https://open.feishu.cn/open-apis/bot/v2/hook/test-token"
+                ),
+                auto_delivery=AutoDeliverySettings(enabled=True, feishu_notifications=delivery),
+            )
+        )
+        result = service.notify(workspace, workspace_id, run, event)
+        assert result.sent == (general and delivery)
+        assert result.skipped != result.sent
+        assert len(requests) == int(result.sent)
+
+
 def test_legacy_notification_receipt_only_deduplicates_first_attempt(tmp_path: Path) -> None:
     workspace_id = uuid4()
     settings = WorkspaceSettingsStore(tmp_path / "state")

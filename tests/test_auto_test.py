@@ -121,6 +121,7 @@ from lumon.capabilities.catalog import CapabilityCatalog
 from lumon.dashboard.routes import create_app
 from lumon.dashboard.service import DashboardService
 from lumon.errors import InvalidInputError, PreflightError
+from lumon.scenarios import ScenarioOverride
 from lumon.tools.codex import CodexTool
 from lumon.tools.codex_rpc import CodexRpc
 from lumon.tools.twg_jira import JiraConnectionResult
@@ -517,7 +518,7 @@ def test_agent_discovers_web_build_from_pinned_source_without_a_profile(
             }}})
             thread = read("thread/start")
             config = thread["params"]
-            assert config["model"] == "shared-agent-model"
+            assert config["model"] == "qa-model"
             assert config["config"]["mcp_servers"] == {
                 "fixture": {"enabled": False}, "computer-use": {"enabled": False},
             }
@@ -635,7 +636,10 @@ def test_agent_discovers_web_build_from_pinned_source_without_a_profile(
     AgentConfigStore(registry.layout.root).save(
         AgentConfig(
             agent_model="shared-agent-model",
-            agent_reasoning_effort="xhigh",
+            agent_reasoning_effort="medium",
+            scenario_overrides={
+                "auto-test": ScenarioOverride(model="qa-model", reasoning_effort="xhigh")
+            },
             feishu_app_id="fixture-app",
             feishu_app_secret="fixture-secret",
         )
@@ -653,7 +657,7 @@ def test_agent_discovers_web_build_from_pinned_source_without_a_profile(
     polled = asyncio.run(service.poll(workspace_id))
     assert polled.run_id is not None
     run = service.store(workspace_id).load(polled.run_id)
-    assert run.model_name == "shared-agent-model"
+    assert run.model_name == "qa-model"
     assert run.status == "completed", run.detail
     assert run.plan and "AC-1: extra coverage gap" in run.plan.gaps
     assert run.results[0].status == "passed"

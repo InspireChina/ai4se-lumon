@@ -68,6 +68,55 @@ it("uses local calendar days, disallows inverted or excessive ranges and include
   expect(timeline([lastMinute], range).map(bucket => bucket.totals.runs)).toEqual([0, 1]);
 });
 
+it("shortens large token totals in the usage drawer and keeps exact counts available", async () => {
+  const run = {
+    ...sample, turns: [{
+      ...sample.turns[0], tokens: { input: 14_456_045, cached: 900, output: 200, reasoning: 75, cache_write: 0 },
+    }],
+  };
+  vi.spyOn(dashboardApi, "getUsage").mockResolvedValue({ ...page, records: [run] });
+  await render();
+  await act(async () => button("button.usage-group").click());
+
+  const entry = button(".usage-entry-toggle");
+  expect(entry.textContent).toContain("14.46M tokens");
+  expect(entry.querySelector('[title="14,456,245 tokens"]')).not.toBeNull();
+  expect(container.querySelector(".usage-drawer header")?.textContent).toContain("14.46M tokens");
+  expect(container.querySelector(".usage-entry-detail")?.textContent).toContain("14,456,045");
+});
+
+it("shows each execution's recorded models and reasoning effort before expansion", async () => {
+  const multi = { ...sample, turns: [...sample.turns, ...second.turns, ...sample.turns] };
+  const other = { ...second, effort: "medium" };
+  vi.spyOn(dashboardApi, "getUsage").mockResolvedValue({ ...page, records: [multi, other] });
+  const catalog = vi.spyOn(dashboardApi, "listAgentModels");
+  await render();
+  await act(async () => button(".usage-row-heading .usage-link").click());
+  const entries = [...container.querySelectorAll<HTMLButtonElement>('.usage-entry-toggle[aria-expanded="false"]')];
+  expect(entries).toHaveLength(2);
+  const agent = entries.find(entry => entry.textContent?.includes("Agent"))!;
+  const workflow = entries.find(entry => entry.textContent?.includes("daily-review"))!;
+  expect(agent.querySelector('[title="Model"]')?.textContent).toBe("Model alpha, beta");
+  expect(agent.querySelector('[title="Reasoning effort"]')?.textContent).toBe("Reasoning effort xhigh");
+  expect(workflow.querySelector('[title="Model"]')?.textContent).toBe("Model beta");
+  expect(workflow.querySelector('[title="Reasoning effort"]')?.textContent).toBe("Reasoning effort medium");
+  expect(catalog).not.toHaveBeenCalled();
+  await act(async () => agent.click());
+  expect(agent.textContent).toContain("alpha, beta");
+  expect(container.querySelectorAll(".usage-turns tbody tr")).toHaveLength(3);
+});
+
+it("uses localized labels and a dash for missing execution metadata", async () => {
+  localStorage.setItem("lumon.locale", "zh-TW");
+  const legacy = { ...sample, effort: "", turns: [{ ...sample.turns[0], model: " " }] };
+  vi.spyOn(dashboardApi, "getUsage").mockResolvedValue({ ...page, records: [legacy] });
+  await render();
+  await act(async () => button("button.usage-group").click());
+  const entry = button(".usage-entry-toggle");
+  expect(entry.querySelector('[title="模型"]')?.textContent).toContain("—");
+  expect(entry.querySelector('[title="思考等級"]')?.textContent).toContain("—");
+});
+
 it("opens one Agent reply on demand, without fetching chat text for totals", async () => {
   vi.spyOn(dashboardApi, "getUsage").mockResolvedValue(page);
   const chat = vi.spyOn(dashboardApi, "getConversation").mockResolvedValue({
@@ -82,6 +131,7 @@ it("opens one Agent reply on demand, without fetching chat text for totals", asy
     .find(row => row.textContent?.includes("Agent"));
   expect(agentRow).toBeDefined();
   await act(async () => agentRow!.click());
+  expect(button(".usage-entry-toggle").textContent).toContain("1,200 tokens");
   expect(container.querySelector("dialog")?.textContent).toContain("90.0%");
   expect(container.querySelector("dialog")?.textContent).toContain("xhigh");
   expect(chat).not.toHaveBeenCalled();

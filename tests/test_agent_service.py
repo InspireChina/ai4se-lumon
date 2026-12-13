@@ -45,6 +45,7 @@ from lumon.observability import (
     TelemetryMetadata,
     TelemetryStatus,
 )
+from lumon.scenarios import ScenarioOverride
 from lumon.skills.installer import SkillInstaller
 from lumon.tools.codex import CodexTool
 from lumon.tools.steering import SteeringControl
@@ -1495,6 +1496,35 @@ def test_model_reload_keeps_active_snapshot_and_refreshes_queued_turn(
         assert execution_span.metadata["model"] == expected.agent_model
         assert execution_span.metadata["reasoning_effort"] == expected.agent_reasoning_effort
         assert trace.finished == ("succeeded", None, "Workspace 已检查")
+
+
+def test_agent_reloads_only_its_own_scenario_between_turns(reload_runtime: ReloadRuntime) -> None:
+    runtime = reload_runtime
+    selected = ScenarioOverride(model="chat-model", reasoning_effort="high")
+    saved = replace(runtime.config, scenario_overrides={"agent": selected})
+    runtime.config_store.save(saved)
+
+    async def run() -> None:
+        await runtime.service.handle_message(reload_message("first"))
+        await runtime.service.wait_for_idle()
+        runtime.config_store.save(
+            replace(
+                saved,
+                scenario_overrides={"agent": selected, "auto-test": ScenarioOverride(model="qa")},
+            )
+        )
+        await runtime.service.handle_message(reload_message("second"))
+        await runtime.service.wait_for_idle()
+        runtime.config_store.save(runtime.config)
+        await runtime.service.handle_message(reload_message("third"))
+        await runtime.service.wait_for_idle()
+        await runtime.service.stop()
+
+    asyncio.run(run())
+    assert [config for config, _ in runtime.runners] == [
+        replace(runtime.config, agent_model="chat-model", agent_reasoning_effort="high"),
+        runtime.config,
+    ]
 
 
 def test_non_execution_setting_save_does_not_replace_runtime(reload_runtime: ReloadRuntime) -> None:

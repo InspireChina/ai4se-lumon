@@ -495,9 +495,10 @@
   .auto-test-pilot label { flex: 1; }
   .auto-test-pilot .text-input { max-width: none; }
   .auto-test-heading .auto-test-toolbar { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .auto-test-heading .auto-test-toolbar .button { margin: 0; padding: 4px; white-space: normal; border-color: var(--line); }
-  .auto-test-heading .auto-test-toolbar .button-primary { border-color: transparent; }
-  .auto-test-heading .auto-test-toolbar .button { gap: 5px; font-size: clamp(12px, 4cqi, 13px); }
+  .auto-test-heading .auto-test-toolbar .button {
+    margin: 0; padding: 4px; white-space: normal; gap: 5px; font-size: clamp(12px, 4cqi, 13px);
+  }
+  .auto-test-heading .auto-test-toolbar .button-secondary { border-color: var(--line); }
   .auto-test-checks { padding-inline: 14px; }
   .auto-test-checks li strong { grid-column: 1 / 3; }
   .auto-test-checks li p { grid-column: 1 / -1; }

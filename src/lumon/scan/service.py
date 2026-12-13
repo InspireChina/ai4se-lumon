@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import cast
 from uuid import UUID, uuid4
 
-from lumon.agents.agent.config import AgentConfigStore
+from lumon.agents.agent.config import AgentConfig, AgentConfigStore
 from lumon.agents.agent.model import AgentResult, WorkspaceContext
 from lumon.agents.agent.prompt import render_automation_prompt
 from lumon.agents.agent.runner import AgentRunner, create_agent_runner
@@ -137,8 +137,11 @@ class ScanService:
             run = ScanRun.start(run_id or uuid4().hex, settings.auto_scan.lookback_days)
             self.run_store.initialize_control(workspace, run.run_id)
             self.run_store.save(workspace, run)
+            model = None
             try:
-                result = self._run_locked(workspace, workspace_id, settings, run)
+                config = self.agent_config_store.load().for_scenario("auto-scan")
+                model = config.agent_model
+                result = self._run_locked(workspace, workspace_id, settings, run, config)
             except _ScanStopped:
                 current = self.run_store.load(workspace, run.run_id)
                 stopped = replace(current, state=ScanState.STOPPED, finished_at=_now())
@@ -157,14 +160,14 @@ class ScanService:
                     self.run_store.load(workspace, run.run_id),
                     "Lumon could not complete the scan.",
                 )
-                self._notify(workspace, settings, self.run_store.load(workspace, run.run_id))
+                self._notify(workspace, settings, self.run_store.load(workspace, run.run_id), model)
                 raise
             except Exception as exc:
                 detail = sanitize_output(str(exc))[:500] or "Unexpected Auto Scan failure."
                 self._save_failed(workspace, self.run_store.load(workspace, run.run_id), detail)
-                self._notify(workspace, settings, self.run_store.load(workspace, run.run_id))
+                self._notify(workspace, settings, self.run_store.load(workspace, run.run_id), model)
                 raise AgentRuntimeError(detail) from exc
-            return self._notify(workspace, settings, result)
+            return self._notify(workspace, settings, result, model)
 
     def _recover_interrupted_runs(self, workspace: Path) -> None:
         """Mark abandoned runs without repeating publication or notifications."""
@@ -185,16 +188,19 @@ class ScanService:
             )
             self.run_store.save(workspace, interrupted)
 
-    def _notify(self, workspace: Path, settings: WorkspaceSettings, run: ScanRun) -> ScanRun:
+    def _notify(
+        self, workspace: Path, settings: WorkspaceSettings, run: ScanRun, model: str | None
+    ) -> ScanRun:
         # A long scan must honor webhook changes made while it was running.
         webhook = self.settings_store.load(settings.workspace_id).feishu_webhook
         if not webhook.enabled:
             outcome = "notification: skipped: webhook disabled"
         elif not webhook.url:
             outcome = "notification: skipped: webhook not configured"
+        elif model is None:
+            outcome = "notification: skipped: Agent configuration unavailable"
         else:
             try:
-                model = self.agent_config_store.load().agent_model
                 self.webhook_sender.send_card(webhook.url, build_scan_card(run, model))
                 outcome = "notification: sent"
             except LumonError as exc:
@@ -210,10 +216,10 @@ class ScanService:
         workspace_id: UUID,
         settings: WorkspaceSettings,
         run: ScanRun,
+        config: AgentConfig,
     ) -> ScanRun:
         """Execute the Agent review, report, and optional post-scan hooks."""
 
-        config = self.agent_config_store.load()
         self._raise_if_stopping(workspace, run.run_id)
         if not config.enabled:
             raise PreflightError("The Lumon Agent is disabled.")

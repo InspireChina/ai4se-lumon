@@ -6,15 +6,25 @@ import os
 import re
 import tempfile
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import isfinite
 from pathlib import Path
+from types import MappingProxyType
 from typing import Literal, cast
 from urllib.parse import urlparse
 from uuid import UUID
 
+import tomli_w
+from pydantic import TypeAdapter, ValidationError
+
 from lumon.agents.agent.model import AgentProvider
 from lumon.errors import AgentConfigError
+from lumon.scenarios import (
+    AGENT_REASONING_EFFORT_PATTERN,
+    Feature,
+    ScenarioOverride,
+    ScenarioOverrides,
+)
 from lumon.workspace.registry import UserStateLayout
 
 AGENT_CONFIG_SCHEMA_VERSION = 1
@@ -25,8 +35,7 @@ ExecutionMode = Literal["full_access"]
 ResponseMode = Literal["progress_and_final"]
 AgentReasoningEffort = str
 ObservabilityProvider = Literal["langfuse"]
-# Effort names are provider-owned tokens; new catalog values need no schema migration.
-AGENT_REASONING_EFFORT_PATTERN = r"^[a-z][a-z0-9_-]{0,31}$"
+_SCENARIO_OVERRIDES = TypeAdapter(ScenarioOverrides)
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +106,27 @@ class AgentConfig:
     feishu_app_id: str = ""
     feishu_app_secret: str = ""
     observability: ObservabilityConfig = field(default_factory=ObservabilityConfig)
+    scenario_overrides: ScenarioOverrides = field(default_factory=dict[Feature, ScenarioOverride])
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "scenario_overrides", MappingProxyType(dict(self.scenario_overrides))
+        )
+
+    def for_scenario(self, scenario: Feature) -> AgentConfig:
+        """Resolve a snapshot for one execution without changing the saved defaults."""
+
+        if not self.scenario_overrides:
+            return self
+        choice = self.scenario_overrides.get(scenario)
+        if choice is None:
+            return replace(self, scenario_overrides={})
+        return replace(
+            self,
+            agent_model=choice.model or self.agent_model,
+            agent_reasoning_effort=choice.reasoning_effort or self.agent_reasoning_effort,
+            scenario_overrides={},
+        )
 
     def validate(self) -> None:
         """Validate values before they cross the on-disk configuration seam."""
@@ -133,6 +163,7 @@ class AgentConfig:
             "agent_provider": self.agent_provider,
             "agent_model": self.agent_model,
             "agent_reasoning_effort": self.agent_reasoning_effort,
+            "scenario_overrides": _scenario_values(self.scenario_overrides),
             "feishu_app_id": self.feishu_app_id,
             "feishu_app_configured": bool(self.feishu_app_secret),
             "observability": self.observability.to_safe_dict(),
@@ -258,6 +289,10 @@ def _parse_config(payload: dict[str, object], source: Path) -> AgentConfig:
     if not isinstance(raw_observability, dict):
         raise AgentConfigError(f"Invalid observability configuration: {source}")
     observability = _parse_observability(cast(dict[str, object], raw_observability), source)
+    try:
+        overrides = _SCENARIO_OVERRIDES.validate_python(payload.get("scenario_overrides", {}))
+    except ValidationError as exc:
+        raise AgentConfigError(f"Invalid Agent scenario settings: {source}") from exc
 
     return AgentConfig(
         schema_version=schema_version,
@@ -268,6 +303,7 @@ def _parse_config(payload: dict[str, object], source: Path) -> AgentConfig:
         agent_provider="codex",
         agent_model=raw_model or DEFAULT_AGENT_MODEL,
         agent_reasoning_effort=raw_reasoning_effort,
+        scenario_overrides=overrides,
         feishu_app_id=app_id,
         feishu_app_secret=app_secret,
         observability=observability,
@@ -321,6 +357,10 @@ def _parse_optional_uuid(value: str, source: Path) -> UUID | None:
         raise AgentConfigError(f"Invalid default Workspace ID: {source}") from exc
 
 
+def _scenario_values(overrides: ScenarioOverrides) -> dict[str, dict[str, object]]:
+    return {key: choice.model_dump(exclude_none=True) for key, choice in overrides.items()}
+
+
 def _render(config: AgentConfig) -> str:
     workspace_id = str(config.default_workspace_id) if config.default_workspace_id else ""
     lines = [
@@ -346,6 +386,9 @@ def _render(config: AgentConfig) -> str:
         f"public_key = {_toml_string(config.observability.public_key)}",
         f"secret_key = {_toml_string(config.observability.secret_key)}",
     ]
+    if config.scenario_overrides:
+        tables = {"scenario_overrides": _scenario_values(config.scenario_overrides)}
+        lines.extend(("", tomli_w.dumps(tables).rstrip()))
     return "\n".join(lines) + "\n"
 
 

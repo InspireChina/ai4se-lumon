@@ -19,6 +19,7 @@ from lumon.agents.agent.config import (
 )
 from lumon.agents.agent.soul import SoulLoader
 from lumon.errors import AgentConfigError
+from lumon.scenarios import ScenarioOverride
 
 
 def _config() -> AgentConfig:
@@ -72,6 +73,42 @@ def test_agent_model_and_reasoning_effort_can_be_overridden(tmp_path: Path) -> N
     assert store.load().agent_model == "gpt-5.6-sol"
     assert store.load().agent_reasoning_effort == "ultra"
     assert 'agent_model = "gpt-5.6-sol"' in store.path.read_text(encoding="utf-8")
+
+
+def test_scenarios_inherit_model_and_effort_independently(tmp_path: Path) -> None:
+    store = AgentConfigStore(tmp_path)
+    config = replace(
+        _config(),
+        scenario_overrides={
+            "auto-delivery": ScenarioOverride(model="delivery"),
+            "auto-scan": ScenarioOverride(reasoning_effort="low"),
+            "auto-test": ScenarioOverride(model="qa", reasoning_effort="adaptive"),
+        },
+    )
+    store.save(config)
+    saved = store.load()
+    assert saved == config
+    updated = replace(saved, agent_model="new-default", agent_reasoning_effort="medium")
+    defaults = replace(updated, scenario_overrides={})
+    assert updated.for_scenario("agent") == defaults
+    assert updated.for_scenario("workflow") == defaults
+    assert updated.for_scenario("auto-delivery") == replace(defaults, agent_model="delivery")
+    assert updated.for_scenario("auto-scan") == replace(defaults, agent_reasoning_effort="low")
+    assert updated.for_scenario("auto-test") == replace(
+        defaults, agent_model="qa", agent_reasoning_effort="adaptive"
+    )
+    assert store.load() == config
+    store.save(defaults)
+    assert "scenario_overrides" not in store.path.read_text()
+
+
+def test_rejects_unrecognized_scenario_in_saved_file(tmp_path: Path) -> None:
+    store = AgentConfigStore(tmp_path)
+    store.save(_config())
+    with store.path.open("a") as stream:
+        stream.write('[scenario_overrides.unknown]\nmodel = "fixture"\n')
+    with pytest.raises(AgentConfigError, match="Invalid Agent scenario"):
+        store.load()
 
 
 @pytest.mark.parametrize("effort", ["none", "adaptive", "future-effort"])

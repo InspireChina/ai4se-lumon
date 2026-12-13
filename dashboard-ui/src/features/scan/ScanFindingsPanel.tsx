@@ -75,7 +75,11 @@ export function ScanFindingsPanel({ runs, loading, unavailable, onIgnore }: {
                   {ignoring === key ? t("autoScan.ignoring") : t("autoScan.ignore")}
                 </button>}
               </header>
-              <p className="scan-finding-meta"><code>{finding.issue_id}</code><span>{finding.repository}</span><time dateTime={run.started_at}>{formatDate(run.started_at)}</time></p>
+              <p className="scan-finding-meta">
+                <span>{finding.issue_id}</span>
+                <span>{finding.repository}</span>
+                <time dateTime={run.started_at}>{formatDate(run.started_at)}</time>
+              </p>
               {finding.impact && <p className="scan-finding-impact">{finding.impact}</p>}
               <details>
                 <summary>{t("autoScan.viewDetail")}</summary>

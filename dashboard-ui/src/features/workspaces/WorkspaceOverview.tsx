@@ -56,7 +56,7 @@ export function WorkspaceOverview({
           <button className="button button-secondary" type="button" onClick={onRefresh} disabled={refreshing}>
             <RefreshCw size={16} className={refreshing ? "spin" : ""} />{t("overview.refresh")}
           </button>
-          <button type="button" className="button workspace-manage-repositories" onClick={() => onNavigate("repositories")}>
+          <button type="button" className="button button-primary" onClick={() => onNavigate("repositories")}>
             <DashboardIcon name="repositories" size={16} />{t("repository.manage")}
           </button>
         </div>

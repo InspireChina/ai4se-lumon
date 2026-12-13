@@ -233,10 +233,15 @@ class DeliveryService:
         event = DeliveryEvent(event)
         if self.run_store.notification_sent(workspace, run.run_id, event, attempt=run.attempt):
             return DeliveryNotification(event, sent=False, skipped=True, detail="Already sent.")
-        settings = self.settings_store.load(workspace_id).feishu_webhook
-        if not settings.enabled:
+        settings = self.settings_store.load(workspace_id)
+        if not settings.auto_delivery.feishu_notifications:
+            return DeliveryNotification(
+                event, sent=False, skipped=True, detail="Auto Delivery notifications disabled."
+            )
+        webhook = settings.feishu_webhook
+        if not webhook.enabled:
             return DeliveryNotification(event, sent=False, skipped=True, detail="Webhook disabled.")
-        if not settings.url:
+        if not webhook.url:
             return DeliveryNotification(
                 event,
                 sent=False,
@@ -245,7 +250,7 @@ class DeliveryService:
             )
         card = build_delivery_card(event, run)
         try:
-            result = self.webhook_sender.send_card(settings.url, card)
+            result = self.webhook_sender.send_card(webhook.url, card)
         except (FeishuWebhookError, LumonError) as exc:
             return DeliveryNotification(event, sent=False, skipped=False, detail=str(exc))
         self.run_store.record_notification(

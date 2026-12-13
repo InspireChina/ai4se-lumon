@@ -94,6 +94,11 @@ class AutoDeliverySettings:
     publish_mode: DeliveryPublishMode = DeliveryPublishMode.LOCAL
     target_branch: str = ""
     jira_project: str = ""
+    feishu_notifications: bool = True
+
+    def same_execution_policy(self, other: AutoDeliverySettings) -> bool:
+        """Notifications are checked at each event and do not affect Story selection."""
+        return replace(self, feishu_notifications=other.feishu_notifications) == other
 
 
 @dataclass(frozen=True, slots=True)
@@ -471,6 +476,9 @@ def _parse_settings(
     auto_delivery_enabled = auto_delivery.get("enabled", False)
     if not isinstance(auto_delivery_enabled, bool):
         raise PreflightError(f"Invalid Auto Delivery enabled value: {source}")
+    delivery_notifications = auto_delivery.get("feishu_notifications", True)
+    if not isinstance(delivery_notifications, bool):
+        raise PreflightError(f"Invalid Auto Delivery Feishu notifications value: {source}")
     try:
         trigger_hooks = normalize_trigger_hooks(
             auto_delivery.get("trigger_hooks", DEFAULT_AUTO_DELIVERY_HOOKS),
@@ -571,6 +579,7 @@ def _parse_settings(
         feishu_webhook=FeishuWebhookSettings(enabled=enabled, url=url),
         auto_delivery=AutoDeliverySettings(
             enabled=auto_delivery_enabled,
+            feishu_notifications=delivery_notifications,
             trigger_hooks=trigger_hooks,
             schedule_expression=schedule_expression,
             jira_site=jira_site,
@@ -623,6 +632,7 @@ def _render(settings: WorkspaceSettings) -> str:
             "",
             "[auto_delivery]",
             f"enabled = {'true' if settings.auto_delivery.enabled else 'false'}",
+            f"feishu_notifications = {str(settings.auto_delivery.feishu_notifications).lower()}",
             f"trigger_hooks = {_toml_array(settings.auto_delivery.trigger_hooks)}",
             f"schedule_expression = {_toml_string(settings.auto_delivery.schedule_expression)}",
             f"jira_site = {_toml_string(settings.auto_delivery.jira_site)}",

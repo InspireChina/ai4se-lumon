@@ -220,6 +220,7 @@ def create_app(service: DashboardService | None = None) -> FastAPI:
                 default_workspace_id=payload.default_workspace_id,
                 agent_model=payload.agent_model,
                 agent_reasoning_effort=payload.agent_reasoning_effort,
+                scenario_overrides=payload.scenario_overrides,
                 feishu_app_id=payload.feishu_app_id,
                 feishu_app_secret=payload.feishu_app_secret,
                 observability=AgentObservabilitySettingsUpdate(
@@ -824,6 +825,9 @@ def create_app(service: DashboardService | None = None) -> FastAPI:
             url_provided=update is not None and "url" in update.model_fields_set,
             url=update.url if update is not None else None,
             auto_delivery_enabled=(auto_delivery.enabled if auto_delivery is not None else None),
+            auto_delivery_feishu_notifications=(
+                auto_delivery.feishu_notifications if auto_delivery is not None else None
+            ),
             auto_delivery_trigger_hooks=(
                 tuple(auto_delivery.trigger_hooks)
                 if auto_delivery is not None and auto_delivery.trigger_hooks is not None
@@ -931,6 +935,7 @@ def _settings_response(settings: WorkspaceSettingsView) -> WorkspaceSettingsResp
         ),
         auto_delivery=AutoDeliveryResponse(
             enabled=settings.auto_delivery.enabled,
+            feishu_notifications=settings.auto_delivery.feishu_notifications,
             trigger_hooks=list(settings.auto_delivery.trigger_hooks),
             schedule_expression=settings.auto_delivery.schedule_expression,
             jira_site=settings.auto_delivery.jira_site,
@@ -1054,6 +1059,7 @@ def _agent_settings_response(settings: AgentSettingsView) -> AgentSettingsRespon
         agent_provider=settings.agent_provider,
         agent_model=settings.agent_model,
         agent_reasoning_effort=settings.agent_reasoning_effort,
+        scenario_overrides=settings.scenario_overrides,
         feishu_app_id=settings.feishu_app_id,
         feishu_app_configured=settings.feishu_app_configured,
         feishu_app_secret_masked=settings.feishu_app_secret_masked,

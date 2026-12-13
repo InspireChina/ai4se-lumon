@@ -191,15 +191,19 @@ it("discovers a newly requested scan while the start request is still pending", 
   };
   try {
     await act(async () => root.render(<I18nProvider><AutoScanPage workspaceId="workspace-id" onError={vi.fn()} /></I18nProvider>));
-    await act(async () => container.querySelector<HTMLButtonElement>(".scan-start")!.click());
+    const scan = container.querySelector<HTMLButtonElement>(".scan-start")!;
+    expect(scan.classList.contains("button-primary")).toBe(true);
+    expect(scan.disabled).toBe(false);
+    await act(async () => scan.click());
     expect(start).toHaveBeenCalledTimes(1);
     list.mockResolvedValue([active]);
     await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
     expect(container.querySelector(".scan-progress-panel .is-running")).not.toBeNull();
-    expect(container.querySelector<HTMLButtonElement>(".scan-start")!.disabled).toBe(true);
+    expect(scan.disabled).toBe(true);
     await act(async () => finish({ ...active, state: "completed", phase: "completed", duration_seconds: 4 }));
     expect(container.querySelector(".scan-progress-duration")?.textContent).toBe("0m4s");
     expect(container.querySelector(".scan-progress-panel .is-running")).toBeNull();
+    expect(scan.disabled).toBe(false);
   } finally {
     await act(async () => root.unmount());
     expect(vi.getTimerCount()).toBe(0);

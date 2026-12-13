@@ -43,6 +43,14 @@ async function mount(initialSettings = settings, workspaces: WorkspaceListItem[]
     panel: (section: "agent" | "langfuse") => container.querySelector<HTMLElement>(`section[aria-labelledby="agent-${section === "agent" ? "runtime" : "langfuse"}-title"]`)!,
     saveButton: (section: "agent" | "langfuse") => container.querySelector<HTMLButtonElement>(`button[aria-label="Save ${section === "agent" ? "Agent" : "Langfuse Cloud"}"]`)!,
     field: (selector: string) => container.querySelector<HTMLInputElement>(selector)!,
+    pick: (name: string) => container.querySelector<HTMLSelectElement>(`#agent-${name}`)!,
+    choose: async (name: string, value: string) => {
+      const select = container.querySelector<HTMLSelectElement>(`#agent-${name}`)!;
+      await act(async () => {
+        select.value = value;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    },
     edit: async (selector: string, value: string) => {
       await act(async () => {
         const input = container.querySelector<HTMLInputElement>(selector)!;
@@ -63,25 +71,122 @@ const workspaceOptions: WorkspaceListItem[] = [
   { workspace_id: "invalid-id", name: "workspace", health: "invalid", path: "/test/invalid", registered_at: "2026-10-10T00:00:00Z", detail: "Invalid manifest." },
 ];
 
-it.each([["missing", "Not installed"], ["ready", "Ready"]] as const)(
-  "shows the optional Lark CLI check when its state is %s",
-  async (state, label) => {
-    vi.spyOn(dashboardApi, "getSetup").mockResolvedValue({
-      checks: [{ name: "lark_cli", state, required: false, action: null, documentation_url: null }],
-      hosts: [],
-      ready: true,
-      agent_configured: true,
+const catalog = [
+  { model: "gpt-5.6-luna", display_name: "Luna", description: "", default_reasoning_effort: "medium", supported_reasoning_efforts: ["medium", "max"] },
+  { model: "second", display_name: "Second", description: "", default_reasoning_effort: "low", supported_reasoning_efforts: ["low", "max"] },
+  { model: "third", display_name: "Third", description: "", default_reasoning_effort: "none", supported_reasoning_efforts: ["none", "adaptive"] },
+];
+
+it("edits five scenarios independently and saves only the fields that override defaults", async () => {
+  const list = vi.mocked(dashboardApi.listAgentModels).mockResolvedValue(catalog);
+  const view = await mount();
+  try {
+    for (const scenario of ["agent", "auto-delivery", "auto-scan", "auto-test", "workflow"]) {
+      expect(view.pick(`${scenario}-model`).selectedOptions[0].text).toBe("Default · Luna");
+      expect(view.pick(`${scenario}-reasoning`).selectedOptions[0].text).toBe("Default · max");
+    }
+    await view.choose("agent-reasoning", "medium");
+    await view.choose("auto-delivery-model", "second");
+    await view.choose("auto-scan-reasoning", "max");
+    await view.choose("auto-test-model", "third");
+    expect(view.pick("auto-test-reasoning").value).toBe("none");
+    expect(view.pick("auto-test-reasoning").options[0].disabled).toBe(true);
+    await view.choose("auto-test-reasoning", "adaptive");
+    expect(view.pick("workflow-model").value).toBe("");
+    expect(view.pick("auto-delivery-reasoning").value).toBe("");
+    expect(view.saveButton("langfuse").disabled).toBe(true);
+    expect(view.onDirtyChange).toHaveBeenLastCalledWith(true);
+    expect(list).toHaveBeenCalledTimes(1);
+    await act(async () => view.saveButton("agent").click());
+    const selected = {
+      agent: { reasoning_effort: "medium" },
+      "auto-delivery": { model: "second" },
+      "auto-scan": { reasoning_effort: "max" },
+      "auto-test": { model: "third", reasoning_effort: "adaptive" },
+    };
+    expect(view.onSave.mock.calls[0][0].scenario_overrides).toEqual(selected);
+    await view.rerender({ ...settings, scenario_overrides: selected });
+    expect(view.saveButton("agent").disabled).toBe(true);
+    await view.choose("reasoning", "medium");
+    expect(view.pick("workflow-reasoning").selectedOptions[0].text).toBe("Default · medium");
+    expect(view.pick("auto-delivery-reasoning").value).toBe("low");
+    expect(view.pick("auto-scan-reasoning").value).toBe("max");
+    expect(view.pick("auto-test-reasoning").value).toBe("adaptive");
+  } finally { await view.unmount(); }
+});
+
+it("changes inherited models, preserves compatible effort, and supports a one-row reset", async () => {
+  vi.mocked(dashboardApi.listAgentModels).mockResolvedValue(catalog);
+  const view = await mount({ ...settings, scenario_overrides: {
+    "auto-scan": { reasoning_effort: "medium" }, workflow: { model: "third", reasoning_effort: "adaptive" },
+  } });
+  try {
+    await view.choose("model", "second");
+    expect(view.pick("auto-scan-model").selectedOptions[0].text).toBe("Default · Second");
+    expect(view.pick("auto-scan-reasoning").value).toBe("low");
+    expect(view.pick("workflow-model").value).toBe("third");
+    expect(view.pick("workflow-reasoning").value).toBe("adaptive");
+    const reset = view.container.querySelector<HTMLButtonElement>('button[aria-label="Reset Auto Scan to defaults"]')!;
+    await act(async () => reset.click());
+    expect(view.pick("auto-scan-reasoning").value).toBe("");
+    expect(view.pick("workflow-reasoning").value).toBe("adaptive");
+    await act(async () => view.saveButton("agent").click());
+    expect(view.onSave.mock.calls[0][0].scenario_overrides).toEqual({
+      workflow: { model: "third", reasoning_effort: "adaptive" },
     });
-    const view = await mount();
-    try {
-      const check = view.container.querySelector('[aria-label="Environment checks"] li');
-      expect(check?.textContent).toContain("Lark CLI · Optional");
-      expect(check?.textContent).toContain(label);
-      await view.edit("#feishu-app-id", "cli_test");
-      expect(view.saveButton("agent").disabled).toBe(false);
-    } finally { await view.unmount(); }
-  },
-);
+  } finally { await view.unmount(); }
+});
+
+it("retains unknown models on refresh and saves an explicit reset even after a failed request", async () => {
+  vi.mocked(dashboardApi.listAgentModels).mockResolvedValueOnce(catalog).mockRejectedValue(new Error("offline"));
+  const view = await mount({ ...settings, scenario_overrides: {
+    workflow: { model: "older-model", reasoning_effort: "legacy" },
+  } });
+  try {
+    await view.refresh();
+    expect(view.pick("workflow-model").value).toBe("older-model");
+    expect(view.pick("workflow-reasoning").value).toBe("legacy");
+    expect(view.saveButton("agent").disabled).toBe(true);
+    await view.choose("workflow-reasoning", "");
+    await view.choose("workflow-model", "");
+    view.onSave.mockResolvedValueOnce(false);
+    await act(async () => view.saveButton("agent").click());
+    expect(view.pick("workflow-model").value).toBe("");
+    expect(view.saveButton("agent").disabled).toBe(false);
+    expect(view.onSave.mock.calls[0][0].scenario_overrides).toEqual({});
+    await act(async () => view.saveButton("agent").click());
+    await view.rerender({ ...settings, scenario_overrides: {} });
+    expect(view.onDirtyChange).toHaveBeenLastCalledWith(false);
+  } finally { await view.unmount(); }
+});
+
+it("keeps scenario drafts separate from Langfuse saves", async () => {
+  const initial = { ...settings, scenario_overrides: { agent: { model: "gpt-5.6-luna", reasoning_effort: null } } };
+  const view = await mount(initial);
+  try {
+    await view.choose("workflow-reasoning", "medium");
+    await view.edit("#langfuse-base-url", "https://draft.langfuse.test");
+    await act(async () => view.saveButton("langfuse").click());
+    expect(view.onSave.mock.calls[0][0].scenario_overrides).toBeUndefined();
+    await view.rerender({ ...initial, scenario_overrides: { ...initial.scenario_overrides },
+      observability: { ...settings.observability, base_url: "https://draft.langfuse.test" } });
+    expect(view.pick("workflow-reasoning").value).toBe("medium");
+    expect(view.saveButton("agent").disabled).toBe(false);
+    await view.choose("workflow-reasoning", "");
+    expect(view.saveButton("agent").disabled).toBe(true);
+  } finally { await view.unmount(); }
+});
+
+it("edits Agent settings independently of environment checks", async () => {
+  const inspect = vi.spyOn(dashboardApi, "getSetup").mockRejectedValue(new Error("Unavailable"));
+  const view = await mount();
+  try {
+    expect(inspect).not.toHaveBeenCalled();
+    expect(view.container.querySelector('[aria-label="Environment checks"]')).toBeNull();
+    await view.edit("#feishu-app-id", "cli_test");
+    expect(view.saveButton("agent").disabled).toBe(false);
+  } finally { await view.unmount(); }
+});
 
 it.each([
   ["en", "Path missing", "Invalid configuration"],

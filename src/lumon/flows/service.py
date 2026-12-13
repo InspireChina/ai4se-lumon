@@ -39,7 +39,7 @@ class FlowService:
         flow = FlowCatalog(registration.path).read(flow_id)
         if not flow.enabled:
             raise PreflightError("Enable this Workflow before running it.")
-        config = self.agent_config_store.load()
+        config = self.agent_config_store.load().for_scenario("workflow")
         if not config.enabled:
             raise PreflightError("The Lumon Agent is disabled.")
         builder = WorkspaceContextBuilder(

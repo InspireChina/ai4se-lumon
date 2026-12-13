@@ -19,6 +19,7 @@ from lumon.errors import AgentRuntimeError, PreflightError
 from lumon.flows.catalog import FlowCatalog
 from lumon.flows.scheduler import flow_lock
 from lumon.flows.service import FlowService
+from lumon.scenarios import ScenarioOverride
 from lumon.skills.installer import SkillInstaller
 from lumon.tools.codex import CodexTool
 from lumon.workspace.initializer import WorkspaceInitializer
@@ -66,6 +67,31 @@ def execution(tmp_path: Path) -> tuple[FlowService, UUID, Path, _Runner]:
     )
     runner = _Runner()
     return FlowService(registry, config_store, runner), workspace_id, workspace, runner
+
+
+def test_workflow_runner_uses_workflow_settings(
+    execution: tuple[FlowService, UUID, Path, _Runner], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, workspace_id, _, runner = execution
+    store = service.agent_config_store
+    store.save(
+        replace(
+            store.load(),
+            scenario_overrides={
+                "agent": ScenarioOverride(model="chat"),
+                "workflow": ScenarioOverride(model="flow", reasoning_effort="low"),
+            },
+        )
+    )
+    seen: list[tuple[str, str]] = []
+
+    def create_runner(config: AgentConfig) -> _Runner:
+        seen.append((config.agent_model, config.agent_reasoning_effort))
+        return runner
+
+    monkeypatch.setattr("lumon.flows.service.create_agent_runner", create_runner)
+    asyncio.run(FlowService(service.registry, store).run(workspace_id, "manual-check"))
+    assert seen == [("flow", "low")]
 
 
 def test_manual_run_uses_saved_workflow_without_changing_disabled_schedule(

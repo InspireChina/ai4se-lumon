@@ -32,7 +32,10 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("tracks real phases and ticks elapsed
   }
   try {
     await render(active);
-    expect(container.querySelectorAll(".scan-stages li")).toHaveLength(2);
+    expect(container.querySelectorAll(".scan-stages li")).toHaveLength(3);
+    const notification = () => container.querySelector(".scan-stages li:last-child")!;
+    expect(notification().textContent).toContain(translate(locale, "autoScan.stage.feishu"));
+    expect(notification().querySelector(".delivery-stage-marker")?.textContent).toBe("3");
     expect(container.querySelectorAll(".is-running")).toHaveLength(1);
     expect(container.querySelector("[aria-current=step]")?.textContent).toContain(translate(locale, "autoScan.stage.review"));
     expect(container.querySelector(".is-running .spin")).not.toBeNull();
@@ -42,17 +45,22 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("tracks real phases and ticks elapsed
     await render({ ...active, phase: "report" });
     expect(container.querySelectorAll(".is-complete")).toHaveLength(1);
     expect(container.querySelector("[aria-current=step]")?.textContent).toContain(translate(locale, "autoScan.stage.report"));
-    await render({ ...active, phase: "publish", jira_results: [{
+    const publishing: ScanRun = { ...active, phase: "publish", jira_results: [{
       repository: "app", finding_id: "missing-guard", status: "created", jira_key: "TEST-1",
       jira_url: "https://test.atlassian.net/browse/TEST-1", sprint_id: 10, detail: "Verified.",
-    }] });
+    }] };
+    await render(publishing);
     expect(container.querySelector("[aria-current=step]")?.textContent).toContain(translate(locale, "autoScan.stage.publish"));
+    expect(notification().querySelector(".delivery-stage-marker")?.textContent).toBe("4");
     expect(container.querySelector(".scan-jira-links a")?.getAttribute("href")).toBe("https://test.atlassian.net/browse/TEST-1");
+    await render({ ...publishing, phase: "completed", state: "completed_with_findings", hook_results: ["notification: sent"] });
+    expect(container.querySelectorAll(".scan-stages .is-complete")).toHaveLength(4);
+    expect(notification().textContent).toContain(translate(locale, "autoScan.stage.feishu"));
     await render({ ...active, phase: "hooks" });
     expect(container.querySelectorAll(".is-complete")).toHaveLength(2);
     expect(container.querySelector("[aria-current=step]")?.textContent).toContain(translate(locale, "autoScan.stage.hooks"));
-    await render({ ...active, phase: "completed", state: "completed", duration_seconds: 75 });
-    expect(container.querySelectorAll(".is-complete")).toHaveLength(2);
+    await render({ ...active, phase: "completed", state: "completed", duration_seconds: 75, hook_results: ["notification: sent"] });
+    expect(container.querySelectorAll(".is-complete")).toHaveLength(3);
     expect(container.querySelector(".is-running, [aria-current=step]")).toBeNull();
     expect(container.querySelector(".scan-progress-duration")?.textContent).toBe("1m15s");
     expect(vi.getTimerCount()).toBe(0);
@@ -61,6 +69,34 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("tracks real phases and ticks elapsed
   } finally {
     await act(async () => root.unmount());
     expect(vi.getTimerCount()).toBe(0);
+  }
+});
+
+it.each([
+  ["completed", "completed", ["notification: failed: private detail"], "is-failed", "Feishu notification failed"],
+  ["completed", "completed", ["notification: skipped: webhook disabled"], "is-skipped", "Feishu notification skipped"],
+  ["completed", "completed", ["notification: skipped: webhook not configured"], "is-skipped", "Feishu notification skipped"],
+  ["stopped", "review", [], "is-skipped", "Feishu notification skipped"],
+  ["completed", "completed", [], "is-unknown", "Not recorded"],
+  ["completed", "completed", ["completed: other hook"], "is-unknown", "Not recorded"],
+  ["failed", "review", ["notification: sent"], "is-complete", "Send Feishu notification"],
+] as const)("shows the Feishu outcome separately for %s at %s with %j", async (state, phase, hooks, status, label) => {
+  localStorage.setItem("lumon.locale", "en");
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const run = { ...active, state, phase, hook_results: [...hooks] };
+  try {
+    await act(async () => root.render(<I18nProvider><ScanProgressPanel run={run} loading={false} unavailable={false} onRefresh={vi.fn()} /></I18nProvider>));
+    const stages = container.querySelectorAll(".scan-stages li");
+    expect(stages).toHaveLength(3);
+    expect(stages[2].classList.contains(status)).toBe(true);
+    expect(stages[2].textContent).toContain(label);
+    expect(stages[2].outerHTML).not.toContain("private detail");
+    expect(stages[0].classList.contains("is-complete")).toBe(state === "completed");
+    expect(stages[1].classList.contains("is-complete")).toBe(state === "completed");
+    expect(container.querySelector(".status-pill")?.textContent).toBe(translate("en", `autoScan.${state}`));
+  } finally {
+    await act(async () => root.unmount());
   }
 });
 

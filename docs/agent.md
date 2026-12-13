@@ -124,9 +124,25 @@ agent_model = "gpt-5.6-luna"
 agent_reasoning_effort = "max"
 ```
 
-直接编辑 `$LUMON_HOME/agent.toml`（默认 `~/.lumon/agent.toml`）即可更改模型或
-reasoning effort；`lumon agent configure` 会保留已有设置。运行
-`lumon agent doctor` 可以确认当前生效的模型与 effort。
+在 Dashboard 的 **配置 → Agent** 中，每个场景都可以单独选择模型和推理强度。
+选择“默认”的字段会跟随全局设置。每行的重置按钮可以同时恢复两个字段。
+保存后，下次执行时生效。所有工作区共用此配置。
+
+也可以编辑 `$LUMON_HOME/agent.toml`（默认 `~/.lumon/agent.toml`）。
+场景名称为 `agent`、`auto-delivery`、`auto-scan`、`auto-test` 和 `workflow`。
+例如，以下设置让 Auto Scan 只指定推理强度，Auto Test 单独指定两个字段。
+
+```toml
+[scenario_overrides.auto-scan]
+reasoning_effort = "medium"
+
+[scenario_overrides.auto-test]
+model = "gpt-6.1-terra"
+reasoning_effort = "high"
+```
+
+请使用本机 Codex 支持的模型和推理强度。删除整个场景表即可恢复全局设置。
+`lumon agent configure` 会保留场景设置。`lumon agent doctor` 显示 Agent 对话实际使用的模型和推理强度。
 
 ## Langfuse Cloud 可观测性
 

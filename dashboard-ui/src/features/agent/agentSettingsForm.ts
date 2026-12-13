@@ -1,4 +1,4 @@
-import type { AgentSettings, AgentSettingsUpdate, AgentReasoningEffort } from "../../shared/types";
+import type { AgentSettings, AgentSettingsUpdate, AgentReasoningEffort, ScenarioOverrides } from "../../shared/types";
 
 export type AgentSettingsSection = "agent" | "langfuse";
 
@@ -7,6 +7,7 @@ export interface AgentSettingsDraft {
   defaultWorkspaceId: string;
   agentModel: string;
   agentReasoningEffort: AgentReasoningEffort;
+  scenarioOverrides?: ScenarioOverrides;
   feishuAppId: string;
   feishuAppSecret: string;
   langfuseEnabled: boolean;
@@ -35,6 +36,7 @@ export function buildAgentSettingsUpdate(draft: AgentSettingsDraft): AgentSettin
     feishu_app_id: draft.feishuAppId.trim(),
     observability,
   };
+  if (draft.scenarioOverrides) update.scenario_overrides = draft.scenarioOverrides;
   if (draft.feishuAppSecret.trim()) update.feishu_app_secret = draft.feishuAppSecret.trim();
   return update;
 }

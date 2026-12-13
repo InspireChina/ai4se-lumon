@@ -24,7 +24,7 @@ async function mount(onChange: (model: string, effort: string) => void) {
     const [model, setModel] = useState("gpt-5.6-luna");
     const [effort, setEffort] = useState("max");
     const [refreshVersion, setRefreshVersion] = useState(0);
-    return <I18nProvider><LanguagePicker /><AgentModelPicker model={model} reasoningEffort={effort} refreshVersion={refreshVersion} onRefresh={() => setRefreshVersion((previous) => previous + 1)} onChange={(nextModel, nextEffort) => {
+    return <I18nProvider><LanguagePicker /><AgentModelPicker model={model} reasoningEffort={effort} overrides={{}} refreshVersion={refreshVersion} onRefresh={() => setRefreshVersion((previous) => previous + 1)} onChange={(nextModel, nextEffort) => {
       onChange(nextModel, nextEffort); setModel(nextModel); setEffort(nextEffort);
     }} /></I18nProvider>;
   }

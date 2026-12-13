@@ -1,4 +1,4 @@
-import { AlertCircle, Check, Clock3, LoaderCircle, RefreshCw, Square } from "lucide-react";
+import { AlertCircle, Check, CircleHelp, Clock3, LoaderCircle, Minus, RefreshCw, Square } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useI18n } from "../../shared/i18n";
 import type { ScanRun } from "../../shared/types";
@@ -75,6 +75,7 @@ export function ScanProgressPanel({ run, loading, unavailable, stopping = false,
               <span>{labels[stage]}</span>
             </li>;
           })}
+          <FeishuStage run={run} step={stages.length + 1} />
         </ol>
         {jiraLinks.length > 0 && <p className="scan-jira-links">
           <span>Jira</span>
@@ -83,6 +84,33 @@ export function ScanProgressPanel({ run, loading, unavailable, stopping = false,
         <ScanFailureDetails key={run.run_id} run={run} expanded />
       </div> : <p className="delivery-empty">{t("autoScan.noHistory")}</p>}
   </section>;
+}
+
+// Feishu can report a failed scan, and sending can fail after a successful scan.
+// Only the notification receipt confirms the outcome.
+function feishuOutcome(run: ScanRun) {
+  const receipt = [...run.hook_results].reverse().find((entry) => entry.startsWith("notification: "));
+  if (receipt === "notification: sent") return "sent";
+  if (receipt?.startsWith("notification: failed:")) return "failed";
+  if (receipt?.startsWith("notification: skipped:") || run.state === "stopped") return "skipped";
+  return run.state === "running" ? "pending" : "unknown";
+}
+
+function FeishuStage({ run, step }: { run: ScanRun; step: number }): React.JSX.Element {
+  const { t } = useI18n();
+  const label = t("autoScan.stage.feishu");
+  const { Icon, className, text, hint } = {
+    pending: { Icon: null, className: "", text: label, hint: undefined },
+    sent: { Icon: Check, className: "is-complete", text: label, hint: t("autoScan.completed") },
+    failed: { Icon: AlertCircle, className: "is-failed", text: t("autoScan.feishuFailed"), hint: undefined },
+    skipped: { Icon: Minus, className: "is-skipped", text: t("autoScan.feishuSkipped"), hint: undefined },
+    unknown: { Icon: CircleHelp, className: "is-unknown", text: label, hint: t("autoScan.notRecorded") },
+  }[feishuOutcome(run)];
+
+  return <li className={className} title={hint}>
+    <span className="delivery-stage-marker">{Icon ? <Icon size={13} aria-hidden="true" /> : step}</span>
+    <span>{text}{hint && <span className="sr-only"> {hint}</span>}</span>
+  </li>;
 }
 
 export function ScanStatus({ run }: { run: ScanRun }): React.JSX.Element {

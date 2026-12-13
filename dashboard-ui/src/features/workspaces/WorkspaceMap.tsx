@@ -4,7 +4,7 @@ import { dashboardApi } from "../../app/api";
 import { DashboardIcon, IconTile } from "../../shared/DashboardIcon";
 import { useI18n, type Translator } from "../../shared/i18n";
 import { describeSchedule } from "../../shared/schedule";
-import type { AgentSettings, AutoTestSettings, CapabilitySummary, FlowSummary, View, WorkspaceOverview, WorkspaceSettings } from "../../shared/types";
+import type { AgentScenario, AgentSettings, AutoTestSettings, CapabilitySummary, FlowSummary, View, WorkspaceOverview, WorkspaceSettings } from "../../shared/types";
 import "./WorkspaceMap.css";
 
 interface WorkspaceMapProps {
@@ -147,6 +147,14 @@ export function WorkspaceMap({ overview, testSchedule, settings, agentSettings, 
   });
   const scheduleText = (expression: string | undefined): string => expression === undefined
     ? t("map.unknown") : formatSchedule(expression, t);
+  function modelRows(scenario: AgentScenario) {
+    if (!agentSettings) return [];
+    const choice = agentSettings.scenario_overrides?.[scenario];
+    const model = choice?.model ?? agentSettings.agent_model;
+    const effort = choice?.reasoning_effort ?? agentSettings.agent_reasoning_effort;
+    return [{ label: t("map.modelEffort"), value: `${model} · ${effort}` }];
+  }
+  const agentRows = modelRows("agent");
 
   let detail: MapDetail | null = null;
   if (selection?.type === "capability") {
@@ -160,7 +168,10 @@ export function WorkspaceMap({ overview, testSchedule, settings, agentSettings, 
     const schedule = overview.workflow_schedules.find((item) => item.flow_id === selection.id);
     if (flow) detail = {
       name: flow.name, status: documentState(flow), description: flow.brief.trim() || t("map.noDescription"),
-      rows: schedule ? [{ label: t("flows.scheduleTitle"), value: `${t(schedule.enabled ? "map.scheduled" : "map.schedulePaused")} · ${schedule.schedule_expression}` }] : [],
+      rows: [
+        ...(schedule ? [{ label: t("flows.scheduleTitle"), value: `${t(schedule.enabled ? "map.scheduled" : "map.schedulePaused")} · ${schedule.schedule_expression}` }] : []),
+        ...modelRows("workflow"),
+      ],
       actionLabel: t("map.openWorkflow"), onAction: () => onOpenWorkflow(flow.flow_id),
     };
   } else if (selection?.type === "workspace") {
@@ -169,12 +180,15 @@ export function WorkspaceMap({ overview, testSchedule, settings, agentSettings, 
   } else if (selection?.type === "agent") {
     detail = { name: t("app.agentSettings"), status: stateLabel(agentSettings?.enabled),
       description: agentSettings && agentSettings.default_workspace_id !== overview.workspace_id ? t("map.notDefault") : undefined,
-      rows: agentSettings ? [{ label: t("map.modelEffort"), value: `${agentSettings.agent_model} · ${agentSettings.agent_reasoning_effort}` }] : [],
+      rows: agentRows,
       actionLabel: t("app.agentSettings"), onAction: () => onNavigate("agent") };
   } else if (selection?.type === "scan" || selection?.type === "delivery" || selection?.type === "test") {
     const { config, view, label } = automation[selection.type];
     detail = { name: label, status: stateLabel(config?.enabled),
-      rows: [{ label: t("flows.scheduleTitle"), value: config?.schedule_expression || (config ? t("overview.unscheduled") : t("map.unknown")) }],
+      rows: [
+        { label: t("flows.scheduleTitle"), value: config?.schedule_expression || (config ? t("overview.unscheduled") : t("map.unknown")) },
+        ...modelRows(view),
+      ],
       actionLabel: label, onAction: () => onNavigate(view) };
   }
   useEffect(() => { if (selection && !detail) setSelection(null); }, [selection, detail]);
@@ -244,7 +258,7 @@ export function WorkspaceMap({ overview, testSchedule, settings, agentSettings, 
           </svg>
           <div className="workspace-map-lanes">
             <button className="workspace-map-node" type="button" onClick={() => setSelection({ type: "agent" })}>
-              <IconTile name="agent" className="workspace-map-exec-icon" /><span className="workspace-map-node-copy"><strong>{t("app.agentSettings")}</strong><small>{agentSettings ? `${agentSettings.agent_model} · ${agentSettings.agent_reasoning_effort}` : t("map.unknown")}</small></span>
+              <IconTile name="agent" className="workspace-map-exec-icon" /><span className="workspace-map-node-copy"><strong>{t("app.agentSettings")}</strong><small>{agentRows[0]?.value ?? t("map.unknown")}</small></span>
               <span className={`workspace-map-state ${enabledClass(agentSettings?.enabled)}`}><span className={`workspace-map-dot ${enabledClass(agentSettings?.enabled)}`} aria-hidden="true" />{stateLabel(agentSettings?.enabled)}</span>
             </button>
             {(["scan", "delivery", "test"] as const).map(type => {

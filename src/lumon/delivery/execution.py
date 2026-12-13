@@ -273,7 +273,7 @@ async def _execute_poll(
         service.notify(workspace, workspace_id, resume_run, DeliveryEvent.STARTED)
 
     state_layout = UserStateLayout.from_root(state_root)
-    config = AgentConfigStore(state_layout.root).load()
+    config = AgentConfigStore(state_layout.root).load().for_scenario("auto-delivery")
     if not config.enabled:
         raise PreflightError("The Lumon Agent is disabled.")
     registry = WorkspaceRegistry(state_layout.root)
@@ -448,7 +448,8 @@ async def _select_delivery(
                 attempt_started_at=previous.attempt_started_at or previous.started_at,
             )
             if candidate is not None:
-                if service.settings_store.load(workspace_id).auto_delivery != settings:
+                current = service.settings_store.load(workspace_id).auto_delivery
+                if not settings.same_execution_policy(current):
                     raise PreflightError("Auto Delivery settings changed; no resume was started.")
                 resume_run = prepare_resume(
                     service.run_store,
@@ -465,7 +466,8 @@ async def _select_delivery(
             raise PreflightError(
                 "Jira returned a Delivery candidate outside the configured project."
             )
-        if service.settings_store.load(workspace_id).auto_delivery != settings:
+        current = service.settings_store.load(workspace_id).auto_delivery
+        if not settings.same_execution_policy(current):
             raise PreflightError(
                 "Auto Delivery settings changed during detection; Codex was not started."
             )

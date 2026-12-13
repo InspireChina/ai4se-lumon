@@ -9,9 +9,9 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from lumon.agents.agent.config import AGENT_REASONING_EFFORT_PATTERN
 from lumon.delivery.model import DeliveryPollState, DeliveryState
 from lumon.scan.model import ScanJiraResult
+from lumon.scenarios import AGENT_REASONING_EFFORT_PATTERN, ScenarioOverrides
 from lumon.tools.codex_status import CodexCliUpdateStatus
 from lumon.tools.github_auth import DependencyState
 from lumon.tools.github_mcp_proxy import github_endpoint
@@ -75,6 +75,7 @@ class AgentSettingsResponse(StrictModel):
     agent_provider: str
     agent_model: str
     agent_reasoning_effort: str
+    scenario_overrides: ScenarioOverrides
     feishu_app_id: str
     feishu_app_configured: bool
     feishu_app_secret_masked: str | None
@@ -181,6 +182,7 @@ class AgentSettingsUpdate(StrictModel):
     default_workspace_id: UUID | None
     agent_model: str = Field(min_length=1)
     agent_reasoning_effort: str = Field(pattern=AGENT_REASONING_EFFORT_PATTERN, max_length=32)
+    scenario_overrides: ScenarioOverrides | None = None
     feishu_app_id: str = Field(min_length=1)
     feishu_app_secret: str | None = None
     observability: AgentObservabilityUpdate
@@ -332,6 +334,7 @@ class AutoDeliveryResponse(StrictModel):
     """Display-safe Auto Delivery settings."""
 
     enabled: bool
+    feishu_notifications: bool
     trigger_hooks: list[str]
     schedule_expression: str
     jira_site: str
@@ -438,6 +441,7 @@ class AutoDeliveryUpdate(StrictModel):
     """Workspace Auto Delivery permission update."""
 
     enabled: bool | None = None
+    feishu_notifications: bool | None = Field(default=None, strict=True)
     trigger_hooks: list[str] | None = None
     schedule_expression: str | None = None
     jira_site: str | None = Field(default=None, max_length=253)
