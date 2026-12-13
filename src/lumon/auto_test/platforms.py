@@ -155,6 +155,28 @@ def platform_account_pool(
     }
 
 
+def portal_creators(
+    settings: AutoTestSettings, kind: TestEnvironment
+) -> tuple[tuple[str, str], ...]:
+    """Only expose role IDs for unambiguous, authorized QA portals."""
+    creators: list[tuple[str, str]] = []
+    for number, profile in enumerate(settings.platforms or (), 1):
+        if profile.platform != "web":
+            continue
+        candidates = [
+            (index, env)
+            for index, env in enumerate(profile.environments, 1)
+            if env.kind == kind and (env.app_url or env.startup_command)
+        ]
+        if len(candidates) != 1:
+            continue
+        index, env = candidates[0]
+        for key, account in platform_account_pool(number, index, env).items():
+            if isinstance(account, SavedLoginProfile) and "[auto-test:create]" in account.note:
+                creators.append((profile.name, key))
+    return tuple(creators)
+
+
 def _platform_accounts(
     settings: AutoTestSettings,
     platform: Platform,

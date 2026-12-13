@@ -115,7 +115,13 @@ _MOBILE_RULES = """Judge this scenario only. Report what you saw. Use failed for
 mismatch and review for incomplete evidence. Never change data in a read_only case.
 Verify exact input before submission."""
 
+_STARTUP_RULES = """If stuck at launch, verify the device, app and connection. Wait and
+compare fresh observations. Report startup_stalled only if the initial splash or loading
+screen persists before any interaction, login or write. Describe observations and checks.
+Use review for uncertain evidence or a later stall. Only Lumon can restart the app."""
+
 _IOS_RULES = f"""{_MOBILE_RULES}
+{_STARTUP_RULES}
 Use Computer Use only in the specified QA app on {SIMULATOR_NAME}. If disconnected,
 reconnect to the same device and inspect its state. Never relaunch or replay."""
 
@@ -124,6 +130,7 @@ Isolated UI only. Never sign in. Use test_screen and 'Open test record' to open 
 Check return to this launcher. Report unverified behavior."""
 
 _ANDROID_RULES = f"""{_MOBILE_RULES}
+{_STARTUP_RULES}
 Stay in the target Android app. Use test_screen for a fresh observation before deciding."""
 
 _WRONG_DATA = "Use wrong_data only with separate evidence of an invalid record before any write."
@@ -144,7 +151,7 @@ class _IosLoginRequest(Record):
 
 
 class _MobileOutcome(Record):
-    status: MobileStatus | Literal["wrong_data"] = Field(description=_WRONG_DATA)
+    status: MobileStatus | Literal["wrong_data", "startup_stalled"] = Field(description=_WRONG_DATA)
     detail: str = Field(min_length=1, max_length=500, pattern=r"\S")
 
 
@@ -559,7 +566,7 @@ async def execute_plan(
             log=progress.log,
             redactor=redactor,
         )
-        builds = _CaseBuilds(runtime, planned, progress, fixture_root)
+        builds = _CaseBuilds(runtime, planned, progress, fixture_root, len(planned.plan.cases))
         await _execute_cases(builds, codex, evidence, start=0)
         if agent.thread is not None and progress.run.results:
             await _review_story(builds, agent, codex, evidence)
@@ -585,11 +592,12 @@ async def _review_story(
             review = CoverageReview((*plan.gaps, note)[:180], None)
         progress.update(plan=plan.model_copy(update={"gaps": review.gaps}))
         if not review.follow_up:
+            progress.update(summary=review.summary)
             return
         start = len(progress.run.results)
         if not remaining or not await _append_follow_up(builds, agent, review.follow_up):
             gaps = tuple(dict.fromkeys((*review.gaps, review.follow_up)))[:180]
-            progress.update(plan=plan.model_copy(update={"gaps": gaps}))
+            progress.update(plan=plan.model_copy(update={"gaps": gaps}), summary=review.summary)
             return
         remaining -= 1
         await _execute_cases(builds, codex, evidence, start=start)
@@ -728,6 +736,7 @@ class _CaseBuilds:
     planned: PlannedTest
     progress: RunProgress
     fixture_root: Path | None
+    initial_cases: int
     built: set[PlatformTarget] = field(default_factory=set[PlatformTarget])
     blockers: dict[PlatformTarget, str] = field(default_factory=dict[PlatformTarget, str])
 
@@ -761,6 +770,7 @@ class _CaseBuilds:
             self.fixture_root,
             kind,
             f"qa-{run.run_id.hex}-{run.results[index].case_id}-{attempt}",
+            follow_up=index >= self.initial_cases,
         )
         async with session.prepare(case, repeat=repeat, rejected=rejected) as prepared:
             assert run.plan
@@ -889,6 +899,17 @@ def _ui_verdict(
     return "passed", _observed(current)
 
 
+def _should_restart(prepared: PreparedCase, current: tuple[Observation, ...]) -> bool:
+    return (
+        prepared.case.read_only
+        and not prepared.simulated
+        and len(prepared.case.targets()) == 1
+        and len(current) == 1
+        and current[0].platform in ("ios", "android")
+        and current[0].startup_stalled
+    )
+
+
 async def _test_case(
     builds: _CaseBuilds,
     codex: CodexTestRunner,
@@ -907,7 +928,8 @@ async def _test_case(
     simulated = False
     status, detail = "blocked", "Test data unavailable."
     try:
-        for attempt in (1, 2):
+        for preparation_attempt in (1, 2):
+            attempt = preparation_attempt
             async with builds.prepare(codex, index, attempt, repeat, rejected) as prepared:
                 case = prepared.case
                 simulated = prepared.simulated
@@ -916,19 +938,16 @@ async def _test_case(
                     sources.append(prepared.source)
                 await builds.ensure(case)
                 await runtime.verify_backends(case.backend_repositories, targets=case.targets())
+                exercise = partial(_attempt, runtime, codex, progress.run, case, case_id, evidence)
                 try:
-                    current = await _attempt(
-                        runtime,
-                        codex,
-                        progress.run,
-                        case,
-                        case_id,
-                        evidence,
-                        attempt,
-                        artifacts,
-                        progress.step,
-                        prepared.mock,
-                    )
+                    current = await exercise(attempt, artifacts, progress.step, prepared.mock)
+                    if attempt == 1 and _should_restart(prepared, current):
+                        # Keep this record and its cleanup alive. Never replay preparation.
+                        observations.extend(current)
+                        progress.log.append(f"{case_id} · Startup stalled. Restart app once.\n")
+                        progress.step(None)
+                        attempt = 2
+                        current = await exercise(attempt, artifacts, progress.step, prepared.mock)
                 except _WrongData as exc:
                     if (
                         attempt != 1
@@ -947,7 +966,7 @@ async def _test_case(
                 if prepared.simulated:
                     status, detail = "review", "Simulated data · UI only. " + _observed(current)
                     break
-                if rejected and _mismatches(case, current):
+                if attempt == 2 and not previous and _mismatches(case, current):
                     status, detail = "review", "Unconfirmed mismatch. " + _observed(current)
                     break
                 if attempt == 1 and (previous := _mismatches(case, current)):
@@ -1163,7 +1182,7 @@ async def _explore_mobile(
     attempt: int,
     web: tuple[Observation, ...],
 ) -> Observation:
-    expected, prompt = _mobile_prompt(runtime.redactor, run, case, recording, target, web)
+    expected, prompt = _mobile_prompt(runtime.redactor, run, case, recording, target, web, attempt)
     platform: Platform
     if isinstance(recording, IosRecording) and recording.preview_documents:
         platform = "ios"
@@ -1237,14 +1256,16 @@ async def _explore_mobile(
         )
     if outcome.status == "wrong_data":
         raise _WrongData(redact_diagnostic(outcome.detail, runtime.redactor))
+    status: MobileStatus = "review" if outcome.status == "startup_stalled" else outcome.status
     return Observation(
         platform=platform,
         target=target,
         expected=expected,
         actual=redact_diagnostic(outcome.detail, runtime.redactor)[:500],
-        matched=outcome.status == "passed",
-        visible=outcome.status != "review",
-        status=outcome.status,
+        matched=status == "passed",
+        visible=status != "review",
+        status=status,
+        startup_stalled=outcome.status == "startup_stalled",
         recording=recording.path.name if recording.visual_evidence else None,
         attempt=attempt,
         video_seconds=round(time.monotonic() - recording.started, 1)
@@ -1305,6 +1326,7 @@ def _mobile_prompt(
     recording: IosRecording | AndroidRecording,
     target: str | None,
     web: tuple[Observation, ...],
+    attempt: int,
 ) -> tuple[str, str]:
     redact = partial(redact_diagnostic, redact=redactor)
     expected = redact(case.expected)
@@ -1316,6 +1338,7 @@ def _mobile_prompt(
         device = {"simulator": SIMULATOR_NAME, "bundle_id": recording.build.bundle_id}
     context = {
         "case": redact(case.title),
+        "attempt": attempt,
         "read_only": case.read_only,
         "acceptance_criteria": [
             redact(criterion.quote)

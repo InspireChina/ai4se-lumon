@@ -168,7 +168,11 @@ class Case(Record):
 
 
 def case_schema(
-    output: type[Record], platforms: Collection[Platform], *, read_only: bool = False
+    output: type[Record],
+    platforms: Collection[Platform],
+    *,
+    read_only: bool = False,
+    allow_portal_create: bool = False,
 ) -> dict[str, object]:
     """Limit model choices without changing stored plans or legacy validation."""
     schema = output.model_json_schema()
@@ -199,7 +203,8 @@ def case_schema(
             definitions["Check"]["properties"]["platform"]["enum"] = ["web"]
     if read_only:
         definitions.pop("FixtureData")
-        definitions["PortalData"]["properties"]["mode"]["enum"] = ["find"]
+        if not allow_portal_create:
+            definitions["PortalData"]["properties"]["mode"]["enum"] = ["find"]
         if case:
             case["read_only"]["const"] = True
     preparation = definitions.get("DataPreparation", schema)
@@ -259,6 +264,7 @@ class Observation(Record):
     recording: str | None
     target: str | None = None
     status: MobileStatus | None = None
+    startup_stalled: bool = Field(default=False, exclude=True)
 
 
 class CapabilityCheckOutcome(Record):
@@ -286,12 +292,21 @@ class JiraReceipt(Record):
     status: Literal["pending", "published", "partial", "failed"] = "pending"
     qa_claim_status: Literal["none", "pending", "confirmed"] = "none"
     comment_id: str | None = None
+    comment_revision: str | None = None
     blocker_comment_id: str | None = None
     blocker_previous_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
     attachments: dict[str, str] = Field(default_factory=dict)
     uncertain_writes: tuple[str, ...] = ()
     block_confirmed: bool = False
     detail: str = ""
+
+
+class StorySummary(Record):
+    language: Literal["en", "zh-Hant", "zh-Hans"]
+    finding: Annotated[str, Field(min_length=1, max_length=280)]
+    mock: Annotated[str, Field(max_length=180)] | None = None
+    next_step: Annotated[str, Field(max_length=180)] | None = None
+    preview_case: Annotated[str, Field(pattern=r"^TC-[0-9]{3}$")] | None = None
 
 
 class TestRun(Record):
@@ -318,6 +333,7 @@ class TestRun(Record):
     plan: CasePlan | None = None
     results: tuple[CaseResult, ...] = ()
     workbook: Artifact | None = None
+    summary: StorySummary | None = None
     jira: JiraReceipt = JiraReceipt()
 
     @property

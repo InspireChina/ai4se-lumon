@@ -41,6 +41,7 @@ async def lookup_reference(
     option: LookupData,
     environment: TestEnvironment,
     requirement: str,
+    case: Case,
 ) -> str:
     workspace = runtime.sources.workspace
     if option.server is None and not option.capability_id:
@@ -55,10 +56,25 @@ async def lookup_reference(
             raise PreflightError("The QA Capability is disabled.")
         guidance = redact_diagnostic(capability.content, runtime.redactor)[:12000]
     prompt = json.dumps(
-        {"environment": environment, "requirement": requirement, "capability": guidance},
+        {
+            "environment": environment,
+            "requirement": requirement,
+            "capability": guidance,
+            "read_only_ui": case.read_only,
+            "roles": {
+                "web": case.web_login_account,
+                "ios": case.ios_login_account,
+                "android": case.android_login_account,
+            },
+        },
         ensure_ascii=False,
     )
-    rules = """Find a synthetic QA record. Check role, ownership, state and dates read-only.
+    rules = """Query read-only within the configured QA scope. Verify the selected role,
+eligibility, state and dates. For read-only UI, follow business relationships from the
+authorized test account to the record and its history. These can prove access without a
+dedicated QA registry or ownership column. Respect any explicit project restrictions.
+Schema discovery alone cannot prove access. Check scoped records when authorized.
+For writes require dedicated owned test data, safe cleanup and no external side effects.
 Prove absence explicitly. Return the verified ID or null with a brief reason in the issue
 language. Never guess, echo IDs or expose private fields."""
     if option.server:

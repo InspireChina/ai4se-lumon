@@ -38,6 +38,7 @@ from pydantic import SecretStr, ValidationError
 from typer.testing import CliRunner
 
 from lumon.agents.agent.config import AgentConfig, AgentConfigStore
+from lumon.auto_test import jira_media
 from lumon.auto_test import service as auto_test
 from lumon.auto_test.android import AndroidApp, AndroidDevice, AndroidSdk, find_apk, verify_apk
 from lumon.auto_test.android_screen import AndroidBuild, AndroidRecording, android_recording
@@ -81,6 +82,7 @@ from lumon.auto_test.jira import JiraError, JiraIssue, allow_status_retest
 from lumon.auto_test.jira import TestJira as Jira
 from lumon.auto_test.model import (
     AcceptanceCriterion,
+    Artifact,
     Case,
     CasePlan,
     CaseResult,
@@ -89,6 +91,7 @@ from lumon.auto_test.model import (
     JiraReceipt,
     PollResult,
     Step,
+    StorySummary,
 )
 from lumon.auto_test.model import TestRun as RunReceipt
 from lumon.auto_test.planning import CasePlanner, PlannedTest, validate_plan
@@ -1018,6 +1021,11 @@ def test_web_and_ios_mesh_builds_and_records_the_selected_custom_app(
     [
         (("passed",), True, "passed", 1),
         (("review",), False, "review", 1),
+        (("review",), True, "review", 1),
+        (("startup_stalled",), False, "review", 1),
+        (("startup_stalled", "passed"), True, "passed", 2),
+        (("startup_stalled", "failed"), True, "review", 2),
+        (("startup_stalled", "startup_stalled"), True, "review", 2),
         (("passed",), False, "review", 1),
         (("failed", "failed"), True, "failed", 2),
         (("failed", "passed"), True, "review", 2),
@@ -1081,6 +1089,7 @@ def test_ios_case_explores_the_scenario_and_reports_observed_results(
             assert tool is None and "screenshot" not in options
             assert "only the current step" not in str(options["instructions"])
             context = cast(dict[str, object], json.loads(prompt))
+            assert "startup_stalled" in str(options["instructions"])
             assert secret not in str(context["test_data"])
             prompts.append(context)
             return json.dumps(
@@ -1105,7 +1114,9 @@ def test_ios_case_explores_the_scenario_and_reports_observed_results(
     for index, observation in enumerate(result.observations, 1):
         assert observation.attempt == index and observation.platform == "ios"
         assert observation.expected == case.expected and secret not in observation.actual
-        expected_status = reported[index - 1] if confirmed else "review"
+        assert prompts[index - 1]["attempt"] == index
+        state = reported[index - 1]
+        expected_status = state if confirmed and state != "startup_stalled" else "review"
         assert observation.status == expected_status
         assert observation.matched == (expected_status == "passed")
 
@@ -6068,3 +6079,124 @@ def test_android_recording_scopes_actions_to_the_foreground_app_and_stops_on_err
         asyncio.run(attempt())
     assert calls[-1] == ("emu", "screenrecord", "stop")
     assert all("input" not in args for args in calls)
+
+
+def test_jira_inline_preview_retries_on_the_same_reply(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    jira = FakeJira()
+    jira.posts["101"] = "Blocker: no data"
+    service = _service(registry, workspace_id, jira)
+    store = service.store(workspace_id)
+    run_id = uuid4()
+    folder = store.directory(run_id) / "evidence"
+    folder.mkdir(parents=True)
+    (folder / "preview.png").write_bytes(_PNG)
+    (folder / "preview.mp4").write_bytes(b"video")
+    artifacts = (
+        Artifact(filename="preview.mp4", kind="video", size=5),
+        Artifact(filename="preview.png", kind="screenshot", size=len(_PNG)),
+    )
+    store.save(
+        RunReceipt(
+            run_id=run_id,
+            workspace_id=workspace_id,
+            jira_site=_JIRA,
+            issue_key=_KEY,
+            issue_title="過期問卷",
+            status="completed",
+            results=(
+                CaseResult(case_id="TC-001", status="blocked", detail="internal log"),
+                CaseResult(
+                    case_id="TC-002",
+                    status="review",
+                    detail="debug",
+                    simulated=True,
+                    artifacts=artifacts,
+                ),
+            ),
+            summary=StorySummary(
+                language="zh-Hant",
+                finding="缺少真實問卷。",
+                mock="已顯示提示。",
+                next_step="請確認測試帳號。",
+                preview_case="TC-002",
+            ),
+        )
+    )
+    original = jira.comments
+
+    async def comments(key: str) -> list[dict[str, object]]:
+        rows = await original(key)
+        for row in rows:
+            row.update(author={"accountId": "author"}, updated=row["created"])
+            if isinstance(row["body"], str):
+                row["body"] = {"type": "doc", "content": [{"type": "text", "text": row["body"]}]}
+        return rows
+
+    monkeypatch.setattr(jira, "comments", comments)
+    monkeypatch.setenv("JIRA_TOKEN", "test-only")
+    monkeypatch.setattr(jira_media, "_identity", Mock(return_value="fixture@example.invalid"))
+    client = httpx.AsyncClient
+    ids = [str(uuid4()), str(uuid4())]
+    writes: list[str] = []
+    unavailable = True
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == _JIRA
+        path = request.url.path
+        if "attachment/content/" in path:
+            host = "untrusted.invalid" if unavailable else "api.media.atlassian.com"
+            media = ids[int(path[-1]) - 1]
+            return httpx.Response(
+                303, headers={"location": f"https://{host}/file/{media}/binary?private=1"}
+            )
+        assert path.endswith("/issue/QADEMO-7/comment/102")
+        if request.method == "PUT":
+            writes.append(path)
+            jira.rich_bodies["102"] = json.loads(request.content)["body"]
+        return httpx.Response(200, json=(await comments(_KEY))[-1])
+
+    def fake_client(**kwargs: object) -> httpx.AsyncClient:
+        return client(base_url=str(kwargs["base_url"]), transport=httpx.MockTransport(respond))
+
+    monkeypatch.setattr(jira_media.httpx, "AsyncClient", fake_client)
+    first = asyncio.run(service.retry_publication(workspace_id, run_id))
+    assert first.jira.status == "partial" and first.jira.comment_id == "102" and not writes
+    assert "private" not in first.jira.detail and "internal log" not in jira.posts["102"]
+    unavailable = False
+    for _ in range(2):
+        saved = asyncio.run(service.retry_publication(workspace_id, run_id))
+        assert saved.jira.status == "published" and saved.jira.blocker_comment_id == "101"
+    assert jira.comment_writes == ["reply:101"] and len(writes) == 1
+    assert jira.uploads == ["preview.mp4", "preview.png"] and not jira.transitions
+    body = json.dumps(jira.rich_bodies["102"], ensure_ascii=False)
+    assert body.count("mediaSingle") == 2 and all(identifier in body for identifier in ids)
+    assert "驗收受阻" in body and "1 待複核" in body and "Mock" in body
+    assert "private" not in body and "/attachment/content" not in body
+
+
+def test_historical_published_result_keeps_its_reviewed_comment(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    jira = FakeJira()
+    service = _service(registry, workspace_id, jira)
+    run_id = uuid4()
+    jira.posts["101"] = f"Reviewed result\nLumon Auto Test run {run_id}\nAuto Test revision abc"
+    service.store(workspace_id).save(
+        RunReceipt(
+            run_id=run_id,
+            workspace_id=workspace_id,
+            jira_site=_JIRA,
+            issue_key=_KEY,
+            issue_title="Save draft",
+            status="blocked",
+            jira=JiraReceipt(status="published", comment_id="101"),
+        )
+    )
+    for _ in range(2):
+        result = asyncio.run(service.retry_publication(workspace_id, run_id))
+        assert result.jira.status == "published" and not jira.comment_writes

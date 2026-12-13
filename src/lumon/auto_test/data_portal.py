@@ -23,8 +23,10 @@ from lumon.auto_test.model import PortalData, Record
 from lumon.auto_test.runtime import TestRuntime
 from lumon.errors import PreflightError
 
-_RULES = """Use test_screen only on this QA platform. Check role, ownership, state and time.
-Find mode is read-only. In create mode add one reversible synthetic row with the exact tag
+_RULES = """Use test_screen only on this QA platform. Check role, eligibility, state and time.
+Find mode is read-only. For observational cases verify access through the configured
+QA account's business relationships. For writes require dedicated, owned test data.
+In create mode add one reversible synthetic row with the exact tag
 only if row removal exists. Look up the tag after an uncertain write. Never resubmit,
 notify, publish, edit or delete. Leave the tagged row visible. Return only a standalone
 visible reference from that row (or the found record), or null if uncertain."""
@@ -126,6 +128,8 @@ async def portal_reference(
     kind: TestEnvironment,
     requirement: str,
     tag: str,
+    *,
+    read_only_ui: bool,
 ) -> AsyncGenerator[str]:
     create = option.mode == "create"
     build, login = await runtime.data_portal(option.target, kind, option.account, create=create)
@@ -146,6 +150,7 @@ async def portal_reference(
         prompt = json.dumps(
             {
                 "mode": option.mode,
+                "read_only_ui": read_only_ui,
                 "tag": access.tag,
                 "requirement": requirement,
                 "hints": redact_diagnostic(option.instruction, runtime.redactor),

@@ -48,18 +48,20 @@ from lumon.capabilities.catalog import CapabilityCatalog, CapabilityValidationEr
 from lumon.capabilities.model import CapabilityDefinition
 from lumon.errors import LumonError, PreflightError
 
-_PLANNER_CONTRACT = """Plan cases from exact issue quotes, pinned code and risks. For regressions
-use source_context "compare" on changed paths. Record missing baselines and pending sign-off.
+_PLANNER_CONTRACT = """Plan cases from exact issue quotes. Respect current criteria and exclusions.
+Use pinned code and source_context "compare" for affected paths only. History informs
+expectations, not scope. Flag missing baselines or sign-off only if needed for acceptance.
 Use configured target names, role IDs (null guest, unavailable if missing) and default
-environments unless specified. Within a case put Web actions before mobile actions.
-Split independent paths, initial states and writes into separate cases even on the same app.
-One case binds one record. Use {{fixture}} in steps or test_data only where its ID is needed.
-Keep requirements, summaries and gaps in plain language. A database is optional.
-Use lookup.capability_id to find data, or an approved fixture or portal. Reserve capability_checks
-for required post-UI assertions. Consider independent fallbacks. If real checks are required,
-keep them and plan separate UI-only cases for mock_api or ios_screen. Never combine them.
+environments unless specified. Put Web actions before mobile.
+Cover each required outcome once. Split independent states and writes. For copy changes,
+check the text at the required entry. Do not expand into unrelated flows.
+One case binds one record. Use {{fixture}} only for its ID in steps or test_data.
+Plan real entry first. A database is optional. Read relevant Capability details.
+Use lookup.capability_id, approved fixture or portal. Reserve capability_checks for
+required post-UI checks. Defer mock_api and ios_screen to review unless explicitly
+required. Keep them separate from real cases.
 Request source_context guide for the chosen build or mock.
-Return only the plan. No commands, usernames or progress notes."""
+Return only a plain-language plan. No commands, usernames or progress notes."""
 
 _GUIDES = {
     "web": """Use web_targets for named environments. For a deployed or configured startup
@@ -220,7 +222,8 @@ class CasePlanner:
                 correction = (
                     f"Validation error: {redact(str(exc))}\n"
                     "Correct the plan from the original evidence. Preserve all criteria and "
-                    "real checks. Split different states and UI-only evidence into separate cases."
+                    "real checks. Keep distinct required states in separate cases. "
+                    "Do not add scenarios or replace blocked checks with mocks."
                 )
                 if isinstance(getattr(self.codex, "story", None), StoryAgent):
                     # Both the initial evidence and the failed draft are already in this thread.
@@ -257,7 +260,7 @@ async def _review_preparation(
             continue
         if not case.preparation.options:
             raise _PlanValidationError(
-                f"{case.title}: no data route proposed. Check for a safe UI-only fallback."
+                f"{case.title}: no data route proposed. Check authorized real data sources."
             )
         if all(isinstance(item, (MockData, ScreenData)) for item in case.preparation.options):
             if not (case.preparation.fallback_reason or "").strip():
@@ -508,7 +511,7 @@ def _validate_data_options(case: Case) -> None:
             )
         if isinstance(option, (ScreenData, MockData)) and case.requires_backend:
             raise _PlanValidationError(
-                "A mock cannot satisfy required backend checks. Split out a UI-only case."
+                "A mock cannot satisfy required backend checks. Keep only real data routes."
             )
         if isinstance(option, ScreenData) and case.read_only and (option.mutation or option.after):
             raise _PlanValidationError("Read-only previews cannot submit data.")

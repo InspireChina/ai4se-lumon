@@ -27,7 +27,7 @@ from lumon.auto_test.model import (
     PortalData,
     ScreenData,
 )
-from lumon.auto_test.platforms import select_ios_environment
+from lumon.auto_test.platforms import portal_creators, select_ios_environment
 from lumon.auto_test.runtime import TestRuntime
 from lumon.auto_test.story import StoryAgent
 from lumon.auto_test.web_mock import WebMock, web_mock
@@ -55,6 +55,14 @@ class PreparedCase:
 
 def _is_mock(option: DataOption) -> bool:
     return isinstance(option, (MockData, ScreenData))
+
+
+def _recovery_priority(option: DataOption) -> int:
+    if _is_mock(option):
+        return 2
+    if isinstance(option, PortalData) and option.mode == "create":
+        return 1
+    return 0
 
 
 def _bind(case: Case, reference: str) -> Case:
@@ -91,6 +99,7 @@ class DataSession:
     fixture_root: Path | None
     environment: TestEnvironment
     tag: str
+    follow_up: bool = False
 
     async def _resolve(
         self, case: Case, option: DataOption, tag: str, stack: AsyncExitStack
@@ -101,7 +110,7 @@ class DataSession:
         mock = None
         if isinstance(option, LookupData):
             reference = await lookup_reference(
-                self.runtime, self.codex, option, self.environment, requirement
+                self.runtime, self.codex, option, self.environment, requirement, case
             )
             source = (
                 f"lookup · {option.server}" if option.server else f"CLI · {option.capability_id}"
@@ -114,7 +123,13 @@ class DataSession:
         elif isinstance(option, PortalData):
             reference = await stack.enter_async_context(
                 portal_reference(
-                    self.runtime, self.codex, option, self.environment, requirement, tag
+                    self.runtime,
+                    self.codex,
+                    option,
+                    self.environment,
+                    requirement,
+                    tag,
+                    read_only_ui=case.read_only,
                 )
             )
             source = f"portal · {option.target} · {option.mode}"
@@ -144,6 +159,13 @@ class DataSession:
             raise PreflightError("The reference contains restricted values.")
         return PreparedCase(_bind(case, reference), source, simulated, mock, option, reference)
 
+    def _recovery_creators(self, planned: tuple[DataOption, ...]) -> tuple[tuple[str, str], ...]:
+        if self.follow_up or all(_is_mock(option) for option in planned):
+            return ()
+        if any(isinstance(option, PortalData) and option.mode == "create" for option in planned):
+            return ()
+        return portal_creators(self.runtime.settings, self.environment)
+
     async def _options(
         self, case: Case, repeat: DataOption | None, reasons: list[str]
     ) -> AsyncGenerator[DataOption]:
@@ -153,20 +175,30 @@ class DataSession:
             yield repeat
             return
         correcting = bool(reasons)
+        planned = case.preparation.options
+        creators = () if correcting else self._recovery_creators(planned)
         if not correcting:
-            # Stable order within each group. A mock cannot preempt a usable QA route.
-            for option in sorted(case.preparation.options, key=_is_mock):
+            for option in sorted(planned, key=_is_mock):
+                if creators and _is_mock(option):
+                    break
                 yield option
         agent = getattr(self.codex, "story", None)
         if isinstance(agent, StoryAgent) and agent.thread is not None:
             self._log("Reconsider prerequisites using the failed routes.")
             try:
-                alternatives = await agent.reconsider(case, reasons, correcting=correcting)
+                alternatives = await agent.reconsider(
+                    case, reasons, correcting=correcting, creators=creators
+                )
             except (LumonError, TimeoutError, ValidationError):
                 reasons.append("Could not verify another data route.")
-                return
-            for option in sorted(alternatives, key=_is_mock):
-                yield option
+            else:
+                for option in sorted(alternatives, key=_recovery_priority):
+                    yield option
+        # Give authorized real preparation a chance before the planned UI fallback.
+        if creators:
+            for option in planned:
+                if _is_mock(option):
+                    yield option
 
     @asynccontextmanager
     async def prepare(

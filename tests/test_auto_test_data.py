@@ -247,6 +247,11 @@ def test_lookup_requires_tool_reference_and_reuses_receipt(tmp_path: Path, confi
 
     asyncio.run(exercise())
     session.observed_reference.assert_called_once_with("731")
+    call = session.turn.await_args
+    assert call and json.loads(call.args[0])["read_only_ui"] is True
+    assert "business relationships" in call.kwargs["instructions"]
+    assert "Check scoped records when authorized" in call.kwargs["instructions"]
+    assert "dedicated owned test data" in call.kwargs["instructions"]
 
 
 @pytest.mark.parametrize("outcome", ["retry", "cancel", "build"])
@@ -305,6 +310,67 @@ def test_fixture_ownership_and_cleanup(
     assert len(set(events)) == len(events)
     for prepare, cleanup in zip(events[::2], events[1::2], strict=True):
         assert prepare.replace("prepare ", "cleanup ") == cleanup
+
+
+@pytest.mark.parametrize(
+    ("read_only", "source", "expected"),
+    [(True, "created", "passed"), (False, "created", "review"), (True, "mock", "review")],
+)
+def test_android_startup_recovery_keeps_the_same_prepared_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_only: bool, source: str, expected: str
+) -> None:
+    root = _install(tmp_path, reply=source)
+    settings = AutoTestSettings(
+        platforms=(
+            PlatformProfile(
+                platform="android",
+                name="App",
+                repository="app",
+                environments=(
+                    PlatformEnvironment(name="DEV", kind="development", build_command="build"),
+                ),
+            ),
+        )
+    )
+    case = _case(_FIXTURE).model_copy(
+        update={
+            "primary_platform": "android",
+            "steps": (Step(platform="android", target="App", action="Open {{fixture}}"),),
+            "checks": (),
+            "read_only": read_only,
+        }
+    )
+    stalled = Observation(
+        platform="android",
+        expected="Expired",
+        actual="Splash screen persisted before interaction",
+        status="review",
+        startup_stalled=True,
+        matched=False,
+        visible=False,
+        recording=None,
+        video_seconds=None,
+        attempt=1,
+    )
+    recovered = stalled.model_copy(
+        update={
+            "status": "passed",
+            "actual": "Expired",
+            "matched": True,
+            "visible": True,
+            "attempt": 2,
+            "startup_stalled": False,
+        }
+    )
+    monkeypatch.setattr(Runtime, "build", AsyncMock(return_value="test build"))
+    attempt = AsyncMock(side_effect=[(stalled,), (recovered,)])
+    monkeypatch.setattr(service, "_attempt", attempt)
+    run = asyncio.run(_execute(tmp_path, settings, Mock(spec=CodexTestRunner), case))
+    assert run.results[0].status == expected, run.results[0].detail
+    assert attempt.await_count == (2 if expected == "passed" else 1)
+    assert all(call.args[3].test_data == "survey=731" for call in attempt.await_args_list)
+    prepare, cleanup = _events(root)
+    assert prepare.replace("prepare ", "cleanup ") == cleanup
 
 
 def test_only_approved_fixture_and_no_cleanup_of_existing_records(tmp_path: Path) -> None:
@@ -429,10 +495,12 @@ def test_browser_mock_is_per_case_and_cannot_pass_as_integration(
 
 
 @pytest.mark.parametrize("grant", [False, True])
+@pytest.mark.parametrize("route", ["planned", "recovery", "follow_up"])
 def test_portal_creation_uses_the_configured_account_and_only_removes_its_row(
     portal: tuple[str, list[str]],
     tmp_path: Path,
     grant: bool,
+    route: str,
 ) -> None:
     url, events = portal
     runner = Mock(spec=CodexTestRunner)
@@ -462,16 +530,37 @@ def test_portal_creation_uses_the_configured_account_and_only_removes_its_row(
             runtime = Runtime(
                 _settings(url, grant=grant), Sources(tmp_path, "run"), tmp_path, stack
             )
-            data = DataSession(runtime, runner, None, "development", "test")
-            async with data.prepare(_case(option, _MOCK)) as prepared:
-                assert prepared.simulated != grant
-                if grant:
+            data = DataSession(
+                runtime, runner, None, "development", "test", follow_up=route == "follow_up"
+            )
+            case = _case(option, _MOCK)
+            response = json.dumps({"options": [option.model_dump(), _MOCK.model_dump()]})
+            propose = AsyncMock(return_value=response)
+            if route != "planned":
+                agent = await stack.enter_async_context(
+                    story_session(runner, tmp_path, runtime.redactor)
+                )
+                agent.thread = Mock(spec=CodexTestSession, turn=propose, close=AsyncMock())
+                runner.available_mcp_servers = AsyncMock(return_value=())
+                case = _case(_LOOKUP, _MOCK) if route == "recovery" and grant else _case(_LOOKUP)
+            async with data.prepare(case) as prepared:
+                assert prepared.simulated != allowed
+                if allowed:
                     assert prepared.case.test_data == "survey=731"
-                    assert events[-1] == "create test-1"
+                    assert events[-1] == f"create {tag}"
+            if route != "planned":
+                call = propose.await_args
+                assert call is not None
+                definitions = call.args[2]["$defs"]
+                assert "FixtureData" not in definitions
+                modes = definitions["PortalData"]["properties"]["mode"]["enum"]
+                assert ("create" in modes) == allowed
 
+    allowed = grant and route != "follow_up"
+    tag = "test-1" if route == "planned" else "test-2"
     asyncio.run(exercise())
-    if grant:
-        assert events == ["live API", "create test-1", "cleanup /records/731"]
+    if allowed:
+        assert events == ["live API", f"create {tag}", "cleanup /records/731"]
     else:
         assert not events and not runner.turn.called
 
@@ -921,6 +1010,9 @@ def test_story_planning_uses_only_active_platform_and_reuses_evidence(
     prompt, tool, schema = first.args
     fixed = first.kwargs["instructions"] + prompt.partition("Current qa_action tools")[0]
     assert tool.name == "qa_action" and len(fixed) < 3300
+    assert "Respect current criteria and exclusions" in fixed
+    assert "Defer mock_api and ios_screen to review" in fixed
+    assert "Do not add scenarios" in correction.args[0]
     assert "Expired original evidence" in prompt
     assert "Validation error" in correction.args[0]
     assert "Plan cases from exact issue quotes" not in correction.args[0]
@@ -964,6 +1056,7 @@ def test_final_review_reconciles_execution_notes_in_excel(
             return '{"status":"performed"}'
         assert "local.user" not in prompt
         assert "DEV CLI found no eligible record" in prompt
+        assert "ASD-STE100" in prompt and '"simulated":true' in prompt
         ids = [f"TC-{n:03d}" for n in range(1, 6)]
         return json.dumps(
             {
@@ -974,6 +1067,13 @@ def test_final_review_reconciles_execution_notes_in_excel(
                     {"gap_number": 4, "basis": "executed", "case_ids": ids},
                 ],
                 "gaps": ["AC-1 · 重試未驗證。"],
+                "summary": {
+                    "language": "zh-Hant",
+                    "finding": "無法確認 local.user 的問卷資格。",
+                    "mock": "畫面顯示問卷已過期。",
+                    "next_step": "請確認測試資格。",
+                    "preview_case": "TC-001",
+                },
             }
         )
 
@@ -986,6 +1086,9 @@ def test_final_review_reconciles_execution_notes_in_excel(
 
     run = asyncio.run(exercise())
     assert run.plan and stale not in run.plan.gaps
+    body = comment_body(run, "Acceptance")
+    assert "請確認測試資格" in body and "模擬畫面（Mock）" in body
+    assert "5 待複核" in body and "DEV CLI" not in body and stale not in body
     assert all(result.status == "review" for result in run.results)
     assert "local.user" not in run.model_dump_json()
     workbook = export_workbook(run, tmp_path)
@@ -1171,7 +1274,11 @@ def test_blocked_login_can_add_independent_ios_preview_without_clearing_blocker(
     assert "UI only" in run.results[1].detail
     attempt.assert_awaited_once()
     assert attempt.await_args_list[0].args[-1] is preview
-    assert "ios_screen without login" in replies.await_args_list[2].args[0]
+    recovery, review, follow_up, final = [call.args[0] for call in replies.await_args_list]
+    assert "Do not substitute mocks" in recovery and '"read_only_ui":true' in recovery
+    assert "one separate mock per" in review and '"targets":[["ios","App"]]' in review
+    assert "ios_screen without login" in follow_up and '"AC-1":"Expired"' in follow_up
+    assert "Skip it if already observed" in final and '"simulated":true' in final
 
 
 @pytest.mark.parametrize(

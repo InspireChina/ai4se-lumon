@@ -13,9 +13,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
 
+from PIL import Image
+
 from lumon.auto_test.config import AutoTestSettings, jira_status_matches
-from lumon.auto_test.diagnostics import report_text
+from lumon.auto_test.jira_media import PreviewError, embed
 from lumon.auto_test.jira_reference import MAX_REFERENCE_BYTES, REFERENCE_SUFFIXES, read_reference
+from lumon.auto_test.jira_report import comment_body as comment_body
+from lumon.auto_test.jira_report import previews, report
 from lumon.auto_test.model import ISSUE_PATTERN, Artifact, TestRun
 from lumon.auto_test.store import RunStore
 from lumon.errors import PreflightError
@@ -25,7 +29,7 @@ from lumon.tools.twg_jira import resolve_twg_binary
 
 _OBJECT_ID = re.compile(r"^[a-zA-Z0-9:/_.-]{1,240}$")
 _AUTH_ERRORS = {"AUTH_INVALID", "AUTH_REQUIRED", "AUTH_MISSING", "AUTH_EXPIRED"}
-_RESULT_MARKER = re.compile(r"^(?:#+\s*)?Lumon Auto Test run [0-9a-f-]{36}\b")
+_RESULT_MARKER = re.compile(r"^(?:#+\s*)?Lumon Auto Test run [0-9a-f-]{36}\b", re.M)
 _BLOCKER_MARKER = "Lumon Auto Test blocker"
 _BLOCKER_LABEL = re.compile(
     r"^[ \t]*(?:#{1,6}[ \t]*)?(?:\*\*|__)?"
@@ -93,7 +97,7 @@ class TestJira:
         title = sanitize_output(_text(item.get("summary")))[:500]
         description = _text(item.get("description"))
         comments = (_text(row.get("body")).strip() for row in await self.comments(key))
-        bodies = [body for body in comments if not _RESULT_MARKER.match(body)]
+        bodies = [body for body in comments if not _RESULT_MARKER.search(body)]
         evidence = sanitize_output("\n\n".join((title, description, *bodies)))[:32000]
         files = item.get("attachment", item.get("attachments", []))
         references, unread = await self._read_references(_records(files) if files else [])
@@ -400,8 +404,9 @@ class JiraPublisher:
         errors: list[str] = []
         if run.plan is not None and run.workbook is None:
             errors.append("The Excel workbook is unavailable.")
+        selected = previews(run)
         for artifact in run.artifacts:
-            if artifact.kind == "screenshot":
+            if artifact.kind == "screenshot" and artifact not in selected:
                 continue
             try:
                 run = await self._attachment(run, artifact)
@@ -410,7 +415,7 @@ class JiraPublisher:
                 errors.append(f"{artifact.filename}: {exc}")
         try:
             run = await self._comment(run)
-        except JiraError as exc:
+        except (JiraError, PreviewError) as exc:
             run = self.store.load(run.run_id)
             errors.append(str(exc))
         if (
@@ -494,11 +499,47 @@ class JiraPublisher:
             existing, matched = self._read_comment(run, marker, body, comments)
         if existing is None or not matched:
             raise JiraError("The Auto Test comment could not be verified in Jira.")
-        return self._save(
+        original = next(c for c in comments if str(c.get("id")) == existing)
+        revision = body.splitlines()[-1]
+        if revision not in _text(original.get("body")):
+            return run
+        run = self._save(
             run,
             comment_id=existing,
+            comment_revision=revision,
             uncertain_writes=tuple(item for item in run.jira.uncertain_writes if item != "comment"),
         )
+        if selected := previews(run):
+            sizes = self._preview_sizes(run, selected)
+            await embed(
+                run.jira_site,
+                self.gateway.binary,
+                run.issue_key,
+                original,
+                report(run, marker),
+                sizes,
+                blocker_root=run.has_blockers and run.jira.blocker_comment_id is None,
+            )
+        return run
+
+    def _preview_sizes(
+        self, run: TestRun, selected: tuple[Artifact, ...]
+    ) -> dict[str, tuple[int, int]]:
+        # Paired captures share the device viewport. Do not guess a video aspect ratio.
+        screenshot = next((a for a in selected if a.kind == "screenshot"), None)
+        if not screenshot:
+            return {}
+        try:
+            _, path = self.store.artifact(run.run_id, screenshot.filename)
+            with Image.open(path) as image:
+                size = image.size
+        except (OSError, PreflightError, Image.DecompressionBombError):
+            raise PreviewError() from None
+        return {
+            run.jira.attachments[a.filename]: size
+            for a in selected
+            if a.filename in run.jira.attachments
+        }
 
     async def _blocker_parent(
         self, run: TestRun, comments: list[dict[str, object]], existing: str | None
@@ -533,6 +574,7 @@ class JiraPublisher:
             run,
             uncertain_writes=(*run.jira.uncertain_writes, "comment"),
             comment_id=comment_id,
+            comment_revision=body.splitlines()[-1],
             blocker_comment_id=parent_id,
             blocker_previous_sha256=None,
         )
@@ -572,7 +614,16 @@ class JiraPublisher:
             actual_parent = str(parent) if parent is not None else None
             if actual_parent != run.jira.blocker_comment_id or actual_parent == comment_id:
                 raise JiraError("The Jira blocker reply could not be verified in its thread.")
-        return comment_id, revision in _text(matches[0].get("body"))
+        saved = _text(matches[0].get("body"))
+        # A layout change alone must not republish a verified historical result.
+        if (
+            run.jira.status == "published"
+            and run.jira.comment_id == comment_id
+            and run.jira.comment_revision is None
+            and "Auto Test revision " in saved
+        ):
+            return comment_id, True
+        return comment_id, revision in saved
 
     def _clear_intent(self, run: TestRun, item: str) -> None:
         self._save(
@@ -658,7 +709,7 @@ def _verify_blocker_prefix(
 
 
 def _is_blocker_text(text: str) -> bool:
-    if re.match(rf"^(?:#+\s*)?{re.escape(_BLOCKER_MARKER)}\b", text.strip(), re.I):
+    if re.search(rf"(?m)^(?:#+\s*)?{re.escape(_BLOCKER_MARKER)}\b", text.strip(), re.I):
         return True
     if re.search(r"(?im)^[ \t]*Lumon Delivery Blocker[ \t]*:", text):
         return True
@@ -688,55 +739,3 @@ def _thread_root(target: dict[str, object], comments: list[dict[str, object]]) -
         if len(candidates) != 1:
             raise JiraError("The Jira blocker parent could not be verified.")
         target = candidates[0]
-
-
-def _artifact_lines(run: TestRun) -> list[str]:
-    lines: list[str] = []
-    for artifact in run.artifacts:
-        if artifact.kind == "screenshot":
-            continue
-        filename = artifact.filename
-        target = f" · [{artifact.target}]" if artifact.target else ""
-        attachment_id = run.jira.attachments.get(filename)
-        if attachment_id and attachment_id.isdecimal():
-            url = f"https://{run.jira_site}/rest/api/3/attachment/content/{attachment_id}"
-            lines.append(f"- [{filename}]({url}){target}")
-        elif attachment_id:
-            lines.append(f"- {filename}{target} · Jira attachment")
-        else:
-            lines.append(f"- {filename}{target} · available in Lumon")
-    return lines
-
-
-def comment_body(run: TestRun, marker: str) -> str:
-    counts = ", ".join(
-        f"{status}: {sum(item.status == status for item in run.results)}"
-        for status in ("passed", "failed", "review", "blocked", "not_run")
-    )
-    lines = [f"## {marker}", "", f"**Results** · {counts}"]
-    if run.detail:
-        lines.append(f"**Run detail** · {run.detail}")
-    lines.extend(("", "**Evidence**", *_artifact_lines(run)))
-    if run.plan:
-        if run.plan.gaps:
-            lines.extend(("", "**Coverage gaps**", *(f"- {gap}" for gap in run.plan.gaps[:5])))
-        for case, result in zip(run.plan.cases, run.results, strict=True):
-            if result.status not in {"failed", "blocked", "review"}:
-                continue
-            lines.extend(
-                (
-                    "",
-                    f"**{result.case_id} · {result.status}** · {case.title}",
-                    f"Expected: {case.expected}",
-                    f"Observed: {result.detail}",
-                )
-            )
-            if result.status == "failed":
-                lines.extend(
-                    f"{i}. " + (f"[{step.target}] " if step.target else "") + step.action
-                    for i, step in enumerate(case.steps, 1)
-                )
-    body = sanitize_output("\n".join(map(report_text, lines)))
-    if len(body) > 24000:
-        body = f"{body[:23000]}\n\nSee the workbook for the remaining results and evidence."
-    return f"{body}\n\nAuto Test revision {sha256(body.encode()).hexdigest()[:20]}"

@@ -48,6 +48,7 @@ from lumon.auto_test.platforms import (
     PlatformLogin,
     ios_environment,
     platform_login,
+    portal_creators,
     select_android_environment,
     select_ios_environment,
     select_web_environment,
@@ -442,9 +443,7 @@ class TestRuntime:
             )
         profile, env = candidates[0]
         login = platform_login(self.settings, "web", (target, env), env.setup, account)
-        if create and not any(
-            key == account and "[auto-test:create]" in item.note for key, item in login.accounts
-        ):
+        if create and (target, account) not in portal_creators(self.settings, kind):
             raise PreflightError("No account approved to create temporary records on this portal.")
         choice = WebChoice(
             repository=profile.repository,
