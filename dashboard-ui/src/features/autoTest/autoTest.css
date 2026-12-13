@@ -200,12 +200,13 @@
 }
 .auto-test-dot.is-running { background: #4774a2; }
 .auto-test-dot.is-completed { background: #308154; }
-.auto-test-dot.is-blocked { background: #aa6c1d; }
+.status-warning .auto-test-dot { background: #aa6c1d; }
 .auto-test .status-running { color: #305c89; border-color: #d9e5ef; background: #edf5fc; }
 
 .auto-test-result-summary .is-passed { color: #207149; }
 .auto-test-result-summary .is-failed { color: #a43d36; }
 .auto-test-result-summary .is-blocked { color: #805b17; }
+.auto-test-result-summary :is(.is-active, .is-activeData) { color: #305c89; }
 
 .auto-test-file-action {
   display: grid;

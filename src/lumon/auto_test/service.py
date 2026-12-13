@@ -41,7 +41,13 @@ from lumon.auto_test.config import (
     TestEnvironment,
     jira_status_matches,
 )
-from lumon.auto_test.diagnostics import Redact, TestRedactor, diagnostic_detail, redact_diagnostic
+from lumon.auto_test.diagnostics import (
+    Redact,
+    TestRedactor,
+    diagnostic_detail,
+    redact_diagnostic,
+    report_text,
+)
 from lumon.auto_test.drivers import browser_tool
 from lumon.auto_test.ios_host import IosHost, simulator_host
 from lumon.auto_test.ios_preview import IosPreview
@@ -641,6 +647,8 @@ def _execution_plan(plan: CasePlan, *, start: int = 1) -> CasePlan:
             )
         }
     )
+    # Pending and blocked cases may never bind a reference. Keep the executable plan intact.
+    plan = redact_plan(plan, report_text)
     references: dict[str, list[str]] = {}
     for index, case in enumerate(plan.cases, start):
         for name in dict.fromkeys(case.reference_repositories):
@@ -896,11 +904,13 @@ async def _test_case(
     rejected: RejectedData | None = None
     sources: list[str] = []
     fallback_reason = ""
+    simulated = False
     status, detail = "blocked", "Test data unavailable."
     try:
         for attempt in (1, 2):
             async with builds.prepare(codex, index, attempt, repeat, rejected) as prepared:
                 case = prepared.case
+                simulated = prepared.simulated
                 fallback_reason = prepared.fallback_reason
                 if prepared.source:
                     sources.append(prepared.source)
@@ -964,6 +974,7 @@ async def _test_case(
                 case_id=case_id,
                 status="not_run",
                 detail="Execution interrupted before the case could be confirmed.",
+                simulated=simulated,
                 observations=tuple(observations),
                 artifacts=tuple(artifacts),
             )
@@ -979,7 +990,8 @@ async def _test_case(
     return CaseResult(
         case_id=case_id,
         status=status,
-        detail=redact_diagnostic(detail, runtime.redactor),
+        detail=report_text(redact_diagnostic(detail, runtime.redactor)),
+        simulated=simulated,
         observations=tuple(observations),
         artifacts=tuple(artifacts),
     )

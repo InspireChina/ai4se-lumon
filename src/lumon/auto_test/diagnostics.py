@@ -31,8 +31,28 @@ _QUOTED_SECRET = re.compile(
     r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"""
 )
 _URL_QUERY = re.compile(r"(\b(?:https?|wss?)://[^\s?'\"<>#]+)[?#][^\s'\"<>]*", re.I)
+_FIXTURE_SLOT = re.compile(r"\{\{[ \t]*fixture[ \t]*\}\}?", re.I)
+_ID_SLOT = re.compile(rf"(?<=[=/]){_FIXTURE_SLOT.pattern}", re.I)
+_CJK_SLOT = re.compile(
+    rf"(?:(?<=[\u3400-\u9fff])[ \t]+)?{_FIXTURE_SLOT.pattern}(?:[ \t]+(?=[\u3400-\u9fff]))?",
+    re.I,
+)
 
 Redact = Callable[[str], str]
+
+
+def report_text(text: str) -> str:
+    """Describe unbound data in reports, including older templates missing a closing brace."""
+    if not _FIXTURE_SLOT.search(text):
+        return text
+    if _FIXTURE_SLOT.fullmatch(text.strip()):
+        return "Test data not assigned"
+    # Keep incomplete paths and key/value pairs recognisable without inventing an ID.
+    text = _ID_SLOT.sub("…", text)
+    if re.search(r"[\u3400-\u9fff]", text):
+        label = "测试数据" if re.search(r"[测试据资开验录确认问该态]", text) else "測試資料"
+        return _CJK_SLOT.sub(label, text)
+    return _FIXTURE_SLOT.sub("the test record", text)
 
 
 class TestRedactor:
@@ -125,7 +145,8 @@ class RunLog:
         return stat.S_ISREG(info.st_mode) and info.st_size > 0
 
     def read(self) -> str:
-        return redact_diagnostic(self._read().decode("utf-8", errors="replace"), self.redact)
+        text = self._read().decode("utf-8", errors="replace")
+        return report_text(redact_diagnostic(text, self.redact))
 
     def _read(self) -> bytes:
         try:
@@ -140,7 +161,7 @@ class RunLog:
             raise PreflightError("The Auto Test log is unavailable.") from exc
 
     def append(self, text: str) -> None:
-        safe = redact_diagnostic(text, self.redact).encode()
+        safe = report_text(redact_diagnostic(text, self.redact)).encode()
         contents = self._read() + safe
         if len(contents) > MAX_LOG_BYTES:
             marker = b"[Earlier output omitted]\n"

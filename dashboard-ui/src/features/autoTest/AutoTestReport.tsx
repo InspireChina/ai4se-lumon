@@ -1,6 +1,6 @@
 import {
   ChevronDown, ChevronRight, CircleAlert, CircleX, Download,
-  FileSpreadsheet, Image, ListFilter, Terminal, Video,
+  FileSpreadsheet, Image, ListFilter, LoaderCircle, Terminal, Video,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { dashboardApi } from "../../app/api";
@@ -9,7 +9,9 @@ import { useI18n } from "../../shared/i18n";
 import type { AutoTestCaseDetail, AutoTestRun, AutoTestRunDetail } from "../../shared/types";
 import { testTargetLabel } from "../settings/platformLabels";
 import { AutoTestCasePage, CaseStatus, caseTargets } from "./AutoTestCasePage";
-import { outcomes, type Copy } from "./autoTestLabels";
+import type { Copy } from "./autoTestLabels";
+import { caseState, caseStates, caseTitle, caseTotals, pathLabel, phaseLabel, type CaseState } from "./reportStatus";
+import { TestNotes } from "./TestNotes";
 import { EvidencePreview, type EvidenceFile } from "./EvidencePreview";
 
 export function AutoTestReport({ run, workspaceId, copy, date, duration, pending, busy, perform, caseId, onSelectCase }: {
@@ -19,7 +21,8 @@ export function AutoTestReport({ run, workspaceId, copy, date, duration, pending
   perform: (request: () => Promise<unknown>) => Promise<boolean>;
 }): React.JSX.Element {
   const [filter, setFilter] = useState("");
-  const returnTo = useRef<{ caseId: string; scrollY: number } | null>(null);
+  const [section, setSection] = useState<Section>();
+  const returnTo = useRef<{ origin: string; scrollY: number } | null>(null);
   const [preview, setPreview] = useState<EvidenceFile>();
   const [detail, setDetail] = useState<AutoTestRunDetail>();
   const [detailError, setDetailError] = useState<string>();
@@ -37,9 +40,10 @@ export function AutoTestReport({ run, workspaceId, copy, date, duration, pending
 
   const cases = detail?.cases ?? [];
   const targets = new Set(cases.flatMap(caseTargets));
-  const statuses = outcomes.filter(status => cases.some(item => item.status === status));
+  const totals = caseTotals(run, cases);
+  const statuses = caseStates.filter(state => totals[state]);
   const activeFilter = statuses.find(status => status === filter);
-  const visibleCases = cases.filter(item => !activeFilter || item.status === activeFilter);
+  const visibleCases = cases.filter(item => !activeFilter || caseState(run, item) === activeFilter);
   const selected = cases.find(item => item.case_id === caseId);
   const evidencePreview = preview && <EvidencePreview file={preview} copy={copy} onClose={() => setPreview(undefined)} />;
 
@@ -48,16 +52,16 @@ export function AutoTestReport({ run, workspaceId, copy, date, duration, pending
       if (!selected) onSelectCase();
       return;
     }
-    const origin = returnTo.current;
-    if (!origin) return;
+    const target = returnTo.current;
+    if (!target) return;
     returnTo.current = null;
-    if (window.scrollY !== origin.scrollY) window.scrollTo(0, origin.scrollY);
-    const row = document.getElementById(`auto-test-open-case-${origin.caseId}`);
+    if (window.scrollY !== target.scrollY) window.scrollTo(0, target.scrollY);
+    const row = document.getElementById(target.origin);
     (row ?? document.getElementById("auto-test-run-title"))?.focus();
   }, [caseId, selected, onSelectCase]);
 
-  function openCase(id: string): void {
-    returnTo.current = { caseId: id, scrollY: window.scrollY };
+  function openCase(id: string, origin: string): void {
+    returnTo.current = { origin, scrollY: window.scrollY };
     onSelectCase(id);
   }
 
@@ -69,7 +73,7 @@ export function AutoTestReport({ run, workspaceId, copy, date, duration, pending
     // A live result can change status while the user is reading it.
     const siblings = visibleCases.includes(selected) ? visibleCases : cases;
     return <>
-      <AutoTestCasePage item={selected} cases={siblings} detail={detail} copy={copy} onSelectCase={onSelectCase}
+      <AutoTestCasePage item={selected} cases={siblings} detail={detail} run={run} copy={copy} onSelectCase={onSelectCase}
         evidence={<EvidenceFiles files={files} copy={copy} fileBase={fileBase} onPreview={setPreview} />}>
         {detailError && <p role="alert">{detailError}</p>}
         <RunFeedback key={selected.case_id} run={run} workspaceId={workspaceId} copy={copy} item={selected} />
@@ -80,19 +84,21 @@ export function AutoTestReport({ run, workspaceId, copy, date, duration, pending
 
   return <div className="auto-test-report">
     <div className="auto-test-report-main">
-      <RunFeedback run={run} workspaceId={workspaceId} copy={copy} />
+      <RunFeedback run={run} workspaceId={workspaceId} copy={copy}
+        currentCase={cases.find(item => item.case_id === run.current_case_id)} onSelectCase={openCase} />
       {!!detail?.blocked_origins?.length && <section className="auto-test-diagnostics">
         <h2>{copy.blockedOrigins}</h2><ul>{detail.blocked_origins.map(origin => <li key={origin}>{origin}</li>)}</ul>
       </section>}
       {detailError && <p role="alert">{detailError}</p>}
       {!detail && !detailError && <p role="status" className="auto-test-notes">{copy.loading}</p>}
-      {detail && <ReportPanels detail={detail} copy={copy} cases={visibleCases} statuses={statuses}
+      {detail && <ReportPanels detail={detail} run={run} copy={copy} cases={visibleCases} statuses={statuses}
+        selected={section} setSelected={setSection}
         filter={activeFilter ?? ""} onFilter={setFilter} onSelectCase={openCase} />}
     </div>
     <aside className="auto-test-report-side" aria-labelledby="auto-test-summary-title">
       <section className="auto-test-summary">
         <h2 id="auto-test-summary-title">{copy.summary}</h2>
-        <OutcomeSummary copy={copy} counts={run.counts} cases={cases} />
+        <OutcomeSummary copy={copy} totals={totals} statuses={statuses} />
         <dl className="auto-test-run-timing">
           <div><dt>{copy.started}</dt>
             <dd><time dateTime={run.started_at}>{date.format(new Date(run.started_at))}</time></dd>
@@ -168,73 +174,79 @@ function EvidenceFiles({ files, copy, fileBase, onPreview }: {
   </section>;
 }
 
-function RunFeedback({ run, item, workspaceId, copy }: {
-  run: AutoTestRun; item?: AutoTestCaseDetail; workspaceId: string; copy: Copy;
+type OpenCase = (id: string, origin: string) => void;
+
+function RunFeedback({ run, item, currentCase, onSelectCase, workspaceId, copy }: {
+  run: AutoTestRun; item?: AutoTestCaseDetail; currentCase?: AutoTestCaseDetail; onSelectCase?: OpenCase;
+  workspaceId: string; copy: Copy;
 }): React.JSX.Element | null {
+  const current = run.status === "running" && (!item || run.current_case_id === item.case_id);
+  const showStep = current && run.phase === "testing" && !!run.current_step && !!run.total_steps;
   // A run can contain several different blockers. Only show the selected case's own finding.
-  const message = item ? item.detail : run.detail;
+  const message = item?.detail === "Awaiting execution." ? "" : (item ?? run).detail;
   const status = item?.status ?? run.status;
-  const current = run.current_case_id && (!item || run.current_case_id === item.case_id);
   const showLog = run.has_log && (!item || current || status === "blocked" || status === "failed");
-  const Alert = status === "failed" ? CircleX : CircleAlert;
   if (!message && !current && !showLog) return null;
-  return <div className={`auto-test-feedback is-${status}`}>
+
+  const phase = run.stopping ? copy.stopping : phaseLabel(run, copy) || copy.running;
+  return <div className={`auto-test-feedback is-${current ? "running" : status}`}>
     {(message || current) && <div className="auto-test-message">
-      {(status === "blocked" || status === "failed") && <Alert size={18} aria-hidden="true" />}
+      {current && <LoaderCircle className={run.stopping ? "" : "spin"} size={18} aria-hidden="true" />}
+      {status === "blocked" && <CircleAlert size={18} aria-hidden="true" />}
+      {status === "failed" && <CircleX size={18} aria-hidden="true" />}
       <div>
-        {message && <RunMessage message={message} />}
-        {current && <p className="auto-test-current-case">
-          {run.current_case_id}{run.current_step && run.total_steps ? ` · ${copy.step} ${run.current_step}/${run.total_steps}` : ""}
-        </p>}
+        {current && <div role="status" className="auto-test-now">
+          <strong>{phase}</strong>
+          {run.current_case_id && !item && !currentCase && <span>{run.current_case_id}</span>}
+          {showStep && <span>{copy.step} {run.current_step}/{run.total_steps}</span>}
+        </div>}
+        {current && currentCase && onSelectCase && <button type="button" className="auto-test-current-case"
+          id="auto-test-current-case" onClick={event => onSelectCase(currentCase.case_id, event.currentTarget.id)}>
+          <span>{currentCase.case_id}</span>{caseTitle(currentCase)}<ChevronRight size={15} aria-hidden="true" />
+        </button>}
+        {message && <RunMessage message={message} blocked={status === "blocked"}
+          mockReview={item?.simulated && status === "review"} copy={copy} />}
       </div>
     </div>}
     {showLog && <RunLog workspaceId={workspaceId} runId={run.run_id} active={run.status === "running"} copy={copy} />}
   </div>;
 }
 
-function RunMessage({ message }: { message: string }): React.JSX.Element {
+function RunMessage({ message, blocked, mockReview, copy }: {
+  message: string; blocked: boolean; mockReview?: boolean; copy: Copy;
+}): React.JSX.Element {
+  const dataBlocked = blocked && /^(?:TC-\d+:\s*)?Test data unavailable(?: for |\.|$)/.test(message);
+  if (dataBlocked || mockReview) {
+    return <>
+      <strong>{mockReview ? copy.mockScope : copy.dataBlocked}</strong>
+      {dataBlocked && <p>{copy.dataAction}</p>}
+      <details>
+        <summary>{copy.diagnostic}<ChevronDown size={14} aria-hidden="true" /></summary>
+        <pre>{message}</pre>
+      </details>
+    </>;
+  }
   const [headline, ...lines] = message.trim().split("\n");
-  if (!lines.length) return <span>{headline}</span>;
+  if (!lines.length && headline.length <= 180) return <span>{headline}</span>;
   return <details>
-    <summary>{headline}<ChevronDown size={15} aria-hidden="true" /></summary>
-    <pre>{lines.join("\n")}</pre>
+    <summary><span>{headline}</span><ChevronDown size={15} aria-hidden="true" /></summary>
+    {lines.length > 0 && <pre>{lines.join("\n")}</pre>}
   </details>;
 }
 
-function OutcomeSummary({ counts, cases, copy }: {
-  counts: AutoTestRun["counts"]; cases: AutoTestCaseDetail[]; copy: Copy;
+function OutcomeSummary({ totals, statuses, copy }: {
+  totals: Partial<Record<CaseState, number>>; statuses: CaseState[]; copy: Copy;
 }): React.JSX.Element | null {
-  // Planned cases can arrive before the first result is recorded.
-  const totals: AutoTestRun["counts"] = cases.length ? {} : counts;
-  for (const item of cases) totals[item.status] = (totals[item.status] ?? 0) + 1;
-  const total = outcomes.reduce((sum, name) => sum + (totals[name] ?? 0), 0);
-  if (!total) return null;
-
-  // Use one arc per case for small runs and one per outcome for larger suites.
-  const arcs: { name: AutoTestCaseDetail["status"]; start: number; length: number }[] = [];
-  let start = 0;
-  for (const name of outcomes) {
-    const count = totals[name] ?? 0;
-    if (!count) continue;
-    const length = total <= 20 ? 1 : count;
-    for (let i = 0; i < count; i += length) {
-      arcs.push({ name, start, length });
-      start += length;
-    }
-  }
-  const gap = arcs.length === 1 ? 0 : Math.min(total * 0.009, 0.1);
+  if (!statuses.length) return null;
+  const total = statuses.reduce((sum, state) => sum + (totals[state] ?? 0), 0);
   return <div className="auto-test-outcomes">
-    <div className="auto-test-ring">
-      <svg viewBox="0 0 100 100" aria-hidden="true">
-        {arcs.map(arc => <circle key={arc.start} className={`is-${arc.name}`}
-          cx="50" cy="50" r="44" fill="none" strokeWidth="9" pathLength={total}
-          strokeDasharray={`${arc.length - gap} ${total - arc.length + gap}`} strokeDashoffset={-arc.start - gap / 2} />)}
-      </svg>
-      <strong>{total}</strong>{copy.total}
-    </div>
+    <div className="auto-test-case-total">{copy.total}<strong>{total}</strong></div>
+    {statuses.length > 1 && <div className="auto-test-distribution" aria-hidden="true">
+      {statuses.map(name => <span key={name} className={`is-${name}`} style={{ flex: totals[name] }} />)}
+    </div>}
     <dl>
-      {outcomes.filter(name => name !== "not_run" || totals.not_run).map(name => (
-        <div key={name} className={`is-${name}`}><dt>{copy[name]}</dt><dd>{totals[name] ?? 0}</dd></div>
+      {statuses.map(name => (
+        <div key={name} className={`is-${name}`}><dt>{copy[name]}</dt><dd>{totals[name]}</dd></div>
       ))}
     </dl>
   </div>;
@@ -243,11 +255,11 @@ function OutcomeSummary({ counts, cases, copy }: {
 const sections = ["cases", "criteria", "gaps"] as const;
 type Section = (typeof sections)[number];
 
-function ReportPanels({ detail, copy, cases, statuses, filter, onFilter, onSelectCase }: {
-  detail: AutoTestRunDetail; copy: Copy; cases: AutoTestCaseDetail[]; statuses: AutoTestCaseDetail["status"][];
-  filter: string; onFilter: (status: string) => void; onSelectCase: (id: string) => void;
+function ReportPanels({ detail, run, copy, cases, statuses, filter, onFilter, onSelectCase, selected, setSelected }: {
+  detail: AutoTestRunDetail; run: AutoTestRun; copy: Copy; cases: AutoTestCaseDetail[]; statuses: CaseState[];
+  filter: string; onFilter: (status: string) => void; onSelectCase: OpenCase;
+  selected?: Section; setSelected: (section: Section) => void;
 }): React.JSX.Element | null {
-  const [selected, setSelected] = useState<Section>();
   const tabs = useRef<HTMLDivElement>(null);
   const available = sections.filter(name => detail[name].length > 0);
   if (!available.length) return null;
@@ -295,27 +307,40 @@ function ReportPanels({ detail, copy, cases, statuses, filter, onFilter, onSelec
       {name === "cases" && <div className="auto-test-cases">
         {cases.map(item => (
           <button type="button" className="auto-test-case" id={`auto-test-open-case-${item.case_id}`}
-            key={item.case_id} onClick={() => onSelectCase(item.case_id)}>
+            key={item.case_id} onClick={event => onSelectCase(item.case_id, event.currentTarget.id)}>
             <span className="auto-test-case-title">
-              <strong>{item.title}</strong>
+              <strong>{caseTitle(item)}</strong>
               <span className="auto-test-case-meta">
-                {[item.case_id, item.path, ...item.ac_refs].filter(Boolean).map((label, index) =>
+                {[item.case_id, pathLabel(item.path, copy), ...item.ac_refs].filter(Boolean).map((label, index) =>
                   <span key={index}>{label}</span>)}
               </span>
             </span>
-            <CaseStatus status={item.status} copy={copy} />
+            <CaseStatus run={run} item={item} copy={copy} />
             <ChevronRight size={16} aria-hidden="true" />
           </button>
         ))}
       </div>}
       {name === "criteria" && <dl className="auto-test-criteria">
-        {detail.criteria.map(criterion => <div key={criterion.id}>
-          <dt>{criterion.id}</dt><dd>{criterion.quote}{criterion.gap && <p>{criterion.gap}</p>}</dd>
-        </div>)}
+        {detail.criteria.map((criterion, index) => {
+          const linked = detail.cases.filter(item => item.ac_refs.includes(criterion.id));
+          return <div key={criterion.id}>
+            <dt>{criterion.id}</dt>
+            <dd>
+              <strong>{criterion.quote}</strong>
+              {criterion.gap && <p><span>{copy.needsCheck}</span> {criterion.gap}</p>}
+              {linked.length ? <div className="auto-test-linked-cases">
+                {linked.map(item => <button key={item.case_id} type="button" title={caseTitle(item)}
+                  id={`auto-test-criterion-${index}-${item.case_id}`}
+                  onClick={event => onSelectCase(item.case_id, event.currentTarget.id)}>
+                  {item.case_id}<CaseStatus run={run} item={item} copy={copy} />
+                  <ChevronRight size={14} aria-hidden="true" />
+                </button>)}
+              </div> : <p>{copy.noLinkedCases}</p>}
+            </dd>
+          </div>;
+        })}
       </dl>}
-      {name === "gaps" && <ol className="auto-test-gaps">
-        {detail.gaps.map((gap, index) => <li key={index}>{gap}</li>)}
-      </ol>}
+      {name === "gaps" && <TestNotes detail={detail} copy={copy} />}
     </div>)}
   </section>;
 }

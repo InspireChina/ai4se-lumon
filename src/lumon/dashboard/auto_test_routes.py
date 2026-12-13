@@ -28,7 +28,7 @@ from lumon.auto_test.config import (
     TestEnvironment,
     jira_status_matches,
 )
-from lumon.auto_test.diagnostics import TestRedactor
+from lumon.auto_test.diagnostics import TestRedactor, report_text
 from lumon.auto_test.jira_columns import JiraColumn, jira_columns
 from lumon.auto_test.model import (
     ISSUE_PATTERN,
@@ -46,6 +46,7 @@ from lumon.auto_test.model import (
     Step,
     TestRun,
 )
+from lumon.auto_test.planning import redact_plan
 from lumon.auto_test.platforms import platform_profiles
 from lumon.auto_test.scheduler import AutoTestScheduler
 from lumon.auto_test.service import AutoTestService
@@ -130,6 +131,7 @@ class RunCaseDetail(Record):
     expected: str
     capability_checks: tuple[str, ...]
     status: CaseStatus
+    simulated: bool
     detail: str
     observations: tuple[Observation, ...]
     artifacts: tuple[Artifact, ...]
@@ -388,14 +390,22 @@ def add_auto_test_routes(
         run = store.load(run_id)
         if run.workspace_id != workspace_id:
             raise PreflightError("This Auto Test run belongs to a different Workspace.")
+        # Legacy receipts can contain unbound inputs. Do not rewrite archived evidence.
+        plan = redact_plan(run.plan, report_text) if run.plan else None
         cases: list[RunCaseDetail] = []
-        if run.plan is not None:
+        if plan is not None:
             results = {result.case_id: result for result in run.results}
-            for index, case in enumerate(run.plan.cases, 1):
+            for index, case in enumerate(plan.cases, 1):
                 case_id = f"TC-{index:03d}"
                 result = results.get(
                     case_id, CaseResult(case_id=case_id, status="not_run", detail="")
                 )
+                simulated = result.simulated
+                if simulated is None:
+                    # Older receipts recorded mock verdicts only in the runner's message.
+                    simulated = (
+                        result.status == "review" and "Simulated data · UI only." in result.detail
+                    )
                 cases.append(
                     RunCaseDetail(
                         case_id=case_id,
@@ -411,8 +421,17 @@ def add_auto_test_routes(
                         expected=case.expected,
                         capability_checks=case.capability_checks,
                         status=result.status,
-                        detail=result.detail,
-                        observations=result.observations,
+                        simulated=simulated,
+                        detail=report_text(result.detail),
+                        observations=tuple(
+                            item.model_copy(
+                                update={
+                                    "expected": report_text(item.expected),
+                                    "actual": report_text(item.actual),
+                                }
+                            )
+                            for item in result.observations
+                        ),
                         artifacts=result.artifacts,
                     )
                 )
@@ -425,8 +444,8 @@ def add_auto_test_routes(
             pilot=run.pilot,
             revisions=run.revisions,
             builds=run.builds,
-            gaps=run.plan.gaps if run.plan else (),
-            criteria=run.plan.criteria if run.plan else (),
+            gaps=plan.gaps if plan else (),
+            criteria=plan.criteria if plan else (),
             cases=tuple(cases),
             blocked_origins=run.blocked_origins,
         )
@@ -584,7 +603,7 @@ def _summary(run: TestRun, stopping: bool, *, attempt_count: int = 1) -> RunSumm
         finished_at=run.finished_at,
         status=run.status,
         phase=run.phase,
-        detail=run.detail,
+        detail=report_text(run.detail),
         counts=counts,
         artifacts=run.artifacts,
         jira=run.jira,

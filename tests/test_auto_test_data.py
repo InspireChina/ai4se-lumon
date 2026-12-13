@@ -11,12 +11,13 @@ from pathlib import Path
 from threading import Thread
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
+from zipfile import ZipFile
 
 import pytest
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 from playwright.sync_api import sync_playwright
 
-from lumon.auto_test import service
+from lumon.auto_test import preparation, service
 from lumon.auto_test.capability_checks import compare_capabilities
 from lumon.auto_test.codex_runner import (
     AutoTestTool,
@@ -34,7 +35,8 @@ from lumon.auto_test.config import (
 from lumon.auto_test.diagnostics import TestRedactor as Redactor
 from lumon.auto_test.drivers import WebScreen, browser_tool
 from lumon.auto_test.fixtures import CleanupError, available_fixtures, run_fixture
-from lumon.auto_test.jira import JiraIssue
+from lumon.auto_test.ios_preview import IosPreview
+from lumon.auto_test.jira import JiraIssue, comment_body
 from lumon.auto_test.model import (
     AcceptanceCriterion,
     Case,
@@ -47,10 +49,11 @@ from lumon.auto_test.model import (
     MockData,
     Observation,
     PortalData,
+    ScreenData,
     Step,
 )
 from lumon.auto_test.model import TestRun as Receipt
-from lumon.auto_test.planning import CasePlanner, PlannedTest, validate_plan
+from lumon.auto_test.planning import CasePlanner, PlannedTest, validate_follow_up, validate_plan
 from lumon.auto_test.preparation import DataSession
 from lumon.auto_test.runtime import SelectedEnvironment
 from lumon.auto_test.runtime import TestRuntime as Runtime
@@ -183,6 +186,31 @@ def test_unresolved_data_blocks_before_build(
     assert _GOAL in run.results[0].detail
     assert "lookup:" in run.results[0].detail and "fixture:" in run.results[0].detail
     assert "No approved preparation" in run.results[1].detail
+
+
+def test_unbound_record_stays_out_of_receipts_and_publication(tmp_path: Path) -> None:
+    runner = Mock(spec=CodexTestRunner, available_mcp_servers=AsyncMock(return_value=()))
+    prep = DataPreparation(requirement="Find {{fixture}} for this survey", options=(_LOOKUP,))
+    case = _case().model_copy(update={"preparation": prep, "expected": "Show {{fixture} expired"})
+    plan = _plan(case).model_copy(update={"gaps": ("缺少 {{fixture}} 的狀態證據",)})
+    run = asyncio.run(_execute(tmp_path, _settings(), runner, plan=plan))
+    assert run.results[0].status == "blocked"
+    assert run.plan and run.plan.cases[0].steps[0].action == "Open survey/…"
+    assert run.plan.cases[0].test_data == "survey=…"
+    assert run.plan.cases[0].expected == "Show the test record expired"
+    assert "{{fixture" not in run.model_dump_json()
+    assert "Test data unavailable." in run.detail and "lookup:" in run.detail
+    assert "{{fixture" not in RunStore(tmp_path).log(run.run_id).path.read_text()
+    assert case.steps[0].action == "Open survey/{{fixture}}"
+
+    # Direct exports of a historic receipt must be clean even when its stored text is not.
+    legacy = run.model_copy(update={"plan": plan, "detail": "No record for {{fixture}}"})
+    assert "{{fixture" not in comment_body(legacy, "Acceptance")
+    workbook = export_workbook(legacy, tmp_path)
+    with ZipFile(tmp_path / workbook.filename) as book:
+        cells = book.read("xl/sharedStrings.xml").decode()
+    assert "{{fixture" not in cells
+    assert "expired" in cells and "狀態證據" in cells
 
 
 @pytest.mark.parametrize("confirmed", [True, False])
@@ -459,6 +487,49 @@ def test_planner_requires_a_binding_for_external_state() -> None:
     )
     with pytest.raises(PreflightError, match="fixture"):
         validate_plan(_plan(example), issue)
+
+
+@pytest.mark.parametrize("conflict", ["lookup-id", "capability", "deployment"])
+def test_planner_corrects_conflicting_routes_before_execution(
+    tmp_path: Path, conflict: str
+) -> None:
+    lookup = LookupData(kind="lookup", server=None, capability_id="survey-db")
+    real = _case(lookup).model_copy(update={"capability_checks": ("No submitted answers",)})
+    ui = _case(_MOCK).model_copy(
+        update={
+            "title": "Expiry message only",
+            "preparation": DataPreparation(
+                requirement="Expired", options=(_MOCK,), fallback_reason="No eligible record"
+            ),
+        }
+    )
+    if conflict == "lookup-id":
+        mixed = real.model_copy(update={"capability_checks": ("survey-db",)})
+    elif conflict == "capability":
+        mixed = _case(lookup, _MOCK).model_copy(
+            update={"capability_checks": real.capability_checks}
+        )
+    else:
+        mixed = _case(lookup, _MOCK).model_copy(update={"backend_repositories": ("service",)})
+
+    def draft(*cases: Case) -> str:
+        return PlannedTest(plan=_plan(*cases)).model_dump_json()
+
+    turn = AsyncMock(side_effect=[draft(mixed), draft(real, ui)])
+    runner = Mock(spec=CodexTestRunner, turn=turn, available_mcp_servers=AsyncMock(return_value=()))
+    planned = asyncio.run(
+        CasePlanner(runner).generate(
+            tmp_path,
+            _settings(),
+            JiraIssue("QA-1", "QA", "Expired"),
+            Mock(spec=Sources, registered=Mock(return_value=())),
+        )
+    )
+    assert planned.plan.cases == (real, ui)
+    assert "One case binds one record" in turn.await_args_list[0].kwargs["instructions"]
+    assert "Validation error" in turn.await_args_list[1].args[0]
+    assert "separate cases" in turn.await_args_list[1].args[0]
+    validate_plan(_plan(_case(lookup, _MOCK)), JiraIssue("QA-1", "QA", "Expired"))
 
 
 @pytest.mark.parametrize("path", ["/auth/login", "/api/../profile", "//outside.example", "/api/*"])
@@ -986,6 +1057,156 @@ def test_review_extends_same_story_without_replaying_initial_cases(
     assert "Existing entry" in str(
         read_workbook_preview(tmp_path / export_workbook(run, tmp_path).filename)[0].rows
     )
+
+
+def _ios_cases() -> tuple[Case, Case]:
+    real = _case(_LOOKUP).model_copy(
+        update={
+            "primary_platform": "ios",
+            "ios_login_account": "QA-1-1-1",
+            "steps": (
+                Step(platform="ios", target="App", action="Find {{fixture}} in the account"),
+            ),
+            "checks": (),
+            "capability_checks": ("Verify the record belongs to the account",),
+        }
+    )
+    screen = ScreenData(
+        kind="ios_screen",
+        target="App",
+        reference="local-42",
+        screen="screens/Survey.tsx",
+        params='{"id":"{{fixture}}"}',
+        api_module="api/surveys.ts",
+        query="readSurvey",
+        response='{"state":"EXPIRED"}',
+        status=200,
+    )
+    ui = real.model_copy(
+        update={
+            "title": "Expiry message only",
+            "steps": (Step(platform="ios", target="App", action="Preview {{fixture}}"),),
+            "ios_login_account": None,
+            "capability_checks": (),
+            "preparation": DataPreparation(
+                requirement="Expired", options=(screen,), fallback_reason="No eligible QA record"
+            ),
+        }
+    )
+    return real, ui
+
+
+def test_reconsider_keeps_offline_and_real_data_separate(tmp_path: Path) -> None:
+    real, ui = _ios_cases()
+    assert ui.preparation
+    screen = ui.preparation.options[0].model_copy(update={"reference": "local-43"})
+    reply = json.dumps({"options": [_LOOKUP.model_dump(), screen.model_dump()]})
+    runner = CodexTestRunner(CodexTool(binary="fixture"))
+
+    async def exercise() -> None:
+        async with story_session(runner, tmp_path, Redactor()) as agent:
+            agent.thread = Mock(
+                spec=CodexTestSession, turn=AsyncMock(return_value=reply), close=AsyncMock()
+            )
+            assert await agent.reconsider(real, ["Wrong record"], correcting=True) == (_LOOKUP,)
+            assert await agent.reconsider(ui, ["Missing screen"], correcting=False) == (screen,)
+
+    asyncio.run(exercise())
+
+
+def test_blocked_login_can_add_independent_ios_preview_without_clearing_blocker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real, ui = _ios_cases()
+    settings = AutoTestSettings(
+        platforms=(
+            PlatformProfile(
+                platform="ios",
+                name="App",
+                repository="app",
+                environments=(
+                    PlatformEnvironment(name="DEV", kind="development", build_command="build"),
+                ),
+            ),
+        )
+    )
+    for name in ("screens", "api"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "package.json").write_text("{}")
+    (tmp_path / "screens/Survey.tsx").write_text("export default function Survey() {}")
+    (tmp_path / "api/surveys.ts").write_text("export async function readSurvey() {}")
+    monkeypatch.setattr(Sources, "pin", AsyncMock(return_value=Mock(path=tmp_path)))
+    monkeypatch.setattr(
+        preparation, "lookup_reference", AsyncMock(side_effect=PreflightError("No record"))
+    )
+    preview = IosPreview(tmp_path / "bundle", "{}", False)
+    monkeypatch.setattr(preparation, "ios_preview", AsyncMock(return_value=preview))
+    monkeypatch.setattr(Runtime, "build", AsyncMock(return_value="test build"))
+    attempt = AsyncMock(return_value=())
+    monkeypatch.setattr(service, "_attempt", attempt)
+    runner = CodexTestRunner(CodexTool(binary="fixture"))
+    replies = AsyncMock(
+        side_effect=[
+            '{"options":[]}',
+            '{"gaps":["Account not verified"],"follow_up":"AC-1 UI only"}',
+            json.dumps({"case": ui.model_dump()}),
+            '{"gaps":[]}',
+        ]
+    )
+
+    async def exercise() -> Receipt:
+        async with story_session(runner, tmp_path, Redactor()) as agent:
+            agent.thread = Mock(
+                spec=CodexTestSession, commands=CommandEvidence(), turn=replies, close=AsyncMock()
+            )
+            return await _execute(tmp_path, settings, runner, real)
+
+    run = asyncio.run(exercise())
+    assert run.has_blockers and [r.status for r in run.results] == ["blocked", "review"]
+    assert [r.simulated for r in run.results] == [False, True]
+    assert run.plan and "Account not verified" in run.plan.gaps
+    assert run.plan.cases[0].capability_checks == real.capability_checks
+    assert run.plan.cases[1].test_data == "survey=local-42"
+    assert "UI only" in run.results[1].detail
+    attempt.assert_awaited_once()
+    assert attempt.await_args_list[0].args[-1] is preview
+    assert "ios_screen without login" in replies.await_args_list[2].args[0]
+
+
+@pytest.mark.parametrize(
+    "unsafe", ["mixed", "mutation", "login", "other-app", "assertion", "guest-after-preview"]
+)
+def test_guest_exception_only_applies_to_read_only_offline_screens(
+    tmp_path: Path,
+    unsafe: str,
+) -> None:
+    real, ui = _ios_cases()
+    original = _plan(real)
+    prep = ui.preparation
+    assert prep and isinstance(screen := prep.options[0], ScreenData)
+    if unsafe == "mixed":
+        ui = ui.model_copy(
+            update={"preparation": prep.model_copy(update={"options": (screen, _LOOKUP)})}
+        )
+    elif unsafe == "mutation":
+        write = screen.model_copy(update={"mutation": "submit", "after": "{}"})
+        ui = ui.model_copy(update={"preparation": prep.model_copy(update={"options": (write,)})})
+    elif unsafe == "login":
+        ui = ui.model_copy(update={"ios_login_account": "QA-1-1-2"})
+    elif unsafe == "other-app":
+        ui = ui.model_copy(update={"steps": (ui.steps[0].model_copy(update={"target": "Other"}),)})
+    elif unsafe == "guest-after-preview":
+        original = _plan(real, ui)
+        ui = ui.model_copy(
+            update={"title": "Open real guest survey", "preparation": real.preparation}
+        )
+    else:
+        ui = ui.model_copy(update={"capability_checks": ("Account is verified",)})
+    with pytest.raises(PreflightError, match="existing targets and roles"):
+        asyncio.run(
+            validate_follow_up(ui, original, Sources(tmp_path, "run"), _settings(), Redactor())
+        )
 
 
 @pytest.mark.parametrize(

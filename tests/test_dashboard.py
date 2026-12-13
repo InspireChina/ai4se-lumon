@@ -17,7 +17,7 @@ from lumon.agents.agent.config import AgentConfig, AgentConfigStore
 from lumon.agents.agent.model import AgentRunResult, InboundMessage, Message
 from lumon.agents.agent.session_store import AgentSessionStore
 from lumon.auto_test.config import PlatformEnvironment, PlatformProfile
-from lumon.auto_test.model import PreflightCheck, PreflightReport
+from lumon.auto_test.model import Case, CasePlan, CaseResult, PreflightCheck, PreflightReport, Step
 from lumon.auto_test.model import TestRun as AutoTestReceipt
 from lumon.auto_test.service import AutoTestService
 from lumon.dashboard.routes import create_app
@@ -2281,6 +2281,42 @@ def test_auto_test_detail_and_log_support_old_receipts_and_block_unsafe_paths(
     ] * 3
     assert not legacy.json()["has_log"] and not legacy.json()["blocked_origins"]
     assert client.get(path + "/log").text == ""
+
+    case = Case(
+        title="Expired survey",
+        ac_refs=("AC-1",),
+        primary_platform="ios",
+        path="Sad",
+        preconditions="確認 {{fixture}} 的資格",
+        test_data="{{fixture}}",
+        steps=(Step(platform="ios", action="打开 {{fixture} 的入口"),),
+        expected="Open {{fixture}}",
+        backend_repositories=(),
+    )
+    reason = "Test data unavailable for {{fixture}}. Lookup failed."
+    original = run.model_copy(
+        update={
+            "detail": reason,
+            "plan": CasePlan(criteria=(), cases=(case, case), gaps=("Missing {{fixture}}",)),
+            "results": (
+                CaseResult(case_id="TC-001", status="blocked", detail=reason),
+                CaseResult(
+                    case_id="TC-002",
+                    status="review",
+                    detail="Test data · isolated iOS API. Simulated data · UI only. Expired",
+                ),
+            ),
+        }
+    )
+    store.save(original)
+    log = store.directory(run.run_id) / "run.log"
+    log.write_text(reason)
+    detail = client.get(path)
+    assert detail.status_code == 200 and "{{fixture" not in detail.text
+    assert "確認測試資料的資格" in detail.text and "打开测试数据的入口" in detail.text
+    assert [item["simulated"] for item in detail.json()["cases"]] == [False, True]
+    assert "{{fixture" not in client.get(path + "/log").text
+    assert store.load(run.run_id) == original and log.read_text() == reason
     store.save(
         run.model_copy(
             update={
@@ -2291,7 +2327,6 @@ def test_auto_test_detail_and_log_support_old_receipts_and_block_unsafe_paths(
             }
         )
     )
-    log = store.directory(run.run_id) / "run.log"
     monkeypatch.setenv("LUMON_QA_LOG_USER", "fixture-login-value")
     build_command = "xcodebuild -scheme Fixture -sdk iphonesimulator"
     settings = service.settings_store.load(workspace_id)

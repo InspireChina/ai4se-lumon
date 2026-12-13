@@ -5,6 +5,8 @@ import { dashboardApi } from "../../app/api";
 import { I18nProvider } from "../../shared/i18n";
 import type { AutoTestCaseDetail, AutoTestRun, AutoTestRunDetail } from "../../shared/types";
 import { AutoTestPage } from "./AutoTestPage";
+import { AutoTestReport } from "./AutoTestReport";
+import { messages } from "./autoTestLabels";
 
 it("preserves the filter across tabs and only navigates between matching test cases", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -49,7 +51,7 @@ it("preserves the filter across tabs and only navigates between matching test ca
   try {
     await act(async () => root.render(<I18nProvider><AutoTestPage workspaceId="ws" onSettings={vi.fn()} onError={vi.fn()} /></I18nProvider>));
     await act(async () => mount.querySelector<HTMLButtonElement>(".auto-test-open")!.click());
-    const tabs = mount.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+    let tabs = mount.querySelectorAll<HTMLButtonElement>('[role="tab"]');
     const panel = () => mount.querySelector('[role="tabpanel"]:not([hidden])')!;
     const filter = mount.querySelector<HTMLSelectElement>('select[aria-label="Filter cases by status"]')!;
     expect(tabs).toHaveLength(3);
@@ -61,10 +63,18 @@ it("preserves the filter across tabs and only navigates between matching test ca
     });
     expect(panel().textContent).toContain("TC-2");
     expect(panel().textContent).not.toContain("TC-1");
-    expect(mount.querySelector(".auto-test-ring strong")?.textContent).toBe("3");
+    expect(mount.querySelector(".auto-test-case-total strong")?.textContent).toBe("3");
     await act(async () => tabs[1].click());
     expect(panel().textContent).toContain("Check duplicates");
     expect(filter.isConnected).toBe(false);
+    const linked = () => panel().querySelector<HTMLButtonElement>(".auto-test-linked-cases button")!;
+    expect(linked().textContent).toContain("TC-1");
+    await act(async () => linked().click());
+    expect(mount.querySelector("#auto-test-case-title")?.textContent).toBe("Submit");
+    await act(async () => mount.querySelector<HTMLButtonElement>(".auto-test-case-view .auto-test-back")!.click());
+    expect(document.activeElement).toBe(linked());
+    tabs = mount.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+    expect(tabs[1].getAttribute("aria-selected")).toBe("true");
     await act(async () => { tabs[1].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })); });
     expect(document.activeElement).toBe(tabs[2]);
     expect(tabs[2].getAttribute("aria-selected")).toBe("true");
@@ -109,6 +119,93 @@ it("preserves the filter across tabs and only navigates between matching test ca
     await act(async () => root.unmount());
     mount.remove();
     localStorage.removeItem("lumon.locale");
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("distinguishes data setup, queued and unexecuted cases and keeps the original blocker available", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const item: AutoTestCaseDetail = {
+    case_id: "TC-001", title: "Expired survey", path: "Sad", primary_platform: "ios", platforms: ["ios"],
+    ac_refs: ["AC-1"], preconditions: "", test_data: "", expected: "Closed", observations: [], steps: [],
+    status: "not_run", detail: "Awaiting execution.", artifacts: [],
+  };
+  const live: AutoTestRunDetail = {
+    run_id: "live", issue_key: "QA-1", issue_title: "Survey", jira_site: "example.test",
+    started_at: "2026-01-01T00:00:00Z", finished_at: null, status: "running", phase: "preparing",
+    current_case_id: item.case_id, total_steps: 2, counts: { not_run: 2 }, detail: "",
+    attempt_count: 1, stopping: false, publishable: false, artifacts: [], model_name: "", pilot: false,
+    jira: { status: "pending", detail: "", comment_id: null }, revisions: [], builds: {},
+    cases: [item, { ...item, case_id: "TC-002", title: "Open survey" }],
+    criteria: [{ id: "AC-1", quote: "Show an expiry notice", gap: null }],
+    gaps: ["No stable locator", "Source reference only. Deployment revision not verified for app (TC-001)"],
+  };
+  const reason = "TC-001: Test data unavailable. No eligible survey.";
+  const blocked: AutoTestRunDetail = {
+    ...live, status: "blocked", phase: "finished", current_case_id: null, detail: reason,
+    cases: [{ ...item, status: "blocked", detail: reason }, live.cases[1]], counts: { blocked: 1, not_run: 1 },
+    gaps: [...live.gaps, "AC-1：Still unverified."],
+  };
+  const fetch = vi.spyOn(dashboardApi, "autoTestRun");
+  const mount = document.createElement("div");
+  document.body.append(mount);
+  const root = createRoot(mount);
+  const open = vi.fn();
+  async function render(run: AutoTestRunDetail, caseId?: string) {
+    fetch.mockResolvedValue(run);
+    await act(async () => root.render(<I18nProvider><AutoTestReport run={run} workspaceId="ws" copy={messages["zh-TW"]}
+      duration="1m" date={new Intl.DateTimeFormat("zh-TW")} pending={false} busy={false} perform={vi.fn()}
+      caseId={caseId} onSelectCase={open} /></I18nProvider>));
+  }
+  try {
+    await render(live);
+    const current = mount.querySelector<HTMLButtonElement>("#auto-test-current-case")!;
+    expect(current.textContent).toContain("Expired survey");
+    expect(mount.querySelector(".auto-test-now")?.textContent).toContain("正在準備測試資料");
+    expect(mount.querySelector(".auto-test-cases")?.textContent).toContain("異常流程");
+    expect(mount.querySelector(".auto-test-outcomes")?.textContent).toContain("準備中1等待執行1");
+    expect(mount.querySelector(".auto-test-outcomes")?.textContent).not.toContain("未執行");
+    await act(async () => current.click());
+    expect(open).toHaveBeenCalledWith("TC-001");
+    await render({ ...live, phase: "testing", current_step: 1 });
+    expect(mount.querySelector(".auto-test-now")?.textContent).toContain("步驟 1/2");
+    await act(async () => mount.querySelector<HTMLButtonElement>("#auto-test-tab-gaps")!.click());
+    expect(mount.querySelector(".auto-test-notes-intro")?.textContent).toContain("測試仍在進行");
+    await render(blocked);
+    expect(mount.querySelector(".auto-test-now")).toBeNull();
+    expect(mount.querySelector(".auto-test-message strong")?.textContent).toBe("尚未取得可用的測試資料");
+    expect(mount.querySelector(".auto-test-message details")?.hasAttribute("open")).toBe(false);
+    expect(mount.querySelector(".auto-test-message pre")?.textContent).toBe(reason);
+    expect(mount.querySelector(".auto-test-outcomes")?.textContent).toContain("阻塞1未執行1");
+    expect(mount.querySelector(".auto-test-notes-list ul:not([hidden])")?.textContent).toBe("AC-1：Still unverified.");
+    const toggle = mount.querySelector<HTMLButtonElement>(".auto-test-notes-intro button")!;
+    await act(async () => toggle.click());
+    expect(mount.querySelectorAll(".auto-test-notes-list ul:not([hidden])")).toHaveLength(3);
+    expect(mount.querySelector("#auto-test-notes-sourceNotes")?.textContent).toContain("app (TC-001) · 尚未核對部署版本");
+    await act(async () => toggle.click());
+    expect(mount.querySelectorAll(".auto-test-notes-list ul:not([hidden])")).toHaveLength(0);
+    const review: AutoTestRunDetail = {
+      ...blocked, counts: { blocked: 1, review: 2 },
+      cases: [
+        blocked.cases[0],
+        { ...live.cases[1], title: "TC-002 Open survey", status: "review", simulated: true, detail: "Isolated screen" },
+        { ...item, case_id: "TC-003", title: "Visual check", status: "review", simulated: false },
+      ],
+    };
+    await render(review);
+    await act(async () => mount.querySelector<HTMLButtonElement>("#auto-test-tab-cases")!.click());
+    const labels = Array.from(mount.querySelectorAll(".auto-test-cases .auto-test-case-status"), el => el.textContent);
+    expect(labels).toEqual(["阻塞", "Mock · 待複核", "待複核"]);
+    expect(mount.querySelector("#auto-test-open-case-TC-002 strong")?.textContent).toBe("Open survey");
+    await render(review, "TC-002");
+    expect(mount.querySelector("#auto-test-case-title")?.textContent).toBe("Open survey");
+    expect(mount.querySelector(".auto-test-case-facts")?.textContent).toContain("Mock · 待複核");
+    expect(mount.querySelector(".auto-test-message strong")?.textContent).toBe(messages["zh-TW"].mockScope);
+    expect(mount.querySelector(".auto-test-message pre")?.textContent).toBe("Isolated screen");
+  } finally {
+    await act(async () => root.unmount());
+    mount.remove();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   }
@@ -175,7 +272,7 @@ it("opens the running issue and switches between its saved attempts", async () =
     expect(mount.querySelectorAll(".auto-test-attempt-open")).toHaveLength(2);
     const caseRow = mount.querySelector<HTMLButtonElement>(".auto-test-case")!;
     expect(mount.querySelector("#auto-test-case-title")).toBeNull();
-    expect(mount.querySelector(".auto-test-ring strong")?.textContent).toBe("1");
+    expect(mount.querySelector(".auto-test-case-total strong")?.textContent).toBe("1");
     expect(mount.querySelector(".auto-test-outcomes .is-passed dd")?.textContent).toBe("1");
     expect(mount.textContent).toContain("app@main (12345678)");
     expect(mount.textContent).toContain("Missing evidence");

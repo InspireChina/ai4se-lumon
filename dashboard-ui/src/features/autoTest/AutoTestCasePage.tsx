@@ -1,24 +1,29 @@
 import {
   ArrowLeft, ArrowUpRight, Ban, ChevronLeft, ChevronRight, CircleCheck, CircleDashed, CircleX,
-  Eye, Route,
+  Clock3, Database, Eye, LoaderCircle, Route,
 } from "lucide-react";
 import { useLayoutEffect, useRef, type ReactNode } from "react";
 import { DashboardIcon } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
-import type { AutoTestCaseDetail, AutoTestRunDetail } from "../../shared/types";
+import type { AutoTestCaseDetail, AutoTestRun, AutoTestRunDetail } from "../../shared/types";
 import { platformNames, testTargetLabel } from "../settings/platformLabels";
 import type { Copy } from "./autoTestLabels";
+import { caseState, caseTitle, pathLabel } from "./reportStatus";
 import "./autoTestCase.css";
 
-type CaseStatusName = AutoTestCaseDetail["status"];
-const caseIcons = { passed: CircleCheck, failed: CircleX, blocked: Ban, review: Eye, not_run: CircleDashed };
+const caseIcons = {
+  passed: CircleCheck, failed: CircleX, blocked: Ban, review: Eye, not_run: CircleDashed,
+  active: LoaderCircle, activeData: Database, queued: Clock3,
+};
 
-export function CaseStatus({ status, copy, compact }: {
-  status: CaseStatusName; copy: Copy; compact?: boolean;
+export function CaseStatus({ run, item, copy, compact }: {
+  run: AutoTestRun; item: AutoTestCaseDetail; copy: Copy; compact?: boolean;
 }): React.JSX.Element {
+  const status = caseState(run, item);
+  const label = item.simulated ? `Mock · ${copy[status]}` : copy[status];
   const Icon = caseIcons[status];
-  return <span className={`auto-test-case-status is-${status}`} title={compact ? copy[status] : undefined}>
-    <Icon size={15} aria-hidden="true" /><span className={compact ? "sr-only" : undefined}>{copy[status]}</span>
+  return <span className={`auto-test-case-status is-${status}`} title={compact ? label : undefined}>
+    <Icon size={15} aria-hidden="true" /><span className={compact ? "sr-only" : undefined}>{label}</span>
   </span>;
 }
 
@@ -27,8 +32,8 @@ export function caseTargets(item: AutoTestCaseDetail): string[] {
   return item.targets.map(([platform, name]) => [platformNames[platform], name].filter(Boolean).join(" · "));
 }
 
-export function AutoTestCasePage({ item, cases, detail, copy, onSelectCase, children, evidence }: {
-  item: AutoTestCaseDetail; cases: AutoTestCaseDetail[]; detail: AutoTestRunDetail; copy: Copy;
+export function AutoTestCasePage({ item, cases, detail, run, copy, onSelectCase, children, evidence }: {
+  item: AutoTestCaseDetail; cases: AutoTestCaseDetail[]; detail: AutoTestRunDetail; run: AutoTestRun; copy: Copy;
   onSelectCase: (id?: string) => void; children: ReactNode; evidence: ReactNode;
 }): React.JSX.Element {
   const { locale } = useI18n();
@@ -74,11 +79,11 @@ export function AutoTestCasePage({ item, cases, detail, copy, onSelectCase, chil
       </div>}
     </div>
     <header className="auto-test-case-heading">
-      <h1 ref={title} id="auto-test-case-title" tabIndex={-1}>{item.title}</h1>
+      <h1 ref={title} id="auto-test-case-title" tabIndex={-1}>{caseTitle(item)}</h1>
       <div className="auto-test-case-facts">
-        <CaseStatus status={item.status} copy={copy} />
+        <CaseStatus run={run} item={item} copy={copy} />
         <span><DashboardIcon name={item.primary_platform} size={15} />{targets.join(", ")}</span>
-        {item.path && <span><Route size={15} aria-hidden="true" />{item.path}</span>}
+        {item.path && <span><Route size={15} aria-hidden="true" />{pathLabel(item.path, copy)}</span>}
       </div>
     </header>
     <div className="auto-test-report">
@@ -136,8 +141,8 @@ export function AutoTestCasePage({ item, cases, detail, copy, onSelectCase, chil
             {cases.map(candidate => <button key={candidate.case_id} type="button"
               ref={candidate === item ? selectedRow : undefined} aria-current={candidate === item ? "page" : undefined}
               onClick={() => onSelectCase(candidate.case_id)}>
-              <CaseStatus status={candidate.status} copy={copy} compact />
-              <span><small>{candidate.case_id}</small>{candidate.title}</span>
+              <CaseStatus run={run} item={candidate} copy={copy} compact />
+              <span><small>{candidate.case_id}</small>{caseTitle(candidate)}</span>
             </button>)}
           </div>
         </nav>

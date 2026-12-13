@@ -27,6 +27,7 @@ from lumon.auto_test.model import (
     Case,
     CasePlan,
     FixtureData,
+    LookupData,
     MockData,
     PortalData,
     Record,
@@ -50,10 +51,14 @@ from lumon.errors import LumonError, PreflightError
 _PLANNER_CONTRACT = """Plan cases from exact issue quotes, pinned code and risks. For regressions
 use source_context "compare" on changed paths. Record missing baselines and pending sign-off.
 Use configured target names, role IDs (null guest, unavailable if missing) and default
-environments unless specified. Put Web actions before one scenario per mobile target.
-A database is optional. Prove external prerequisites with {{fixture}} in steps or test_data.
-Prefer lookup, approved fixture or portal. Consider independent fallbacks. Use mock_api or
-ios_screen only for UI evidence. Request source_context guide for the chosen build or mock.
+environments unless specified. Within a case put Web actions before mobile actions.
+Split independent paths, initial states and writes into separate cases even on the same app.
+One case binds one record. Use {{fixture}} in steps or test_data only where its ID is needed.
+Keep requirements, summaries and gaps in plain language. A database is optional.
+Use lookup.capability_id to find data, or an approved fixture or portal. Reserve capability_checks
+for required post-UI assertions. Consider independent fallbacks. If real checks are required,
+keep them and plan separate UI-only cases for mock_api or ios_screen. Never combine them.
+Request source_context guide for the chosen build or mock.
 Return only the plan. No commands, usernames or progress notes."""
 
 _GUIDES = {
@@ -214,7 +219,8 @@ class CasePlanner:
             except PreflightError as exc:
                 correction = (
                     f"Validation error: {redact(str(exc))}\n"
-                    "Correct the plan from the original evidence. Preserve all criteria."
+                    "Correct the plan from the original evidence. Preserve all criteria and "
+                    "real checks. Split different states and UI-only evidence into separate cases."
                 )
                 if isinstance(getattr(self.codex, "story", None), StoryAgent):
                     # Both the initial evidence and the failed draft are already in this thread.
@@ -274,13 +280,7 @@ async def validate_follow_up(
     """A coverage review can extend the plan, never widen its access or retry a write."""
     if not case.read_only or not set(case.ac_refs) <= {ac.id for ac in plan.criteria}:
         raise PreflightError("Follow-up needs a read-only case linked to existing criteria.")
-    if not any(
-        set(case.targets()) <= set(original.targets())
-        and case.web_login_account == original.web_login_account
-        and case.ios_login_account == original.ios_login_account
-        and case.android_login_account == original.android_login_account
-        for original in plan.cases
-    ):
+    if not any(_within_scope(case, original) for original in plan.cases):
         raise PreflightError("Follow-up must use existing targets and roles.")
     for original in plan.cases:
         if original.title.strip().casefold() == case.title.strip().casefold() or (
@@ -299,6 +299,22 @@ async def validate_follow_up(
                 raise PreflightError("Follow-up cannot create data or run a fixture.")
     _validate_checks(case)
     await _review_preparation(plan.model_copy(update={"cases": (case,)}), sources, settings, redact)
+
+
+def _within_scope(case: Case, original: Case) -> bool:
+    if not set(case.targets()) <= set(original.targets()):
+        return False
+    if case.isolated_read_only_screen:
+        # An offline screen has no account. Keep it tied to the same acceptance criteria.
+        return set(case.ac_refs) <= set(original.ac_refs)
+    if original.isolated_read_only_screen:
+        # A previous preview does not grant guest access to the real app.
+        return False
+    return (
+        case.web_login_account == original.web_login_account
+        and case.ios_login_account == original.ios_login_account
+        and case.android_login_account == original.android_login_account
+    )
 
 
 def _configured_web_environment(settings: AutoTestSettings) -> TestEnvironment | None:
@@ -453,6 +469,8 @@ def _normalize_quote(text: str) -> str:
 
 
 def _validate_checks(case: Case) -> None:
+    if case.preparation:
+        _validate_data_options(case)
     if case.preparation is None and "{{fixture}}" in case.model_dump_json():
         raise _PlanValidationError("Provide preparation for the required {{fixture}} reference.")
     if (
@@ -478,3 +496,19 @@ def _validate_checks(case: Case) -> None:
             raise _PlanValidationError(
                 f"Case {case.title}: {target} checks need a positive anchor."
             )
+
+
+def _validate_data_options(case: Case) -> None:
+    assert case.preparation is not None
+    for option in case.preparation.options:
+        if isinstance(option, LookupData) and option.capability_id in case.capability_checks:
+            raise _PlanValidationError(
+                "Use capability_id only in lookup. Give capability_checks a concrete outcome "
+                "only if backend verification is required after UI actions."
+            )
+        if isinstance(option, (ScreenData, MockData)) and case.requires_backend:
+            raise _PlanValidationError(
+                "A mock cannot satisfy required backend checks. Split out a UI-only case."
+            )
+        if isinstance(option, ScreenData) and case.read_only and (option.mutation or option.after):
+            raise _PlanValidationError("Read-only previews cannot submit data.")

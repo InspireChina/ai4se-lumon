@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 from typing import cast
 
 from lumon.auto_test.config import AutoTestSettings, jira_status_matches
+from lumon.auto_test.diagnostics import report_text
 from lumon.auto_test.jira_reference import MAX_REFERENCE_BYTES, REFERENCE_SUFFIXES, read_reference
 from lumon.auto_test.model import ISSUE_PATTERN, Artifact, TestRun
 from lumon.auto_test.store import RunStore
@@ -735,7 +736,7 @@ def comment_body(run: TestRun, marker: str) -> str:
                     f"{i}. " + (f"[{step.target}] " if step.target else "") + step.action
                     for i, step in enumerate(case.steps, 1)
                 )
-    body = sanitize_output("\n".join(lines))
+    body = sanitize_output("\n".join(map(report_text, lines)))
     if len(body) > 24000:
         body = f"{body[:23000]}\n\nSee the workbook for the remaining results and evidence."
     return f"{body}\n\nAuto Test revision {sha256(body.encode()).hexdigest()[:20]}"

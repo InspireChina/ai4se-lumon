@@ -15,7 +15,7 @@ from lumon.auto_test.capability_checks import lookup_reference
 from lumon.auto_test.codex_runner import CodexTestRunner
 from lumon.auto_test.config import TestEnvironment
 from lumon.auto_test.data_portal import portal_reference
-from lumon.auto_test.diagnostics import redact_diagnostic
+from lumon.auto_test.diagnostics import redact_diagnostic, report_text
 from lumon.auto_test.fixtures import CleanupError, run_fixture
 from lumon.auto_test.ios_preview import IosPreview, ios_preview
 from lumon.auto_test.model import (
@@ -73,6 +73,7 @@ def _bind(case: Case, reference: str) -> Case:
         {
             **case.model_dump(),
             "preparation": None,
+            "title": bind(case.title),
             "steps": steps,
             "checks": checks,
             "preconditions": bind(case.preconditions),
@@ -120,8 +121,10 @@ class DataSession:
         elif isinstance(option, ScreenData):
             if self.environment != "development" or case.targets() != (("ios", option.target),):
                 raise PreflightError("An isolated screen needs a single matching DEV iOS target.")
-            if case.backend_repositories or case.capability_checks:
+            if case.requires_backend:
                 raise PreflightError("A mock cannot satisfy required backend checks.")
+            if case.read_only and (option.mutation or option.after):
+                raise PreflightError("Read-only previews cannot submit data.")
             selection = select_ios_environment(
                 self.runtime.settings, None, target_name=option.target
             )
@@ -135,7 +138,7 @@ class DataSession:
                 raise PreflightError("A mock API needs a single matching Web target.")
             mock = await web_mock(option, self.runtime.sources, self.runtime.redactor)
             reference, simulated, source = option.reference, True, "mock API"
-        if simulated and (case.backend_repositories or case.capability_checks):
+        if simulated and case.requires_backend:
             raise PreflightError("A mock cannot satisfy required backend checks.")
         if self.runtime.redactor(reference) != reference:
             raise PreflightError("The reference contains restricted values.")
@@ -212,7 +215,11 @@ class DataSession:
             self._log(f"{prepared.source} closed")
             return
         missing = " | ".join(reasons) or "No approved preparation method is available."
-        raise PreflightError(f"Test data unavailable for {case.preparation.requirement}. {missing}")
+        requirement = case.preparation.requirement
+        if report_text(requirement) != requirement:
+            # The plan already describes the requested input. Report why preparation failed.
+            raise PreflightError(f"Test data unavailable. {missing}")
+        raise PreflightError(f"Test data unavailable for {requirement}. {missing}")
 
     def _log(self, text: str) -> None:
         if self.runtime.log:

@@ -10,6 +10,7 @@ from zipfile import BadZipFile, ZipFile
 from xlsxwriter import Workbook
 from xlsxwriter.exceptions import XlsxWriterException
 
+from lumon.auto_test.diagnostics import report_text
 from lumon.auto_test.model import Artifact, Record, TestRun, platform_label
 from lumon.errors import PreflightError
 from lumon.tools.safety import sanitize_output
@@ -97,7 +98,7 @@ def _preview_rows(
         values: dict[str, str] = {}
         for cell in row.findall("c", _XML_NS):
             column = cell.attrib["r"].rstrip("0123456789")
-            values[column] = _cell_value(cell, strings)
+            values[column] = report_text(_cell_value(cell, strings))
         rows.append(tuple(values.get(column, "") for column in columns))
     return tuple(rows)
 
@@ -235,10 +236,11 @@ def _write_workbook(run: TestRun, evidence_dir: Path) -> Artifact:
                 result.detail,
                 "",
             )
-            cases.write_row(row, 1, tuple(sanitize_output(value) for value in values), text)
+            columns = tuple(report_text(sanitize_output(value)) for value in values)
+            cases.write_row(row, 1, columns, text)
             references = "\n".join(f"{name} · {criteria[name]}" for name in case.ac_refs)
             base = (result.case_id, references, result.status, result.detail, versions)
-            details.write_row(evidence_row, 0, base, text)
+            details.write_row(evidence_row, 0, tuple(map(report_text, base)), text)
             evidence_row += 1
             for recording in (file for file in result.artifacts if file.kind == "video"):
                 details.write_row(
@@ -271,13 +273,13 @@ def _write_workbook(run: TestRun, evidence_dir: Path) -> Artifact:
                         observation.recording,
                         observation.attempt,
                         observation.video_seconds,
-                        f"{observation.expected} → {observation.actual}",
+                        report_text(f"{observation.expected} → {observation.actual}"),
                     ),
                     text,
                 )
                 evidence_row += 1
         for gap in run.plan.gaps:
-            details.write_row(evidence_row, 0, ("", gap, "coverage_gap"), text)
+            details.write_row(evidence_row, 0, ("", report_text(gap), "coverage_gap"), text)
             evidence_row += 1
         end = max(len(run.plan.cases), 1)
         cases.autofilter(0, 0, end, 14)

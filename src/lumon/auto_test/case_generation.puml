@@ -6,16 +6,16 @@ participant "測試 Agent" as Agent
 participant "測試環境" as QA
 
 Lumon -> Agent: 提供需求、原始碼與 Capabilities 摘要
-Agent -> Agent: 研究程式碼，依驗收條件規劃情境與資料需求
+Agent -> Agent: 研究程式碼，依驗收條件拆分情境。不同初始狀態和提交操作分案驗證
 loop 每個測試情境
-  Agent -> QA: 確認入口、角色與資料狀態
+  Agent -> QA: 確認入口、角色與資料狀態。準備資料的查詢與操作後的驗證分開
   opt 前提不符
     Agent -> Agent: 查閱 Capabilities，依證據嘗試其他授權途徑
   end
   alt 真實測試條件具備
     Agent -> QA: 操作應用，按需核對後端
   else 僅能使用 Mock
-    Agent -> QA: 隔離驗證介面，標記待複核
+    Agent -> QA: 獨立驗證介面，標記待複核，保留未完成的真實驗收
   else 無法安全執行
     Agent --> Lumon: 回報本案阻塞，繼續其他情境
   end

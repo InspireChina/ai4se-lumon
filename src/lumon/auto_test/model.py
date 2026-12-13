@@ -99,7 +99,9 @@ DataOption = LookupData | FixtureData | PortalData | MockData | ScreenData
 
 
 class DataPreparation(Record):
-    requirement: Text
+    """Find one record for one scenario. Options are alternative ways to obtain it."""
+
+    requirement: Text = Field(description="Describe the necessary state in plain language.")
     options: tuple[DataOption, ...] = Field(max_length=6)
     fallback_reason: Text | None = Field(
         default=None, description="Mock only: real routes checked, obstacle and remaining gap."
@@ -130,7 +132,30 @@ class Case(Record):
         description="Only required deployment proofs. Use reference_repositories for context.",
     )
     reference_repositories: tuple[str, ...] = Field(default=(), max_length=12)
-    capability_checks: tuple[Text, ...] = Field(default=(), max_length=8)
+    capability_checks: tuple[Text, ...] = Field(
+        default=(),
+        max_length=8,
+        description="Required observable backend outcomes after UI actions. Never list tool IDs.",
+    )
+
+    @property
+    def requires_backend(self) -> bool:
+        return bool(self.backend_repositories or self.capability_checks)
+
+    @property
+    def isolated_read_only_screen(self) -> bool:
+        if not self.read_only or self.requires_backend or not self.preparation:
+            return False
+        if self.web_login_account or self.ios_login_account or self.android_login_account:
+            return False
+        options = self.preparation.options
+        return bool(options) and all(
+            isinstance(option, ScreenData)
+            and not option.mutation
+            and not option.after
+            and self.targets() == (("ios", option.target),)
+            for option in options
+        )
 
     @property
     def platforms(self) -> tuple[Platform, ...]:
@@ -251,6 +276,7 @@ class CaseResult(Record):
     case_id: str
     status: CaseStatus
     detail: str
+    simulated: bool | None = None
     question: Text | None = None
     observations: tuple[Observation, ...] = ()
     artifacts: tuple[Artifact, ...] = ()

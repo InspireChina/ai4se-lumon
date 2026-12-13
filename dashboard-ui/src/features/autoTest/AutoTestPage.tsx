@@ -9,7 +9,8 @@ import { DashboardIcon, IconTile } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import { describeSchedule } from "../../shared/schedule";
 import type { AutoTestHistory, AutoTestPreflight, AutoTestRun, AutoTestSettings } from "../../shared/types";
-import { messages, outcomes, type Copy } from "./autoTestLabels";
+import { messages, type Copy } from "./autoTestLabels";
+import { caseStates, caseTotals, phaseLabel, stages } from "./reportStatus";
 import { AutoTestWorkflowDialog } from "./AutoTestWorkflowDialog";
 import { AutoTestReport } from "./AutoTestReport";
 import "./autoTest.css";
@@ -22,7 +23,6 @@ type Props = {
 };
 
 const runStatuses = ["running", "completed", "blocked", "stopped", "interrupted"] as const;
-const stages = ["preflight", "claiming", "planning", "preparing", "building", "testing"] as const;
 
 function issueRowId(run: AutoTestRun): string {
   return `auto-test-open-${run.jira_site.toLowerCase()}-${run.issue_key}`;
@@ -36,18 +36,14 @@ function runDuration(run: AutoTestRun, now: number): string {
 }
 
 function RunStatus({ run, copy }: { run: AutoTestRun; copy: Copy }): React.JSX.Element {
-  const style = run.status === "completed" ? "ready"
-    : run.status === "blocked" ? "warning" : run.status === "running" ? "running" : "neutral";
+  const { failed, review, blocked, not_run } = run.counts;
+  const needsAttention = run.status === "completed" && (failed || review || blocked || not_run);
+  const style = run.status === "blocked" || needsAttention ? "warning"
+    : run.status === "completed" ? "ready" : run.status === "running" ? "running" : "neutral";
   return <span className={`status-pill status-${style}`}>
     <span className={`auto-test-dot is-${run.status}`} aria-hidden="true" />
     {run.status === "running" && run.stopping ? copy.stopping : copy[run.status]}
   </span>;
-}
-
-function phaseLabel(run: AutoTestRun, copy: Copy): string {
-  if (run.status !== "running") return "";
-  const phase = stages.find((stage) => stage === run.phase);
-  return phase ? copy[phase] : "";
 }
 
 export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React.JSX.Element {
@@ -359,9 +355,10 @@ function RunningProgress({ run, pending, copy, date, now, onOpen, onStop }: {
 }
 
 function RunResults({ run, copy }: { run: AutoTestRun; copy: Copy }): React.JSX.Element {
-  const results = outcomes.filter((name) => run.counts[name]);
+  const totals = caseTotals(run);
+  const results = caseStates.filter(name => totals[name]);
   return results.length ? <ul className="auto-test-result-summary">
-    {results.map((name) => <li key={name} className={`is-${name}`}><strong>{run.counts[name]}</strong> {copy[name]}</li>)}
+    {results.map(name => <li key={name} className={`is-${name}`}><strong>{totals[name]}</strong> {copy[name]}</li>)}
   </ul> : <span>—</span>;
 }
 
@@ -425,7 +422,6 @@ function IssueDetail({ run, attempts, workspaceId, copy, date, now, pending, bus
   const historyButton = useRef<HTMLButtonElement>(null);
   const hasAttempts = attempts.length > 1 || run.attempt_count > 1;
   const issue = `https://${run.jira_site}/browse/${run.issue_key}`;
-  const phase = phaseLabel(run, copy);
 
   return (
     <article className="auto-test-detail" aria-labelledby={caseId ? "auto-test-case-title" : "auto-test-run-title"}>
@@ -439,7 +435,6 @@ function IssueDetail({ run, attempts, workspaceId, copy, date, now, pending, bus
             {run.issue_key}<ArrowUpRight size={13} aria-hidden="true" />
           </a>
           <RunStatus run={run} copy={copy} />
-          {phase && <span role="status">{phase}</span>}
           {hasAttempts && <button type="button" id="auto-test-attempts-title" ref={historyButton}
             className="auto-test-disclosure" aria-expanded={historyOpen} aria-controls="auto-test-attempts"
             onClick={() => setHistoryOpen(open => !open)}>

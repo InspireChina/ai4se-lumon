@@ -106,6 +106,7 @@ export interface AutoTestCaseDetail {
   targets?: [TestPlatform, string | null][];
   steps: { platform: TestPlatform; action: string; target?: string | null }[]; expected: string;
   capability_checks?: string[];
+  simulated?: boolean;
   status: "passed" | "failed" | "review" | "blocked" | "not_run"; detail: string;
   observations: { platform: TestPlatform | "capability"; target?: string | null; expected: string; actual: string; matched: boolean }[];
   artifacts: AutoTestRun["artifacts"];

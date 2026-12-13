@@ -168,11 +168,14 @@ class StoryAgent:
             "expected": case.expected,
             "targets": case.targets(),
             "attempts": reasons,
-            "backend_required": bool(case.backend_repositories or case.capability_checks),
+            "backend_required": case.requires_backend,
+            "isolated_screen_only": case.isolated_read_only_screen,
         }
         reply = await self._reflect(
             """Diagnose the failed routes. Try a new safe approach or corrected filters for a
-different record. Keep scope and checks fixed. No new writes or fixtures. Return [] if stuck.""",
+different record. Keep scope and checks fixed. If backend_required, use real data only.
+If isolated_screen_only, correct only the offline ios_screen. No new writes or fixtures.
+Return [] if stuck. The review can add a separate UI-only case.""",
             context,
             case_schema(_Alternatives, case.platforms, read_only=True),
         )
@@ -181,6 +184,8 @@ different record. Keep scope and checks fixed. No new writes or fixtures. Return
             option
             for option in dict.fromkeys(options)
             if (correcting or option not in case.preparation.options)
+            and (not case.isolated_read_only_screen or option.kind == "ios_screen")
+            and (not case.requires_backend or option.kind not in ("ios_screen", "mock_api"))
             and option.kind != "fixture"
             and not (option.kind == "portal" and option.mode == "create")
             and self.redact(option.model_dump_json()) == option.model_dump_json()
@@ -230,8 +235,9 @@ different record. Keep scope and checks fixed. No new writes or fixtures. Return
         reply = await self._reflect(
             """Review the whole Story. Cite observed cases to retire progress notes (executed)
 or passed real checks to close proven gaps (verified). Keep pending sign-off and unproven
-scope. Never change verdicts. If budget and scope permit, put one new safe read-only
-scenario with its criterion in follow_up, otherwise null. Put other new omissions in gaps.""",
+scope. Never change verdicts. If real data blocked a case, keep the blocker and consider
+independent UI evidence on the same target. If budget and scope permit, put one new safe
+read-only scenario with its criterion in follow_up, otherwise null. Put other omissions in gaps.""",
             context,
             _Review.model_json_schema(),
         )
@@ -251,7 +257,9 @@ scenario with its criterion in follow_up, otherwise null. Put other new omission
         platforms: set[Platform] = {p for case in run.plan.cases for p in case.platforms}
         reply = await self._reflect(
             """Plan one new read-only case for this gap. Keep existing criteria, targets, roles
-and required checks. No writes, fixtures, duplicate steps or replays. Use null if unsafe.""",
+and required checks. For independent UI evidence on the same DEV iOS target, use only
+ios_screen without login, writes or backend assertions. Explain fallback_reason and keep
+original checks unresolved. No fixtures, duplicate steps or replays. Use null if unsafe.""",
             {"gap": goal, "criteria": [ac.id for ac in run.plan.criteria]},
             case_schema(_FollowUp, platforms, read_only=True),
         )
