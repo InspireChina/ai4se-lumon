@@ -9,6 +9,7 @@ import tempfile
 from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from itertools import islice
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -621,13 +622,17 @@ class DashboardService:
         return self.scans(workspace_id)
 
     def deliveries(
-        self, workspace_id: UUID
+        self, workspace_id: UUID, *, include_polls: bool = True
     ) -> tuple[tuple[DeliveryRun, ...], tuple[DeliveryPoll, ...]]:
         """Read Story history and scheduled checks without disrupting active work."""
 
         workspace = self._require(workspace_id).path
         store = self.delivery_service.run_store
-        polls = store.list_polls(workspace)
+        if include_polls:
+            runs, polls = store.history(workspace)
+        else:
+            # Show Stories first. Only a complete refresh may recover interrupted polls.
+            runs, polls = store.list(workspace), ()
         if any(
             poll.workspace_id == workspace_id and poll.state == DeliveryPollState.RUNNING
             for poll in polls
@@ -638,15 +643,15 @@ class DashboardService:
                 if acquired:
                     self.delivery_service.recover_interrupted_polls(workspace, workspace_id)
             if acquired:
-                polls = store.list_polls(workspace)
-        runs = tuple(
+                runs, polls = store.history(workspace)
+        visible_runs = (
             run
-            for run in store.list(workspace)
+            for run in runs
             if run.workspace_id in {None, workspace_id}
             and not store.history_deleted(workspace, run.run_id)
         )
-        workspace_polls = tuple(poll for poll in polls if poll.workspace_id == workspace_id)
-        return runs[:50], workspace_polls[:50]
+        workspace_polls = (poll for poll in polls if poll.workspace_id == workspace_id)
+        return tuple(islice(visible_runs, 50)), tuple(islice(workspace_polls, 50))
 
     async def resume_delivery(self, workspace_id: UUID, run_id: str, *, attempt: int) -> None:
         await self.delivery_tasks.launch(

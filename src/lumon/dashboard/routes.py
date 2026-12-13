@@ -563,10 +563,10 @@ def create_app(service: DashboardService | None = None) -> FastAPI:
 
     @router.get("/workspaces/{workspace_id}/deliveries", response_model=DeliveryHistoryResponse)
     def delivery_history(
-        request: Request, response: Response, workspace_id: UUID
+        request: Request, response: Response, workspace_id: UUID, include_polls: bool = True
     ) -> DeliveryHistoryResponse:
         response.headers["Cache-Control"] = "no-store"
-        runs, polls = _service(request).deliveries(workspace_id)
+        runs, polls = _service(request).deliveries(workspace_id, include_polls=include_polls)
         return DeliveryHistoryResponse(
             runs=[
                 DeliveryRunResponse.model_validate(run, from_attributes=True).model_copy(

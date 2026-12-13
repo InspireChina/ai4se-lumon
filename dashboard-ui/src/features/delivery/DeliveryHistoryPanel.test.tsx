@@ -15,6 +15,39 @@ const run: DeliveryRun = {
   poll_id: "poll-1", duration_seconds: null,
 };
 
+it("shows Stories and their activity while scheduler checks load, then refreshes only the full history", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  localStorage.setItem("lumon.locale", "en");
+  const stories: DeliveryHistory = { runs: [{ ...run, state: "blocked" }], polls: [] };
+  let finish!: (history: DeliveryHistory) => void;
+  const pending = new Promise<DeliveryHistory>((resolve) => { finish = resolve; });
+  const history = vi.spyOn(dashboardApi, "getDeliveryHistory")
+    .mockResolvedValueOnce(stories).mockReturnValueOnce(pending).mockResolvedValue(stories);
+  vi.spyOn(dashboardApi, "getDeliveryActivity").mockResolvedValue([
+    { at: run.started_at, phase: "verification", detail: "Early activity" },
+  ]);
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<I18nProvider><DeliveryHistoryPanel workspaceId="workspace-1" onError={vi.fn()} /></I18nProvider>));
+    expect(container.querySelector(".delivery-story-line")?.textContent).toBe(run.story_title);
+    expect(container.querySelector(".delivery-progress-panel")?.textContent).toContain("Early activity");
+    expect(container.querySelector(".poll-table")?.textContent).toContain(translate("en", "autoDelivery.loading"));
+    const actions = () => Array.from(container.querySelectorAll<HTMLButtonElement>(".run-table .panel-actions button"));
+    expect(actions().map((button) => button.disabled)).toEqual([true, true]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(history.mock.calls).toEqual([["workspace-1", "runs"], ["workspace-1"]]);
+    await act(async () => finish(stories));
+    expect(actions().map((button) => button.disabled)).toEqual([false, false]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(history.mock.calls).toEqual([["workspace-1", "runs"], ["workspace-1"], ["workspace-1"]]);
+  } finally {
+    await act(async () => root.unmount());
+    vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); localStorage.clear();
+  }
+});
+
 it("continues a blocked delivery once, then requests a real stop and waits for acknowledgement", async () => {
   vi.useFakeTimers(); vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   localStorage.setItem("lumon.locale", "en");
@@ -125,10 +158,10 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("refreshes live progress and inspects
     expect(container.querySelector(".delivery-stages .is-running .spin")).not.toBeNull();
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
     expect(container.querySelector(".delivery-facts")?.textContent).toContain("1m3s");
-    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls).toEqual([["workspace-1", "runs"], ["workspace-1"]]);
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
     expect(container.querySelector(".delivery-facts")?.textContent).toContain("1m4s");
-    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls).toEqual([["workspace-1", "runs"], ["workspace-1"]]);
     expect(container.querySelector(".delivery-progress-story")?.textContent).toBe(`[${run.story_key}] ${run.story_title}`);
     expect(container.querySelector(".delivery-progress-story")?.getAttribute("title")).toBe(`[${run.story_key}] ${run.story_title}`);
     expect(container.querySelector("a.delivery-progress-story")?.getAttribute("href")).toBe(run.jira_url);
@@ -205,6 +238,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("refreshes live progress and inspects
     await act(async () => inspect.click());
     expect(inspect.getAttribute("aria-expanded")).toBe("false");
     expect(historyTable.querySelector(".inspection-row")).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(3);
     fetch.mockResolvedValue({ runs: [], polls: [{ ...history.polls[0]!, state: "idle", phase: "implementation", detail: "AUTO_DELIVERY_IDLE", duration_seconds: 40 }] });
     const refresh = container.querySelector<HTMLButtonElement>(".panel-actions .button")!;
     await act(async () => refresh.click());
@@ -260,6 +294,8 @@ it("prioritizes the newest running Story and keeps history inspections out of Cu
     expect(scheduler.querySelector(".delivery-inspection")?.textContent).toContain("Activity for poll-new");
     await act(async () => scheduler.querySelector<HTMLButtonElement>(".delivery-inspection button")!.click());
     expect(container.querySelector(".delivery-inspection")).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(events.mock.calls.map(([, id]) => id)).toEqual(["active", "older", "poll-new"]);
     fetch.mockResolvedValue({ runs: [older, newest], polls: [poll] });
     await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
     expect(progress.textContent).toContain("Newer finished delivery");
@@ -321,7 +357,7 @@ it.each(["failed", "blocked", "completed"] as const)("does not animate or advanc
     expect(container.querySelector(".delivery-stages .spin")).toBeNull();
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
     expect(container.querySelector(".delivery-facts")?.textContent).toContain("0m12s");
-    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls).toEqual([["workspace-1", "runs"], ["workspace-1"]]);
   } finally {
     await act(async () => root.unmount());
     expect(vi.getTimerCount()).toBe(0);
@@ -407,7 +443,7 @@ it("keeps run history visible if the activity request fails and cancels refresh 
     expect(onError).toHaveBeenCalledWith("Activity unavailable.");
     await act(async () => root.unmount());
     await vi.advanceTimersByTimeAsync(3000);
-    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls).toEqual([["workspace-1", "runs"], ["workspace-1"]]);
   } finally {
     vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers();
     localStorage.removeItem("lumon.locale");

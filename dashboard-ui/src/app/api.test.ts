@@ -41,6 +41,17 @@ describe("Dashboard API", () => {
     });
   });
 
+  it("can request Stories first without changing the default delivery history request", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, text: async () => '{"runs":[],"polls":[]}' });
+    vi.stubGlobal("fetch", fetchMock);
+    await dashboardApi.getDeliveryHistory("workspace", "runs");
+    await dashboardApi.getDeliveryHistory("workspace");
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "/api/workspaces/workspace/deliveries?include_polls=false",
+      "/api/workspaces/workspace/deliveries",
+    ]);
+  });
+
   it("deletes only the selected Workspace delivery history entry", async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, text: async () => "" });
     vi.stubGlobal("fetch", fetchMock);

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
 from uuid import UUID, uuid4
@@ -85,6 +85,63 @@ def test_history_skips_unrelated_invalid_and_symlink_receipts(tmp_path: Path) ->
     (directory / "activity.json").symlink_to(directory / "run.json")
     with pytest.raises(PreflightError, match="symbolic link"):
         store.activity(tmp_path, run.run_id)
+
+
+def test_history_reads_only_changed_receipts_across_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    writer = DeliveryRunStore()
+    reader = DeliveryRunStore()
+    workspace_id = uuid4()
+    story = DeliveryRun.claim("story", "MBPAS-1", "First", workspace_id=workspace_id)
+    poll = DeliveryPoll("check", workspace_id, DeliveryPollState.RUNNING, story.started_at)
+    writer.save(tmp_path, story)
+    writer.save_poll(tmp_path, poll)
+    reads: list[str] = []
+    read_text = Path.read_text
+
+    def track_read(path: Path, *, encoding: str) -> str:
+        reads.append(path.name)
+        return read_text(path, encoding=encoding)
+
+    monkeypatch.setattr(Path, "read_text", track_read)
+    assert reader.list(tmp_path) == (story,)
+    assert reads == ["run.json"]
+    assert reader.history(tmp_path) == ((story,), (poll,))
+    assert reader.history(tmp_path) == ((story,), (poll,))
+    assert reads == ["run.json", "poll.json"]
+
+    finished = replace(poll, state=DeliveryPollState.COMPLETED)
+    writer.save_poll(tmp_path, finished)
+    assert reader.history(tmp_path) == ((story,), (finished,))
+    assert reads == ["run.json", "poll.json", "poll.json"]
+    changed = replace(story, story_title="Other")
+    writer.save(tmp_path, changed)
+    (writer.path_for(tmp_path, poll.run_id) / "poll.json").unlink()
+    assert reader.history(tmp_path) == ((changed,), ())
+    assert reads[-1] == "run.json"
+
+
+def test_cached_history_rechecks_ownership_paths_and_replaced_files(tmp_path: Path) -> None:
+    store = DeliveryRunStore()
+    first, second = tmp_path / "first", tmp_path / "second"
+    run = DeliveryRun.claim("same", "MBPAS-1", "First")
+    other = replace(run, story_title="Second")
+    store.save(first, run)
+    store.save(second, other)
+    assert store.list(first) == (run,)
+    assert store.list(second) == (other,)
+    path = store.path_for(first, run.run_id) / "run.json"
+    path.write_text("{}", encoding="utf-8")
+    assert store.list(first) == ()
+    store.save(first, run)
+    assert store.list(first) == (run,)
+    path.unlink()
+    path.symlink_to(store.path_for(second, run.run_id) / "run.json")
+    assert store.list(first) == ()
+    (first / "lumon").rename(first / "previous")
+    (first / "lumon").symlink_to(second / "lumon", target_is_directory=True)
+    assert store.history(first) == ((), ())
 
 
 def test_activity_keeps_recent_summaries_and_redacts_tokens(tmp_path: Path) -> None:
@@ -281,6 +338,83 @@ def history_context(tmp_path: Path) -> tuple[httpx.Client, DashboardService, Pat
     workspace_id = registry.list()[0].workspace_id
     dashboard = DashboardService(state_root=state, registry=registry, settings_store=settings)
     return cast(httpx.Client, TestClient(create_app(dashboard))), dashboard, workspace, workspace_id
+
+
+def test_story_preview_defers_recovery_but_full_history_checks_beyond_the_page(
+    history_context: tuple[httpx.Client, DashboardService, Path, UUID],
+) -> None:
+    client, _, workspace, workspace_id = history_context
+    writer = DeliveryRunStore()
+    now = datetime(2026, 10, 7, tzinfo=UTC)
+    poll = DeliveryPoll("interrupted", workspace_id, DeliveryPollState.RUNNING, now)
+    writer.save_poll(workspace, poll)
+    story = DeliveryRun.claim(
+        "story", "MBPAS-1", "Started", now=now, workspace_id=workspace_id, poll_id=poll.run_id
+    )
+    writer.save(workspace, story)
+    # Cross a cold-read batch boundary and write timestamps out of directory order.
+    poll_count = 520
+    for minutes in range(poll_count, 0, -1):
+        writer.save_poll(
+            workspace,
+            DeliveryPoll(
+                f"check-{minutes}",
+                workspace_id,
+                DeliveryPollState.IDLE,
+                now + timedelta(minutes=minutes),
+            ),
+        )
+    writer.save_poll(
+        workspace,
+        replace(poll, run_id="foreign", workspace_id=uuid4(), started_at=now + timedelta(days=1)),
+    )
+    endpoint = f"/api/workspaces/{workspace_id}/deliveries"
+    preview = client.get(endpoint, params={"include_polls": "false"})
+    assert preview.headers["cache-control"] == "no-store"
+    assert preview.json()["polls"] == []
+    assert preview.json()["runs"][0]["state"] == "running"
+    assert writer.load_poll(workspace, poll.run_id).state == DeliveryPollState.RUNNING
+    full = client.get(endpoint).json()
+    assert [item["run_id"] for item in full["polls"]] == [
+        f"check-{minutes}" for minutes in range(poll_count, poll_count - 50, -1)
+    ]
+    assert full["runs"][0]["state"] == "failed"
+    assert writer.load_poll(workspace, poll.run_id).state == DeliveryPollState.FAILED
+    assert writer.load_poll(workspace, "foreign").state == DeliveryPollState.RUNNING
+
+
+def test_history_applies_filters_and_retry_order_before_limiting(
+    history_context: tuple[httpx.Client, DashboardService, Path, UUID],
+) -> None:
+    client, _, workspace, workspace_id = history_context
+    writer = DeliveryRunStore()
+    now = datetime(2026, 10, 7, tzinfo=UTC)
+    story = replace(
+        DeliveryRun.claim("legacy", "MBPAS-1", "Legacy", now=now), state=DeliveryState.FAILED
+    )
+    for minutes in range(50, 0, -1):
+        writer.save(
+            workspace,
+            replace(
+                story,
+                run_id=f"run-{minutes}",
+                workspace_id=workspace_id,
+                started_at=now + timedelta(minutes=minutes),
+            ),
+        )
+    latest = replace(story, attempt_started_at=now + timedelta(days=1), attempt=2)
+    writer.save(workspace, latest)
+    writer.save(workspace, replace(latest, run_id="foreign", workspace_id=uuid4()))
+    writer.save(workspace, replace(latest, run_id="hidden"))
+    writer.delete_history(workspace, "hidden")
+    endpoint = f"/api/workspaces/{workspace_id}/deliveries"
+    expected = ["legacy", *(f"run-{n}" for n in range(50, 1, -1))]
+    for url in (endpoint + "?include_polls=false", endpoint):
+        assert [item["run_id"] for item in client.get(url).json()["runs"]] == expected
+    writer.delete_history(workspace, latest.run_id)
+    assert client.get(endpoint).json()["runs"][-1]["run_id"] == "run-1"
+    writer.restore_history(workspace, latest.run_id)
+    assert client.get(endpoint).json()["runs"][0]["run_id"] == latest.run_id
 
 
 @pytest.mark.parametrize(

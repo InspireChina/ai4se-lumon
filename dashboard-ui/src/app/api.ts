@@ -215,8 +215,9 @@ export const dashboardApi = {
   getVisualEnvironment(workspaceId: string, refresh = false): Promise<VisualEnvironmentSnapshot> {
     return request<VisualEnvironmentSnapshot>(`/api/workspaces/${workspaceId}/environment?refresh=${refresh}`, { cache: "no-store" });
   },
-  getDeliveryHistory(workspaceId: string): Promise<DeliveryHistory> {
-    return request<DeliveryHistory>(`/api/workspaces/${workspaceId}/deliveries`, { cache: "no-store" });
+  getDeliveryHistory(workspaceId: string, scope: "all" | "runs" = "all"): Promise<DeliveryHistory> {
+    const query = scope === "runs" ? "?include_polls=false" : "";
+    return request<DeliveryHistory>(`/api/workspaces/${workspaceId}/deliveries${query}`, { cache: "no-store" });
   },
 
   deleteDeliveryHistory(workspaceId: string, runId: string): Promise<void> {

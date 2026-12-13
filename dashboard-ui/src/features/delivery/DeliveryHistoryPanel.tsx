@@ -1,6 +1,6 @@
 import { Activity, Check, ChevronDown, Clock3, History, LoaderCircle, Play, RefreshCw, RotateCcw, Square, Trash2 } from "lucide-react";
 import { SectionTabs } from "../../shared/SectionTabs";
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { ApiError, dashboardApi } from "../../app/api";
 import { useI18n, type Translator } from "../../shared/i18n";
 import type { DeliveryActivity, DeliveryHistory, DeliveryPoll, DeliveryRun } from "../../shared/types";
@@ -14,10 +14,10 @@ export function DeliveryHistoryPanel({ workspaceId, onError }: {
   const { locale, t } = useI18n();
   const [tab, setTab] = useState<"runs" | "polls">("runs");
   const [history, setHistory] = useState<DeliveryHistory>({ runs: [], polls: [] });
-  const [activities, setActivities] = useState<Record<string, DeliveryActivity[]>>({});
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState<"runs" | "polls" | null>("runs");
+  const firstLoad = useRef(true);
   const [now, setNow] = useState(Date.now());
   const [deleting, setDeleting] = useState<string | null>(null);
   const [controlling, setControlling] = useState<string | null>(null);
@@ -28,38 +28,43 @@ export function DeliveryHistoryPanel({ workspaceId, onError }: {
     let timer: number | undefined;
     async function load(): Promise<void> {
       try {
+        if (firstLoad.current) {
+          const stories = await dashboardApi.getDeliveryHistory(workspaceId, "runs");
+          if (cancelled) return;
+          firstLoad.current = false;
+          setHistory(stories);
+          setNow(Date.now());
+          setLoading("polls");
+        }
         const next = await dashboardApi.getDeliveryHistory(workspaceId);
         if (cancelled) return;
         setHistory(next);
-        setNow(Date.now());
-        const run = latestDeliveryRun(next.runs);
-        const inspected = [...next.runs, ...next.polls].find((item) => item.run_id === selectedId);
-        const ids = [...new Set([run?.run_id, inspected?.run_id].filter((id): id is string => Boolean(id)))];
-        const events = await Promise.all(ids.map(async (id) => [
-          id, (await dashboardApi.getDeliveryActivity(workspaceId, id)).sort((a, b) => a.at.localeCompare(b.at)).slice(-200),
-        ] as const));
-        if (cancelled) return;
-        setActivities(Object.fromEntries(events));
+        setLoading(null);
         setNow(Date.now());
       } catch (reason: unknown) {
         if (!cancelled) onError(reason instanceof ApiError ? reason.message : t("app.dashboardRequestFailed"));
       } finally {
         if (!cancelled) {
-          setLoading(false);
           timer = window.setTimeout(() => void load(), 3000);
         }
       }
     }
     void load();
     return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [workspaceId, selectedId, refresh, onError, t, deleting, controlling]);
+  }, [workspaceId, refresh, onError, t, deleting, controlling]);
 
   const current = latestDeliveryRun(history.runs);
+  const inspected = selectedId && selectedId !== current?.run_id
+    ? [...history.runs, ...history.polls].find((item) => item.run_id === selectedId)
+    : undefined;
+  const currentActivity = useDeliveryActivity(workspaceId, current, onError);
+  const inspectedActivity = useDeliveryActivity(workspaceId, inspected, onError);
   const phase = current?.phase === "publish" ? "handoff" : current?.phase ?? "discover";
   const stageIndex = stages.findIndex((stage) => stage === phase);
-  const reworks = deliveryReworks(current ? activities[current.run_id] ?? [] : []);
+  const reworks = deliveryReworks(currentActivity);
   const live = current?.state === "running";
-  const hasRunning = history.runs.some((item) => item.state === "running") || history.polls.some((item) => item.state === "running");
+  const pollRunning = history.polls.some((poll) => poll.state === "running");
+  const hasRunning = history.runs.some((item) => item.state === "running") || pollRunning;
 
   useEffect(() => {
     if (!hasRunning) return;
@@ -76,7 +81,7 @@ export function DeliveryHistoryPanel({ workspaceId, onError }: {
   function inspection(item: DeliveryRun | DeliveryPoll, columns: number) {
     if (item.run_id !== selectedId) return null;
     return <tr className="inspection-row"><td colSpan={columns}>
-      <DeliveryInspection run={item} activity={activities[item.run_id] ?? []} timeLabel={timeLabel}
+      <DeliveryInspection run={item} activity={item === current ? currentActivity : inspectedActivity} timeLabel={timeLabel}
         onClose={() => setSelectedId(null)} />
     </td></tr>;
   }
@@ -106,7 +111,7 @@ export function DeliveryHistoryPanel({ workspaceId, onError }: {
   function controlButton(item: DeliveryRun): React.JSX.Element | null {
     const action = item.state === "running" ? "stop" : "resume";
     if (item.state === "completed" || (action === "stop" && item.stopping == null)) return null;
-    return <button className="button button-secondary" type="button" disabled={controlling !== null || deleting !== null || Boolean(item.stopping) || (action === "resume" && hasRunning)} onClick={() => void control(item, action)}>
+    return <button className="button button-secondary" type="button" disabled={controlling !== null || deleting !== null || Boolean(item.stopping) || (action === "resume" && (loading !== null || hasRunning))} onClick={() => void control(item, action)}>
       {controlling === item.run_id || item.stopping ? <LoaderCircle size={14} className="spin" /> : action === "stop" ? <Square size={14} /> : <Play size={14} />}
       {t(item.stopping ? "autoDelivery.stopping" : `autoDelivery.${action}`)}
     </button>;
@@ -136,10 +141,10 @@ export function DeliveryHistoryPanel({ workspaceId, onError }: {
           <td>{timeLabel(item.started_at)}</td>
           <td>{inspectButton(item, item.story_key)}</td>
           <td>{duration(item, now)}</td>
-          <td><div className="panel-actions">{item.state !== "running" && controlButton(item)}<button className="button button-secondary delivery-history-delete" title={t("autoDelivery.delete")} type="button" aria-label={`${t("autoDelivery.delete")} ${item.story_key}`} disabled={deleting !== null || controlling !== null || item.state === "running" || history.polls.some((poll) => poll.state === "running")} onClick={() => void deleteHistory(item)}>
+          <td><div className="panel-actions">{item.state !== "running" && controlButton(item)}<button className="button button-secondary delivery-history-delete" title={t("autoDelivery.delete")} type="button" aria-label={`${t("autoDelivery.delete")} ${item.story_key}`} disabled={loading !== null || deleting !== null || controlling !== null || item.state === "running" || pollRunning} onClick={() => void deleteHistory(item)}>
             {deleting === item.run_id ? <LoaderCircle size={14} className="spin" /> : <Trash2 size={15} />}<span className="sr-only">{t("autoDelivery.delete")}</span>
           </button></div></td>
-        </tr>{inspection(item, 5)}</Fragment>) : <tr><td colSpan={5} className="empty-table">{t("autoDelivery.noHistory")}</td></tr>}</tbody>
+        </tr>{inspection(item, 5)}</Fragment>) : <tr><td colSpan={5} className="empty-table">{t(loading === "runs" ? "autoDelivery.loading" : "autoDelivery.noHistory")}</td></tr>}</tbody>
       </table>
     </div>
   </section>;
@@ -151,7 +156,7 @@ export function DeliveryHistoryPanel({ workspaceId, onError }: {
         <tbody>{history.polls.length ? history.polls.map((item) => <Fragment key={item.run_id}><tr>
           <td>{timeLabel(item.started_at)}</td><td>{inspectButton(item, timeLabel(item.started_at))}</td>
           <td>{duration(item, now)}</td>
-        </tr>{inspection(item, 3)}</Fragment>) : <tr><td colSpan={3} className="empty-table">{t("autoDelivery.noActivity")}</td></tr>}</tbody>
+        </tr>{inspection(item, 3)}</Fragment>) : <tr><td colSpan={3} className="empty-table">{t(loading ? "autoDelivery.loading" : "autoDelivery.noActivity")}</td></tr>}</tbody>
       </table>
     </div>
   </section>;
@@ -165,7 +170,7 @@ export function DeliveryHistoryPanel({ workspaceId, onError }: {
           <button className="button button-secondary" type="button" aria-label={t("overview.refresh")} onClick={() => setRefresh((value) => value + 1)}><RefreshCw size={15} />{t("overview.refresh")}</button>
         </div>
       </div>
-      {loading ? <div className="loading-inline" role="status"><LoaderCircle size={18} className="spin" />{t("autoDelivery.loading")}</div>
+      {loading === "runs" ? <div className="loading-inline" role="status"><LoaderCircle size={18} className="spin" />{t("autoDelivery.loading")}</div>
         : current ? <div className="delivery-progress-body">
           <div className="delivery-facts">
             <div><span>{t("autoDelivery.story")}</span><strong><StoryLink run={current} className="delivery-progress-story" /></strong></div>
@@ -186,7 +191,7 @@ export function DeliveryHistoryPanel({ workspaceId, onError }: {
             })}
           </ol>
           <DeliveryRework run={current} reworks={reworks} timeLabel={timeLabel} />
-          <DeliveryActivityDetails activity={activities[current.run_id] ?? []} live={live} timeLabel={timeLabel} />
+          <DeliveryActivityDetails activity={currentActivity} live={live} timeLabel={timeLabel} />
         </div> : <p className="delivery-empty">{t("autoDelivery.noProgress")}</p>}
     </section>
 
@@ -195,6 +200,25 @@ export function DeliveryHistoryPanel({ workspaceId, onError }: {
       { id: "polls", label: t("autoDelivery.schedulerActivity"), count: history.polls.length, icon: Activity, content: pollTable },
     ]} />
   </>;
+}
+
+function useDeliveryActivity(
+  workspaceId: string, item: DeliveryRun | DeliveryPoll | undefined, onError: (message: string | null) => void,
+): DeliveryActivity[] {
+  const { t } = useI18n();
+  const [activity, setActivity] = useState<{ id: string; events: DeliveryActivity[] } | null>(null);
+  useEffect(() => {
+    if (!item) return;
+    let cancelled = false;
+    const id = item.run_id;
+    void dashboardApi.getDeliveryActivity(workspaceId, id).then((events) => {
+      if (!cancelled) setActivity({ id, events: events.sort((a, b) => a.at.localeCompare(b.at)).slice(-200) });
+    }).catch((reason: unknown) => {
+      if (!cancelled) onError(reason instanceof ApiError ? reason.message : t("app.dashboardRequestFailed"));
+    });
+    return () => { cancelled = true; };
+  }, [workspaceId, item, onError, t]);
+  return activity && activity.id === item?.run_id ? activity.events : [];
 }
 
 function latestDeliveryRun(runs: DeliveryRun[]): DeliveryRun | undefined {

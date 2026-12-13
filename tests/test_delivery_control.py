@@ -507,14 +507,16 @@ def test_http_resume_during_history_refresh_and_stop_guards(
     prefix = f"{history_endpoint}/{run.run_id}"
     history_reading = Event()
     allow_history_to_finish = Event()
-    list_history = dashboard.delivery_service.run_store.list
+    list_history = dashboard.delivery_service.run_store.history
 
-    def pause_history(workspace_path: Path) -> tuple[DeliveryRun, ...]:
+    def pause_history(
+        workspace_path: Path,
+    ) -> tuple[tuple[DeliveryRun, ...], tuple[DeliveryPoll, ...]]:
         history_reading.set()
         assert allow_history_to_finish.wait(timeout=5)
         return list_history(workspace_path)
 
-    monkeypatch.setattr(dashboard.delivery_service.run_store, "list", pause_history)
+    monkeypatch.setattr(dashboard.delivery_service.run_store, "history", pause_history)
     with TestClient(create_app(dashboard)) as raw_client:
         client = cast(httpx.Client, raw_client)
         assert client.post(prefix + "/resume", json={"attempt": 0}).status_code == 422

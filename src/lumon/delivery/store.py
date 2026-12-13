@@ -5,10 +5,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from itertools import batched
 from pathlib import Path
+from threading import Lock
 from typing import cast
 from uuid import UUID
 
@@ -24,10 +28,99 @@ from lumon.errors import PreflightError
 from lumon.workspace.layout import WorkspaceLayout
 
 _RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_HISTORY_BATCH_SIZE = 512
+
+type _Directories = tuple[os.DirEntry[str], ...]
+type _FileVersion = tuple[int, int, int, int, int]
+type _Receipts[T] = dict[str, tuple[_FileVersion, T]]
+
+
+class _ReceiptIndex[T]:
+    """Reuse immutable receipts while other processes write or replace files."""
+
+    def __init__(self) -> None:
+        self._entries: _Receipts[T] | None = None
+
+    def refresh(
+        self, directories: _Directories, filename: str, read: Callable[[Path, str], T]
+    ) -> list[T]:
+        # Overlap cold filesystem lookups, keeping small histories and refreshes
+        # on the calling thread. Merge in scan order to preserve timestamp ties.
+        if self._entries is None and len(directories) > _HISTORY_BATCH_SIZE:
+            current: _Receipts[T] = {}
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                batches = [
+                    pool.submit(self._scan, batch, filename, read)
+                    for batch in batched(directories, _HISTORY_BATCH_SIZE)
+                ]
+                for batch in batches:
+                    current.update(batch.result())
+        else:
+            current = self._scan(directories, filename, read)
+        self._entries = current
+        return [receipt for _, receipt in current.values()]
+
+    def _scan(
+        self, directories: _Directories, filename: str, read: Callable[[Path, str], T]
+    ) -> _Receipts[T]:
+        previous = self._entries or {}
+        current: _Receipts[T] = {}
+        for directory in directories:
+            path = directory.path + os.sep + filename
+            try:
+                info = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            version = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            cached = previous.get(directory.name)
+            if cached is None or cached[0] != version:
+                try:
+                    cached = (version, read(Path(path), directory.name))
+                except PreflightError:
+                    continue
+            current[directory.name] = cached
+        return current
+
+
+class _WorkspaceHistory:
+    def __init__(self) -> None:
+        self.lock = Lock()
+        self.runs = _ReceiptIndex[DeliveryRun]()
+        self.polls = _ReceiptIndex[DeliveryPoll]()
+
+
+def _run_directories(root: Path) -> _Directories:
+    # The Workspace is already canonical. Check the shared parent once, then accept
+    # only direct, non-symlink children and regular receipt files below it.
+    if not root.is_dir() or root.resolve() != root:
+        return ()
+    with os.scandir(root) as entries:
+        return tuple(
+            entry
+            for entry in entries
+            if entry.is_dir(follow_symlinks=False) and _RUN_ID.fullmatch(entry.name)
+        )
 
 
 class DeliveryRunStore:
     """Persist one run and its notification receipts under the Workspace."""
+
+    def __init__(self) -> None:
+        self._histories: dict[Path, _WorkspaceHistory] = {}
+
+    def _history(self, workspace: Path) -> tuple[Path, _WorkspaceHistory]:
+        root = WorkspaceLayout.from_root(workspace).control_dir / "runs"
+        return root, self._histories.setdefault(root, _WorkspaceHistory())
+
+    def history(self, workspace: Path) -> tuple[tuple[DeliveryRun, ...], tuple[DeliveryPoll, ...]]:
+        """Read both lists in a single directory scan, including older active polls."""
+
+        root, index = self._history(workspace)
+        with index.lock:
+            directories = _run_directories(root)
+            return self._runs(index, directories), self._polls(index, directories)
 
     def path_for(self, workspace: Path, run_id: str) -> Path:
         """Return a safe run directory path."""
@@ -145,6 +238,10 @@ class DeliveryRunStore:
 
         path = self.path_for(workspace, run_id) / "run.json"
         _reject_symlink(path)
+        return self._read_run(path, run_id)
+
+    @staticmethod
+    def _read_run(path: Path, run_id: str) -> DeliveryRun:
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -157,12 +254,12 @@ class DeliveryRunStore:
     def list(self, workspace: Path) -> tuple[DeliveryRun, ...]:
         """List valid Story receipts, ignoring other workflow folders."""
 
-        runs: list[DeliveryRun] = []
-        for run_id in self._run_ids(workspace):
-            try:
-                runs.append(self.load(workspace, run_id))
-            except PreflightError:
-                continue
+        root, index = self._history(workspace)
+        with index.lock:
+            return self._runs(index, _run_directories(root))
+
+    def _runs(self, index: _WorkspaceHistory, directories: _Directories) -> tuple[DeliveryRun, ...]:
+        runs = index.runs.refresh(directories, "run.json", self._read_run)
         return tuple(
             sorted(runs, key=lambda run: run.attempt_started_at or run.started_at, reverse=True)
         )
@@ -202,6 +299,10 @@ class DeliveryRunStore:
     def load_poll(self, workspace: Path, run_id: str) -> DeliveryPoll:
         path = self.path_for(workspace, run_id) / "poll.json"
         _reject_symlink(path)
+        return self._read_poll(path, run_id)
+
+    @staticmethod
+    def _read_poll(path: Path, run_id: str) -> DeliveryPoll:
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(payload, dict):
@@ -223,12 +324,14 @@ class DeliveryRunStore:
             raise PreflightError(f"Unable to read Delivery poll: {path}") from exc
 
     def list_polls(self, workspace: Path) -> tuple[DeliveryPoll, ...]:
-        polls: list[DeliveryPoll] = []
-        for run_id in self._run_ids(workspace):
-            try:
-                polls.append(self.load_poll(workspace, run_id))
-            except PreflightError:
-                continue
+        root, index = self._history(workspace)
+        with index.lock:
+            return self._polls(index, _run_directories(root))
+
+    def _polls(
+        self, index: _WorkspaceHistory, directories: _Directories
+    ) -> tuple[DeliveryPoll, ...]:
+        polls = index.polls.refresh(directories, "poll.json", self._read_poll)
         return tuple(sorted(polls, key=lambda poll: poll.started_at, reverse=True))
 
     def activity(self, workspace: Path, run_id: str) -> tuple[DeliveryActivity, ...]:
@@ -271,16 +374,6 @@ class DeliveryRunStore:
         ):
             entries.pop(0)
         _atomic_write(directory / "activity.json", entries)
-
-    def _run_ids(self, workspace: Path) -> tuple[str, ...]:
-        directory = WorkspaceLayout.from_root(workspace).control_dir / "runs"
-        if not directory.is_dir() or directory.is_symlink():
-            return ()
-        return tuple(
-            path.name
-            for path in directory.iterdir()
-            if path.is_dir() and not path.is_symlink() and _RUN_ID.fullmatch(path.name)
-        )
 
     def notification_sent(
         self, workspace: Path, run_id: str, event: DeliveryEvent, *, attempt: int

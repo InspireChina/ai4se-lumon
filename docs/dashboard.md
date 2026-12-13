@@ -182,9 +182,14 @@ their trace IDs cannot be inferred from Lumon's run IDs.
 
 Available in Lumon 1.4.13, alongside multiline Auto Delivery trigger prompts.
 
-The Auto Delivery page reuses the earlier Dashboard's **Current progress**,
-**Delivery history**, and **Scheduler activity** layout. It refreshes every
-three seconds while open and supports inspecting a recorded Story or poll.
+Auto Delivery shows **Current progress** and **Delivery history** first.
+**Scheduler activity** loads in the background. Continue and Delete stay
+disabled until the first full history check finishes. Opening a row loads
+its activity without requesting the history list again.
+
+The page refreshes every three seconds. Each refresh checks local receipt
+files for changes and reuses unchanged records in memory. The Dashboard shows
+up to 50 Stories and 50 scheduler checks for the selected Workspace.
 Running elapsed times tick locally every second without extra API requests.
 Only a running Story's active stage shows a sweeping line and spinner; terminal
 states stay static and retain their recorded duration. Reduced-motion preferences
@@ -225,8 +230,11 @@ report `implementation`, `verification`, and `handoff` with
 returns without closing its claimed Story is failed, not reported as completed.
 Duplicate starts cannot overwrite a receipt. Dashboard history reads do not
 hold the Workspace execution lock. A separate receipt lock protects recovery
-when a poll still appears to be running. Recovery only updates local records
-and leaves an unknown interruption time unset.
+when a poll still appears to be running. The initial request with
+`include_polls=false` skips recovery. The full request checks for interrupted
+polls across the entire history, including older checks outside the visible
+list. Recovery only updates local records and leaves an unknown interruption
+time unset.
 
 Configure eligibility in the current Workspace's Jira trigger query and delivery
 instructions in its execution prompt. Lumon does not add project-specific Jira
