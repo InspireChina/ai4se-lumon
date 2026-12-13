@@ -2016,3 +2016,88 @@ def test_resumed_turns_skip_unchanged_repositories_and_refresh_on_change(
         in (runner.prompts[2])
     )
     assert "<repository-freshness>" in runner.prompts[2]
+
+
+@pytest.mark.parametrize("kind", ["story", "technical"])
+def test_feishu_planning_turns_send_full_revisions_and_keep_the_transcript(
+    reload_runtime: ReloadRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    SkillInstaller().install()
+    runtime = reload_runtime
+    runner = FakeRunner()
+    runtime.service.agent_runner = runner
+    attachments: list[tuple[str, str]] = []
+    flow_id = f"lumon-{kind}-planning"
+    title = "# Story" if kind == "story" else "## Technical Plan"
+    original = f"{title}\n\n### Goal\nShow a warning\n\n### Scope\nWeb"
+    updated = original.replace("Web", "Web and iOS")
+    marker = f'<lumon-flow>{{"flow_id":"{flow_id}","status":"selected"}}</lumon-flow>'
+
+    async def send_file(message: InboundMessage, filename: str, markdown: str) -> None:
+        assert message.chat_id == "oc-reload"
+        if message.event_id == "fallback":
+            raise AgentRuntimeError("upload failed")
+        attachments.append((filename, markdown))
+
+    monkeypatch.setattr(runtime.channel, "reply_markdown_file", send_file)
+
+    async def turn(event: str, request: str, response: str) -> None:
+        runner.next_final_text = f"{marker}\n{response}"
+        await runtime.service.handle_message(replace(reload_message(event), text=request))
+        await runtime.service.wait_for_idle()
+
+    async def run() -> None:
+        await turn("ask", f"Plan a {kind} draft", "Which platforms?")
+        await turn("first", "Web", f"First draft\n<lumon-draft>\n{original}\n</lumon-draft>")
+        await turn("edit", "Add iOS", f"Added iOS\n<lumon-draft>\n{updated}\n</lumon-draft>")
+        await turn(
+            "fallback", "Add help", f"Added help\n<lumon-draft>{updated}\nHelp</lumon-draft>"
+        )
+        await turn("partial", "Show again", f"Current draft\n<lumon-draft>{updated}")
+        await runtime.service.stop()
+
+    asyncio.run(run())
+    assert [body for _, body in attachments] == [original, updated]
+    assert attachments[0][0] != attachments[1][0]
+    prefix = "story-" if kind == "story" else "technical-plan-"
+    assert all(name.startswith(prefix) and name.endswith(".md") for name, _ in attachments)
+    assert "Which platforms?" in runtime.channel.replies
+    assert "Added iOS" in runtime.channel.replies
+    assert f"Added help\n\n{updated}\nHelp" in runtime.channel.replies
+    assert runtime.channel.replies[-1] == f"Current draft\n{updated}"
+    assert all("<lumon-" not in reply for reply in runtime.channel.replies)
+    assert runner.agent_session_ids == [None] + ["provider-session-1"] * 4
+    assert all(f"id: {flow_id};" in prompt for prompt in runner.prompts)
+    with sqlite3.connect(runtime.service.session_store.path) as db:
+        assert db.execute("SELECT DISTINCT flow_id FROM runs").fetchall() == [(flow_id,)]
+        replies = db.execute("SELECT text FROM messages WHERE direction='outbound'").fetchall()
+    assert (f"Added iOS\n\n{updated}",) in replies
+
+
+def test_unselected_planning_output_stays_inline_and_empty_markers_fail(
+    reload_runtime: ReloadRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    SkillInstaller().install()
+    runtime = reload_runtime
+    runner = FakeRunner()
+    runtime.service.agent_runner = runner
+
+    async def run() -> None:
+        runner.next_final_text = "Revised\n<lumon-draft># Story\nScope</lumon-draft>"
+        await runtime.service.handle_message(reload_message("unselected"))
+        await runtime.service.wait_for_idle()
+        assert runtime.channel.replies[-1] == "Revised\n# Story\nScope"
+        runner.next_final_text = "<lumon-draft> </lumon-draft>"
+        await runtime.service.handle_message(reload_message("empty"))
+        await runtime.service.wait_for_idle()
+        await runtime.service.stop()
+
+    asyncio.run(run())
+    assert all(reply.strip() and "<lumon-" not in reply for reply in runtime.channel.replies)
+    with sqlite3.connect(runtime.service.session_store.path) as db:
+        assert db.execute("SELECT status, flow_id FROM runs ORDER BY rowid").fetchall() == [
+            ("succeeded", None),
+            ("failed", None),
+        ]

@@ -156,6 +156,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("refreshes live progress and inspects
     expect(container.textContent).toContain("1m2s");
     expect(container.querySelectorAll(".delivery-stages .is-running")).toHaveLength(1);
     expect(container.querySelector(".delivery-stages .is-running .spin")).not.toBeNull();
+    expect(container.querySelectorAll(".delivery-stages .delivery-stage-dot")).toHaveLength(1);
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
     expect(container.querySelector(".delivery-facts")?.textContent).toContain("1m3s");
     expect(fetch.mock.calls).toEqual([["workspace-1", "runs"], ["workspace-1"]]);
@@ -341,7 +342,7 @@ it.each(["idle", "running", "failed"] as const)("never shows a scheduler-only %s
   }
 });
 
-it.each(["failed", "blocked", "completed"] as const)("does not animate or advance a %s Story while its poll is still running", async (state) => {
+it.each(["failed", "blocked", "stopped", "completed"] as const)("does not animate or advance a %s Story while its poll is still running", async (state) => {
   vi.useFakeTimers(); vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   localStorage.setItem("lumon.locale", "en");
   const fetch = vi.spyOn(dashboardApi, "getDeliveryHistory").mockResolvedValue({
@@ -355,6 +356,9 @@ it.each(["failed", "blocked", "completed"] as const)("does not animate or advanc
     await act(async () => root.render(<I18nProvider><DeliveryHistoryPanel workspaceId="workspace-1" onError={vi.fn()} /></I18nProvider>));
     expect(container.querySelector(".delivery-stages .is-running")).toBeNull();
     expect(container.querySelector(".delivery-stages .spin")).toBeNull();
+    if (state !== "completed") {
+      expect(container.querySelector(`.delivery-stages .is-${state}[aria-current=step] svg`)).not.toBeNull();
+    }
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
     expect(container.querySelector(".delivery-facts")?.textContent).toContain("0m12s");
     expect(fetch.mock.calls).toEqual([["workspace-1", "runs"], ["workspace-1"]]);

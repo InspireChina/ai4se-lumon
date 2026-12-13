@@ -78,48 +78,10 @@
 .automation-page .panel-heading { padding: 15px 22px; flex-wrap: wrap; gap: 12px; }
 .automation-page .panel-heading h2 { font-size: 16px; }
 .automation-page .panel-heading .button { min-height: 33px; padding: 0 12px; }
-.automation-page .delivery-progress-body { padding: 19px 22px; }
-.automation-page .delivery-facts { grid-template-columns: 2fr 1fr 1.4fr .7fr; gap: 16px; }
+.automation-page .delivery-facts { grid-template-columns: 2fr 1fr 1.4fr .9fr; }
 .automation-page .scan-progress-panel .delivery-facts { grid-template-columns: 1.35fr 1fr 1fr .8fr 1.65fr .8fr; }
-.automation-page .delivery-facts > div { gap: 6px; font-size: 14px; }
-.automation-page .delivery-facts > div + div { border-left: 1px solid var(--line-soft); padding-left: 20px; }
-.automation-page .delivery-facts > div > span:not(.status-pill) { font-size: 12px; }
 .automation-page .delivery-facts .delivery-progress-story { font-weight: 500; }
-.automation-page .delivery-stages {
-  display: flex;
-  align-items: center;
-  gap: 13px;
-  margin: 22px 0 0;
-  padding: 17px 20px;
-  border-radius: 10px;
-  background: var(--surface);
-}
-.automation-page .delivery-stages li {
-  flex: auto;
-  border: 0;
-  padding: 0;
-  font-weight: 500;
-  font-size: 13px;
-  line-height: 1.45;
-  gap: 9px;
-}
-.automation-page .delivery-stages li:last-child { flex: none; }
-.automation-page .delivery-stages li:not(:last-child)::after {
-  content: "";
-  flex: 1;
-  margin-left: 4px;
-  border-top: 1px solid #d7dfeb;
-}
-.automation-page .delivery-stages .is-complete:not(:last-child)::after { border-color: #a5d8bd; }
-.automation-page .scan-stages li { text-wrap: balance; }
-.automation-page .scan-stages li:not(:last-child)::after { flex: 1 0 18px; }
-.automation-page .delivery-stages .is-running::before { content: none; }
-.automation-page .delivery-stage-marker { width: 25px; height: 25px; background: #e8ecf3; }
-.automation-page .is-complete .delivery-stage-marker { background: #ddf3e8; color: #18704b; }
-.automation-page .is-active .delivery-stage-marker { background: var(--accent); color: var(--on-accent); box-shadow: 0 0 0 4px var(--accent-soft); }
-.automation-page .is-active { color: var(--accent-ink); }
-.automation-page .is-failed { color: #a43d36; }
-.automation-page .is-failed .delivery-stage-marker { background: #a43d36; box-shadow: none; }
+.automation-page .delivery-facts .delivery-story-key { color: var(--copper); font-size: 12px; font-variant-numeric: tabular-nums; }
 .automation-page .delivery-rework, .automation-page .scan-failure-details { margin-top: 16px; }
 .automation-page .delivery-activity-details { margin-top: 18px; padding-top: 15px; }
 .automation-page .delivery-activity-details > summary { font-size: 13px; color: var(--ink); font-weight: 500; }
@@ -150,25 +112,13 @@
 
 @container automation (max-width: 930px) {
   .automation-page .scan-progress-panel .delivery-facts { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .automation-page .scan-progress-panel .delivery-facts > div:nth-child(4) { padding: 0; border: 0; }
   .automation-page .scan-history-table :is(th, td) { padding: 12px; white-space: normal; }
-  .automation-page .delivery-stages { gap: 9px; padding: 16px; }
 }
 @container automation (max-width: 750px) {
   .automation-page .delivery-facts, .automation-page .scan-progress-panel .delivery-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .automation-page .delivery-facts > div + div { padding-left: 0; border: 0; }
-  .automation-page .delivery-stages { padding: 12px; gap: 6px; }
-  .automation-page .delivery-stages li { font-size: 12px; gap: 6px; }
-  .automation-page .delivery-stage-marker { width: 21px; height: 21px; }
 }
 @container automation (max-width: 700px) {
   .automation-page .panel-heading, .automation-page .delivery-progress-body { padding: 15px; }
-  .automation-page .delivery-stages { align-items: stretch; flex-direction: column; gap: 0; }
-  .automation-page .delivery-stages li { position: relative; font-size: 13px; gap: 10px; }
-  .automation-page .delivery-stages li:not(:last-child) { margin-bottom: 12px; }
-  .automation-page .delivery-stages li:not(:last-child)::after {
-    position: absolute; top: 100%; left: 10px; margin: 0; height: 12px; border-top: 0; border-left: 1px solid var(--line);
-  }
   .automation-page .section-tabs { gap: 12px; }
   .automation-page .section-tabs button { font-size: 13px; gap: 5px; }
   .automation-page .section-tabs button svg { display: none; }

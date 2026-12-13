@@ -31,6 +31,12 @@ from lumon.agents.agent.model import (
     RecalledMessage,
     WorkspaceContext,
 )
+from lumon.agents.agent.planning import (
+    PlanningBrief,
+    PlanningDraft,
+    extract_draft,
+    strip_draft_tags,
+)
 from lumon.agents.agent.prompt import feishu_source_rules_text, has_feishu_source_markers
 from lumon.agents.agent.reference_context import (
     ChatAttachmentEvidence,
@@ -49,6 +55,7 @@ from lumon.agents.agent.steering_policy import steering_policy
 from lumon.agents.agent.workspace_context import WorkspaceContextBuilder
 from lumon.errors import AgentConfigError, AgentRuntimeError, LumonError
 from lumon.flows.catalog import FlowCatalog
+from lumon.flows.model import FlowBrief
 from lumon.flows.protocol import extract_flow_selection
 from lumon.observability import (
     AgentTelemetry,
@@ -409,7 +416,7 @@ class AgentService:
                     raise AgentRuntimeError("Agent runtime is not ready.")
                 stage = "resolve_workspace"
                 async with trace.span("workspace.resolve") as workspace_span:
-                    context = context_builder.resolve_workspace()
+                    context = context_builder.resolve_workspace(interactive=True)
                     workspace_span.update(metadata={"workspace_id": str(context.workspace_id)})
                 workspace_id = context.workspace_id
                 workspace_path = context.path
@@ -555,7 +562,8 @@ class AgentService:
                                     final_text=cleaned_result_text,
                                     flow_id=result.flow_id or marker_flow_id,
                                 )
-                            flow_id = _validated_flow_id(result.flow_id, context)
+                            flow = _validated_flow(result.flow_id, context)
+                            flow_id = flow.flow_id if flow else None
                             usage.flow_id = flow_id
                             usage.status = result.status
                         if flow_id is not None:
@@ -599,15 +607,27 @@ class AgentService:
                     self._thread_repositories[resume_session_id] = context.repositories
                 status = result.status
                 error_code = result.error_code.value if result.error_code is not None else None
+                draft = None
                 if result.status == "succeeded" and result.final_text:
                     stage = "sanitize_final_text"
                     final_text = sanitize_output(result.final_text)
+                    if isinstance(flow, PlanningBrief):
+                        draft = extract_draft(final_text, flow.flow_id, self._now())
+                    if draft:
+                        final_text = draft.transcript
+                    elif any(isinstance(brief, PlanningBrief) for brief in context.flow_briefs):
+                        final_text = strip_draft_tags(final_text)
+                if status == "succeeded" and final_text:
                     stage = "send_final_reply"
                     async with trace.span(
                         "feishu.reply",
                         metadata={"reply_type": "final"},
                     ) as reply_span:
-                        delivered = await self._send(message, final_text)
+                        delivered = (
+                            await self._send_draft(message, draft)
+                            if draft
+                            else await self._send(message, final_text)
+                        )
                         reply_metadata = _reply_metadata(delivered)
                         reply_span.update(metadata=reply_metadata)
                         trace.update(metadata=reply_metadata)
@@ -874,6 +894,15 @@ class AgentService:
         except (LumonError, OSError):
             self.session_store.mark_event_status(message.event_id, "failed")
             await self._send(message, "追加訊息未能送入任務，請重試；若要停止操作，請輸入 /pause。")
+
+    async def _send_draft(self, message: InboundMessage, draft: PlanningDraft) -> bool:
+        if self._channel is None:
+            return False
+        try:
+            await self._channel.reply_markdown_file(message, draft.filename, draft.markdown)
+        except AgentRuntimeError:
+            return await self._send(message, draft.transcript)
+        return not draft.summary or await self._send(message, draft.summary)
 
     async def _send(self, message: InboundMessage, text: str) -> bool:
         if self._channel is None:
@@ -1345,11 +1374,14 @@ def _append_reference_context(
     return f"{prompt}\n\n{references.text}" if references.text else prompt
 
 
-def _validated_flow_id(flow_id: str | None, context: WorkspaceContext) -> str | None:
-    """Keep only a flow ID present in the current Workspace catalog."""
+def _validated_flow(flow_id: str | None, context: WorkspaceContext) -> FlowBrief | None:
+    """Recognize offered planning Skills and currently enabled Workspace flows."""
 
     if not isinstance(flow_id, str) or not flow_id.strip():
         return None
     normalized = flow_id.strip()
-    available_ids = {brief.flow_id for brief in FlowCatalog(context.path).discover().briefs}
-    return normalized if normalized in available_ids else None
+    for brief in context.flow_briefs:
+        if isinstance(brief, PlanningBrief) and brief.flow_id == normalized:
+            return brief
+    available = FlowCatalog(context.path).discover().briefs
+    return next((brief for brief in available if brief.flow_id == normalized), None)

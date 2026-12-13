@@ -35,7 +35,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("tracks real phases and ticks elapsed
     expect(container.querySelectorAll(".scan-stages li")).toHaveLength(3);
     const notification = () => container.querySelector(".scan-stages li:last-child")!;
     expect(notification().textContent).toContain(translate(locale, "autoScan.stage.feishu"));
-    expect(notification().querySelector(".delivery-stage-marker")?.textContent).toBe("3");
+    expect(container.querySelectorAll(".scan-stages .delivery-stage-dot")).toHaveLength(2);
     expect(container.querySelectorAll(".is-running")).toHaveLength(1);
     expect(container.querySelector("[aria-current=step]")?.textContent).toContain(translate(locale, "autoScan.stage.review"));
     expect(container.querySelector(".is-running .spin")).not.toBeNull();
@@ -51,7 +51,8 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("tracks real phases and ticks elapsed
     }] };
     await render(publishing);
     expect(container.querySelector("[aria-current=step]")?.textContent).toContain(translate(locale, "autoScan.stage.publish"));
-    expect(notification().querySelector(".delivery-stage-marker")?.textContent).toBe("4");
+    expect(container.querySelectorAll(".scan-stages li")).toHaveLength(4);
+    expect(notification().querySelector(".delivery-stage-dot")).not.toBeNull();
     expect(container.querySelector(".scan-jira-links a")?.getAttribute("href")).toBe("https://test.atlassian.net/browse/TEST-1");
     await render({ ...publishing, phase: "completed", state: "completed_with_findings", hook_results: ["notification: sent"] });
     expect(container.querySelectorAll(".scan-stages .is-complete")).toHaveLength(4);

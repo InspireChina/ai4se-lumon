@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 from lumon.agents.agent.config import AgentConfig
 from lumon.agents.agent.model import AgentChannelContext, Message, WorkspaceContext
+from lumon.agents.agent.planning import planning_briefs
 from lumon.agents.agent.prompt import PromptRenderer
 from lumon.agents.agent.soul import SoulLoader
 from lumon.capabilities.catalog import CapabilityCatalog
@@ -15,6 +16,7 @@ from lumon.capabilities.model import CapabilityBrief
 from lumon.errors import AgentRuntimeError, WorkspaceNotFoundError
 from lumon.flows.catalog import FlowCatalog
 from lumon.flows.model import FlowBrief, FlowDefinition
+from lumon.skills.installer import SkillInstaller
 from lumon.workspace.config import load_workspace_config
 from lumon.workspace.layout import WorkspaceLayout
 from lumon.workspace.manifest import load_manifest
@@ -38,7 +40,7 @@ class WorkspaceContextBuilder:
         self.prompt_renderer = prompt_renderer or PromptRenderer()
 
     def resolve_workspace(
-        self, *, automation: Literal["scan", "delivery"] | None = None
+        self, *, automation: Literal["scan", "delivery"] | None = None, interactive: bool = False
     ) -> WorkspaceContext:
         """Resolve the configured or unique Workspace and validate its identity."""
 
@@ -67,6 +69,14 @@ class WorkspaceContextBuilder:
 
         agents_text = _read_agents(layout.agents_instructions)
         flow_snapshot = FlowCatalog(layout.root).discover()
+        flows = flow_snapshot.briefs
+        if interactive and automation is None:
+            flows += planning_briefs(
+                flow_snapshot,
+                skills_root=SkillInstaller().skills_root,
+                state_root=self.registry.layout.root,
+                workspace_id=manifest.workspace_id,
+            )
         capability_snapshot = CapabilityCatalog(layout.root).discover()
         records = workspace_config.repositories
         if automation == "scan":
@@ -83,7 +93,7 @@ class WorkspaceContextBuilder:
             workspace_config_path=layout.workspace_config,
             agents_text=agents_text,
             repositories=repositories,
-            flow_briefs=flow_snapshot.briefs,
+            flow_briefs=flows,
             capability_briefs=capability_snapshot.briefs,
         )
 

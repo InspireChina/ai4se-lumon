@@ -494,6 +494,7 @@ def test_group_reply_creates_a_thread_for_a_top_level_message(
 
         await channel.connect(handler)
         await channel.reply(message, "answer")
+        await channel.reply_markdown_file(message, "story.md", "# 故事")
         await channel.disconnect()
 
     asyncio.run(run())
@@ -505,7 +506,12 @@ def test_group_reply_creates_a_thread_for_a_top_level_message(
             "oc_1",
             {"markdown": "answer"},
             {"reply_to": "om_1", "reply_in_thread": True},
-        )
+        ),
+        (
+            "oc_1",
+            {"file": {"source": "# 故事".encode(), "file_name": "story.md"}},
+            {"reply_to": "om_1", "reply_in_thread": True},
+        ),
     ]
 
 
@@ -533,13 +539,17 @@ def test_private_reply_is_sent_without_a_reply_target(
 
         await channel.connect(handler)
         await channel.reply(message, "answer")
+        await channel.reply_markdown_file(message, "story.md", "# 故事")
         await channel.disconnect()
 
     asyncio.run(run())
 
     sdk_channel = _FakeSdkChannel.instance
     assert sdk_channel is not None
-    assert sdk_channel.sent == [("oc_1", {"markdown": "answer"}, {})]
+    assert sdk_channel.sent == [
+        ("oc_1", {"markdown": "answer"}, {}),
+        ("oc_1", {"file": {"source": "# 故事".encode(), "file_name": "story.md"}}, {}),
+    ]
 
 
 @pytest.mark.parametrize("kind", ["image", "file"])

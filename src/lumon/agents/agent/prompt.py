@@ -9,6 +9,7 @@ from string import Template
 from typing import Literal
 
 from lumon.agents.agent.model import AgentChannelContext, Message, WorkspaceContext
+from lumon.agents.agent.planning import PLANNING_RULES, PlanningBrief
 from lumon.capabilities.model import CapabilityBrief
 from lumon.errors import AgentConfigError
 from lumon.flows.model import FlowBrief, FlowDefinition
@@ -284,13 +285,21 @@ def _prompt_value(value: str | None) -> str:
 def _render_available_flows(
     flow_briefs: tuple[FlowBrief, ...], *, allow_selection: bool = True
 ) -> str:
-    if not flow_briefs:
+    planning = [flow for flow in flow_briefs if isinstance(flow, PlanningBrief)]
+    workspace = [flow for flow in flow_briefs if not isinstance(flow, PlanningBrief)]
+    if not workspace and not (allow_selection and planning):
         return ""
     lines = ["<available-flows>"]
     if allow_selection:
         lines.append(_FLOW_SELECTION_RULE)
-    for flow in flow_briefs:
+    for flow in workspace:
         lines.append(f"- id: {flow.flow_id}; brief: {flow.brief}; full detail: {flow.path}")
+    if allow_selection and planning:
+        lines.extend([PLANNING_RULES, planning[0].jira_target])
+        for flow in planning:
+            lines.append(
+                f"- id: {flow.flow_id}; brief: {flow.brief}; full detail: Skill {flow.flow_id}"
+            )
     return "\n".join([*lines, "</available-flows>", "", ""])
 
 

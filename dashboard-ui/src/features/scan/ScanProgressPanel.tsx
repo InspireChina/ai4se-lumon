@@ -1,6 +1,7 @@
-import { AlertCircle, Check, CircleHelp, Clock3, LoaderCircle, Minus, RefreshCw, Square } from "lucide-react";
+import { Clock3, LoaderCircle, RefreshCw, Square } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useI18n } from "../../shared/i18n";
+import { WorkflowStage, type StageState } from "../../shared/WorkflowStage";
 import type { ScanRun } from "../../shared/types";
 import { ScanFailureDetails } from "./ScanFailureDetails";
 
@@ -64,18 +65,18 @@ export function ScanProgressPanel({ run, loading, unavailable, stopping = false,
           <div><span>{t("autoScan.started")}</span><strong>{new Date(run.started_at).toLocaleString(locale, { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</strong></div>
           <div><span>{t("autoScan.duration")}</span><strong className="scan-progress-duration">{scanDuration(run, now)}</strong></div>
         </div>
-        <ol className={`delivery-stages scan-stages ${stages.length === 3 ? "has-publication" : ""}`} aria-label={t("autoScan.stages")}>
+        <ol className="delivery-stages scan-stages" aria-label={t("autoScan.stages")}>
           {stages.map((stage, index) => {
-            const complete = successful || index < stageIndex;
             const active = index === stageIndex && !successful;
-            const running = active && live;
-            const failed = active && (run.state === "failed" || run.state === "completed_with_failures");
-            return <li key={stage} className={complete ? "is-complete" : active ? `is-active ${running ? "is-running" : ""} ${failed ? "is-failed" : ""}` : ""} aria-current={active ? "step" : undefined}>
-              <span className="delivery-stage-marker">{complete ? <Check size={13} aria-hidden="true" /> : running ? <LoaderCircle size={13} className="spin" aria-hidden="true" /> : active && run.state === "stopped" ? <Square size={13} aria-hidden="true" /> : active && !live ? <AlertCircle size={13} aria-hidden="true" /> : index + 1}</span>
-              <span>{labels[stage]}</span>
-            </li>;
+            let state: StageState = "pending";
+            if (successful || index < stageIndex) state = "complete";
+            else if (active && live) state = "running";
+            else if (active && run.state === "stopped") state = "stopped";
+            else if (active && (run.state === "failed" || run.state === "completed_with_failures")) state = "failed";
+            else if (active) state = "unknown";
+            return <WorkflowStage key={stage} label={labels[stage]} current={active} state={state} />;
           })}
-          <FeishuStage run={run} step={stages.length + 1} />
+          <FeishuStage run={run} />
         </ol>
         {jiraLinks.length > 0 && <p className="scan-jira-links">
           <span>Jira</span>
@@ -96,21 +97,17 @@ function feishuOutcome(run: ScanRun) {
   return run.state === "running" ? "pending" : "unknown";
 }
 
-function FeishuStage({ run, step }: { run: ScanRun; step: number }): React.JSX.Element {
+function FeishuStage({ run }: { run: ScanRun }): React.JSX.Element {
   const { t } = useI18n();
   const label = t("autoScan.stage.feishu");
-  const { Icon, className, text, hint } = {
-    pending: { Icon: null, className: "", text: label, hint: undefined },
-    sent: { Icon: Check, className: "is-complete", text: label, hint: t("autoScan.completed") },
-    failed: { Icon: AlertCircle, className: "is-failed", text: t("autoScan.feishuFailed"), hint: undefined },
-    skipped: { Icon: Minus, className: "is-skipped", text: t("autoScan.feishuSkipped"), hint: undefined },
-    unknown: { Icon: CircleHelp, className: "is-unknown", text: label, hint: t("autoScan.notRecorded") },
-  }[feishuOutcome(run)];
-
-  return <li className={className} title={hint}>
-    <span className="delivery-stage-marker">{Icon ? <Icon size={13} aria-hidden="true" /> : step}</span>
-    <span>{text}{hint && <span className="sr-only"> {hint}</span>}</span>
-  </li>;
+  const outcome = feishuOutcome(run);
+  switch (outcome) {
+    case "sent": return <WorkflowStage state="complete" label={label} hint={t("autoScan.completed")} />;
+    case "failed": return <WorkflowStage state="failed" label={t("autoScan.feishuFailed")} />;
+    case "skipped": return <WorkflowStage state="skipped" label={t("autoScan.feishuSkipped")} />;
+    case "unknown": return <WorkflowStage state="unknown" label={label} hint={t("autoScan.notRecorded")} />;
+    case "pending": return <WorkflowStage state="pending" label={label} />;
+  }
 }
 
 export function ScanStatus({ run }: { run: ScanRun }): React.JSX.Element {

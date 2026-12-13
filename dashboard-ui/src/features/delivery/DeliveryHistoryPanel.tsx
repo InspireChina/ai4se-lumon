@@ -1,4 +1,5 @@
-import { Activity, Check, ChevronDown, Clock3, History, LoaderCircle, Play, RefreshCw, RotateCcw, Square, Trash2 } from "lucide-react";
+import { Activity, ChevronDown, Clock3, History, LoaderCircle, Play, RefreshCw, Square, Trash2 } from "lucide-react";
+import { WorkflowStage, type StageState } from "../../shared/WorkflowStage";
 import { SectionTabs } from "../../shared/SectionTabs";
 import { Fragment, useEffect, useRef, useState } from "react";
 import { ApiError, dashboardApi } from "../../app/api";
@@ -180,14 +181,12 @@ export function DeliveryHistoryPanel({ workspaceId, onError }: {
           </div>
           <ol className="delivery-stages" aria-label={t("autoDelivery.stages")}>
             {stages.map((stage, index) => {
-              const complete = current.state === "completed" || index < stageIndex;
               const active = index === stageIndex && current.state !== "completed";
-              const running = active && current.state === "running";
-              const returned = stage === "verification" && phase === "implementation" && reworks.length > 0 && live;
-              return <li key={stage} className={complete ? "is-complete" : active ? `is-active ${running ? "is-running" : ""} ${current.state === "failed" || current.state === "blocked" ? "is-failed" : ""}` : returned ? "is-returned" : ""} aria-current={active ? "step" : undefined}>
-                <span className="delivery-stage-marker">{complete ? <Check size={13} /> : running ? <LoaderCircle size={13} className="spin" aria-hidden="true" /> : returned ? <RotateCcw size={13} aria-hidden="true" /> : index + 1}</span>
-                <span>{t(`autoDelivery.stage.${stage}`)}</span>
-              </li>;
+              let state: StageState = "pending";
+              if (current.state === "completed" || index < stageIndex) state = "complete";
+              else if (index === stageIndex) state = current.state;
+              else if (stage === "verification" && phase === "implementation" && reworks.length > 0 && live) state = "returned";
+              return <WorkflowStage key={stage} label={t(`autoDelivery.stage.${stage}`)} current={active} state={state} />;
             })}
           </ol>
           <DeliveryRework run={current} reworks={reworks} timeLabel={timeLabel} />
@@ -280,7 +279,8 @@ function StoryLink({ run, className, showKey = true }: {
   run: DeliveryRun; className: string; showKey?: boolean;
 }): React.JSX.Element {
   const label = showKey ? `[${run.story_key}] ${run.story_title}` : run.story_title;
-  return run.jira_url ? <a className={className} title={label} href={run.jira_url} target="_blank" rel="noreferrer">{label}</a> : <span className={className} title={label}>{label}</span>;
+  const content = showKey ? <><span className="delivery-story-key">[{run.story_key}]</span> {run.story_title}</> : run.story_title;
+  return run.jira_url ? <a className={className} title={label} href={run.jira_url} target="_blank" rel="noreferrer">{content}</a> : <span className={className} title={label}>{content}</span>;
 }
 
 function DeliveryStatus({ state }: { state: DeliveryRun["state"] | DeliveryPoll["state"] }): React.JSX.Element {

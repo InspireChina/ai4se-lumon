@@ -1,6 +1,6 @@
 import {
   ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronRight, Clock3,
-  Hash, History, ListFilter, LoaderCircle, Play, RotateCw, Square, Stethoscope,
+  History, ListFilter, LoaderCircle, Play, RotateCw, Square, Stethoscope,
   RotateCcw, X,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -9,8 +9,9 @@ import { DashboardIcon, IconTile } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import { describeSchedule } from "../../shared/schedule";
 import type { AutoTestHistory, AutoTestPreflight, AutoTestRun, AutoTestSettings } from "../../shared/types";
+import { WorkflowStage } from "../../shared/WorkflowStage";
 import { messages, type Copy } from "./autoTestLabels";
-import { caseStates, caseTotals, phaseLabel, stages } from "./reportStatus";
+import { caseStates, caseTotals, stages } from "./reportStatus";
 import { AutoTestWorkflowDialog } from "./AutoTestWorkflowDialog";
 import { AutoTestReport } from "./AutoTestReport";
 import "./autoTest.css";
@@ -55,7 +56,6 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
   const returnTo = useRef<{ origin: string; row: string } | undefined>(undefined);
   const [settings, setSettings] = useState<AutoTestSettings>();
   const [pending, setPending] = useState(false);
-  const [pilotIssue, setPilotIssue] = useState("");
   const [resetKey, setResetKey] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
   const preflightButton = useRef<HTMLButtonElement>(null);
@@ -125,9 +125,6 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
 
   const jiraConfigured = Boolean(settings?.jira_site && settings.jira_project);
   const configured = settings && jiraConfigured && Boolean(settings.trigger_jql);
-  const pilotKey = pilotIssue.trim().toUpperCase();
-  const validPilot = /^[A-Z][A-Z0-9_]*-[1-9][0-9]*$/.test(pilotKey)
-    && pilotKey.split("-")[0] === settings?.jira_project;
   const runs = history?.runs ?? [];
   const active = history?.active_run ?? undefined;
   const hasRunning = Boolean(active);
@@ -179,9 +176,8 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
     onError(null);
     try {
       await dashboardApi.resetAutoTestCard(workspaceId, run.run_id, ids);
-      returnTo.current = { origin: "auto-test-pilot-key", row: "auto-test-filter" };
+      returnTo.current = { origin: "auto-test-runs-title", row: "auto-test-filter" };
       setStatusFilter("");
-      setPilotIssue(run.issue_key);
       setResetKey(run.issue_key);
       setHistory(undefined);
       setSelection(undefined);
@@ -210,7 +206,6 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
 
   const visibleRuns = statusFilter ? runs.filter(run => run.status === statusFilter) : runs;
   const emptyHeading = runs.length ? copy.noMatch : copy.noRuns;
-  const canPilot = validPilot && jiraConfigured && history && !pending && !busy;
   return (
     <div className="page-stack auto-test">
       <div className="page-heading auto-test-heading">
@@ -272,7 +267,7 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
       <section className="panel auto-test-runs" aria-labelledby="auto-test-runs-title">
         <div className="panel-heading">
           <div className="auto-test-list-heading">
-            <h2 id="auto-test-runs-title">{copy.runs}</h2>
+            <h2 id="auto-test-runs-title" tabIndex={-1}>{copy.runs}</h2>
             {runs.length > 0 && <label className="auto-test-filter">
               <ListFilter size={14} aria-hidden="true" />
               <select id="auto-test-filter" value={statusFilter} aria-label={copy.status}
@@ -283,21 +278,6 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
               <ChevronDown size={13} aria-hidden="true" />
             </label>}
           </div>
-          <form className="auto-test-pilot" onSubmit={(event) => {
-            event.preventDefault();
-            if (!canPilot) return;
-            setResetKey("");
-            void perform(() => dashboardApi.startAutoTest(workspaceId, undefined, pilotKey));
-          }}>
-            <label>
-              <Hash size={14} aria-hidden="true" />
-              <input id="auto-test-pilot-key" className="text-input" value={pilotIssue} maxLength={80} aria-label={copy.pilotIssue}
-                placeholder={settings?.jira_project ? `${settings.jira_project}-123` : "QA-123"}
-                spellCheck={false} autoComplete="off" onChange={(event) => { setResetKey(""); setPilotIssue(event.target.value); }} />
-            </label>
-            <button type="submit" className="button button-secondary"
-              disabled={!canPilot}>{copy.pilot}</button>
-          </form>
         </div>
         {visibleRuns.length ? (
           <RunTable runs={visibleRuns} allRuns={runs} copy={copy} date={date} now={now} onOpen={openIssue} />
@@ -340,14 +320,9 @@ function RunningProgress({ run, pending, copy, date, now, onOpen, onStop }: {
       <ol className="delivery-stages auto-test-stages" aria-label={copy.progress}>
         {stages.map((stage, index) => {
           const current = index === stageIndex;
-          const complete = index < stageIndex;
-          return <li key={stage} className={complete ? "is-complete" : current ? `is-active${run.stopping ? "" : " is-running"}` : undefined}
-            aria-current={current ? "step" : undefined}>
-            <span className="delivery-stage-marker" aria-hidden="true">
-              {complete ? <Check size={13} /> : current && !run.stopping ? <LoaderCircle size={13} className="spin" /> : <span className="auto-test-stage-dot" />}
-            </span>
-            <span>{copy[stage]}</span>
-          </li>;
+          const running = current && !run.stopping;
+          return <WorkflowStage key={stage} label={copy[stage]} current={current}
+            state={index < stageIndex ? "complete" : running ? "running" : "pending"} />;
         })}
       </ol>
     </div>
@@ -378,7 +353,6 @@ function RunTable({ runs, allRuns, copy, date, now, onOpen }: {
       </thead>
       <tbody>
         {runs.map((run) => {
-          const phase = phaseLabel(run, copy);
           const showSite = allRuns.some((other) => other !== run && other.issue_key === run.issue_key);
           return <tr key={issueRowId(run)}>
             <th scope="row">
@@ -393,10 +367,7 @@ function RunTable({ runs, allRuns, copy, date, now, onOpen }: {
                 </span>
               </button>
             </th>
-            <td>
-              <RunStatus run={run} copy={copy} />
-              {phase && <span className="auto-test-table-phase">{phase}</span>}
-            </td>
+            <td><RunStatus run={run} copy={copy} /></td>
             <td className="auto-test-table-results"><RunResults run={run} copy={copy} /></td>
             <td className="auto-test-table-date">
               <time dateTime={run.started_at}>{date.format(new Date(run.started_at))}</time>

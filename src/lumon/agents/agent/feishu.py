@@ -285,6 +285,16 @@ class AgentFeishuChannel:
     async def reply(self, message: InboundMessage, text: str) -> None:
         """Reply in the source chat and thread without exposing SDK details."""
 
+        await self._reply(message, {"markdown": text})
+
+    async def reply_markdown_file(
+        self, message: InboundMessage, filename: str, markdown: str
+    ) -> None:
+        """Upload a generated draft as bytes to the same chat or group thread."""
+
+        await self._reply(message, {"file": {"source": markdown.encode(), "file_name": filename}})
+
+    async def _reply(self, message: InboundMessage, body: dict[str, object]) -> None:
         if self._channel is None:
             raise AgentRuntimeError("Feishu channel is not connected.")
         options: dict[str, object] = {}
@@ -296,7 +306,7 @@ class AgentFeishuChannel:
         try:
             result = await self._channel.send(
                 message.chat_id,
-                {"markdown": text},
+                body,
                 options,
             )
         except Exception as exc:

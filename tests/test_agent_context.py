@@ -376,3 +376,51 @@ def test_source_rules_and_grouped_repositories_render_only_when_needed(tmp_path:
     assert "repositories: unchanged" in unchanged_resume
     assert "<repository-freshness>" not in unchanged_resume
     assert "`lark-cli mail +thread`" not in unchanged_resume
+
+
+def test_planning_skills_are_interactive_and_respect_workspace_choices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lumon.skills.settings import WorkspaceSkillSettings
+    from lumon.workspace.settings import JiraSettings, WorkspaceSettingsStore
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    state_root = tmp_path / "state"
+    target = _workspace(tmp_path, state_root, "planning")
+    builder = WorkspaceContextBuilder(_config(), WorkspaceRegistry(state_root))
+    assert not builder.resolve_workspace(interactive=True).flow_briefs
+    installer = SkillInstaller()
+    installer.install()
+    context = builder.resolve_workspace(interactive=True)
+    assert {item.flow_id for item in context.flow_briefs} == {
+        "lumon-story-planning",
+        "lumon-technical-planning",
+    }
+    assert not builder.resolve_workspace(automation="delivery").flow_briefs
+    assert not builder.resolve_workspace().flow_briefs
+    prompt = builder.build_prompt(context, (), "Create a story")
+    assert "No default Jira target" in prompt
+    assert "SKILL.md" in prompt and "Repository Mapping" in prompt
+    assert "最新完整 Markdown" in prompt and "重新等待用户明确批准" in prompt
+    assert "## 基于 Code Base" not in prompt
+    assert not list((target / "lumon/flows").glob("*.md"))
+
+    store = WorkspaceSettingsStore(state_root)
+    store.save(store.load(context.workspace_id).with_jira(JiraSettings("qa.atlassian.net", "QA")))
+    skill = installer.skills_root / "lumon-story-planning" / "SKILL.md"
+    WorkspaceSkillSettings(state_root).set_enabled(context.workspace_id, str(skill), False)
+    context = builder.resolve_workspace(interactive=True)
+    resumed = builder.build_resume_prompt("Revise the plan", flow_briefs=context.flow_briefs)
+    assert "lumon-story-planning" not in resumed
+    assert "lumon-technical-planning" in resumed
+    assert "qa.atlassian.net / QA" in resumed
+    assert "<lumon-draft>" in resumed
+
+    custom = FlowCatalog(target).create(
+        _flow_content().replace("test-case-generation", "lumon-technical-planning")
+    )
+    context = builder.resolve_workspace(interactive=True)
+    assert context.flow_briefs == (custom.flow_brief,)
+    assert "<lumon-draft>" not in builder.build_prompt(context, (), "hello")
+    FlowCatalog(target).save(custom.content.replace("enabled = true", "enabled = false"))
+    assert not builder.resolve_workspace(interactive=True).flow_briefs

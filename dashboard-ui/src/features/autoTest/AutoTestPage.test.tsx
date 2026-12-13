@@ -261,6 +261,9 @@ it("opens the running issue and switches between its saved attempts", async () =
     expect(runningCard.querySelector('[aria-current="step"]')?.textContent).toBe("Claiming Jira card");
     expect(runningCard.querySelector(".auto-test-stages")?.textContent).toContain("Preparing data");
     expect(mount.querySelectorAll(".auto-test-history tbody tr")).toHaveLength(2);
+    expect(mount.querySelector(".auto-test-history tbody td")?.textContent).toBe("Running");
+    expect(mount.querySelector(".auto-test-runs input")).toBeNull();
+    expect(mount.querySelector(".auto-test-runs")?.textContent).not.toContain("Run pilot");
     expect(mount.querySelector(".auto-test-open")?.textContent).toContain("2 runs");
     expect(mount.querySelector(".auto-test-open")?.textContent).toContain("example.atlassian.net");
     await act(async () => runningCard.querySelector<HTMLButtonElement>(".panel-heading button")!.click());
@@ -319,7 +322,7 @@ it("opens the running issue and switches between its saved attempts", async () =
   }
 });
 
-it("checks the environment and pilots only a valid issue without a trigger query", async () => {
+it("allows environment checks but disables Run now without a trigger query", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   localStorage.setItem("lumon.locale", "en");
   vi.spyOn(dashboardApi, "autoTestSettings").mockResolvedValue({
@@ -327,7 +330,6 @@ it("checks the environment and pilots only a valid issue without a trigger query
     qa_status: "IN QA", blocked_status: "Block",
   });
   vi.spyOn(dashboardApi, "autoTestHistory").mockResolvedValue({ runs: [], active_run: null, attempts: [], poll: null, starting: false });
-  const pilot = vi.spyOn(dashboardApi, "startAutoTest").mockResolvedValue({ accepted: true });
   const check = vi.spyOn(dashboardApi, "autoTestPreflight").mockResolvedValue({
     ready: false, checks: [
       { name: "Playwright Chromium", status: "ready", detail: "Local Chromium started." },
@@ -339,12 +341,6 @@ it("checks the environment and pilots only a valid issue without a trigger query
   document.body.append(mount);
   const root = createRoot(mount);
   const button = (label: string) => Array.from(mount.querySelectorAll("button")).find(item => item.textContent === label)!;
-  async function enter(input: HTMLInputElement, value: string): Promise<void> {
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-  }
   try {
     await act(async () => root.render(<I18nProvider><AutoTestPage workspaceId="ws" onSettings={vi.fn()} onError={vi.fn()} /></I18nProvider>));
     expect(mount.querySelector(".auto-test-running")).toBeNull();
@@ -358,13 +354,6 @@ it("checks the environment and pilots only a valid issue without a trigger query
     await act(async () => mount.querySelector<HTMLButtonElement>('.auto-test-diagnostics [aria-label="Close"]')!.click());
     expect(mount.querySelector(".auto-test-diagnostics")).toBeNull();
     expect(document.activeElement).toBe(button("Check environment"));
-    const input = mount.querySelector("input")!;
-    await enter(input, "OTHER-8");
-    expect(button("Run pilot").disabled).toBe(true);
-    await enter(input, "  qa-8  ");
-    expect(button("Run pilot").disabled).toBe(false);
-    await act(async () => button("Run pilot").click());
-    expect(pilot).toHaveBeenCalledWith("ws", undefined, "QA-8");
   } finally {
     await act(async () => root.unmount());
     mount.remove();
@@ -448,7 +437,7 @@ it("keeps the status filter and shows a shared blocker once without hiding other
   }
 });
 
-it("confirms a card reset, keeps failed attempts visible, then offers a fresh pilot by key", async () => {
+it("keeps attempts visible if reset fails and returns to history without starting a test on success", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   localStorage.setItem("lumon.locale", "en");
   const run: AutoTestRun = {
@@ -472,7 +461,7 @@ it("confirms a card reset, keeps failed attempts visible, then offers a fresh pi
   const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValue(true);
   const reset = vi.spyOn(dashboardApi, "resetAutoTestCard").mockRejectedValueOnce(new Error("Busy"))
     .mockImplementation(async () => { archived = true; });
-  const pilot = vi.spyOn(dashboardApi, "startAutoTest").mockResolvedValue({ accepted: true });
+  const start = vi.spyOn(dashboardApi, "startAutoTest").mockResolvedValue({ accepted: true });
   const onError = vi.fn();
   const mount = document.createElement("div");
   document.body.append(mount);
@@ -490,14 +479,9 @@ it("confirms a card reset, keeps failed attempts visible, then offers a fresh pi
     await act(async () => button("Reset").click());
     expect(reset).toHaveBeenLastCalledWith("ws", "latest", ["latest", "older"]);
     expect(mount.querySelector(".auto-test-open")).toBeNull();
-    expect(mount.querySelector(".auto-test-reset-done")?.textContent).toContain("QA-1");
-    const input = mount.querySelector<HTMLInputElement>("#auto-test-pilot-key")!;
-    expect(input.value).toBe("QA-1");
-    expect(document.activeElement).toBe(input);
-    expect(pilot).not.toHaveBeenCalled();
-    await act(async () => button("Run pilot").click());
-    expect(pilot).toHaveBeenCalledWith("ws", undefined, "QA-1");
-    expect(mount.querySelector(".auto-test-reset-done")).toBeNull();
+    expect(mount.querySelector(".auto-test-reset-done")?.textContent).toBe("QA-1 reset.");
+    expect(document.activeElement?.id).toBe("auto-test-runs-title");
+    expect(start).not.toHaveBeenCalled();
   } finally {
     await act(async () => root.unmount());
     mount.remove();
