@@ -15,7 +15,7 @@ Agent 是 Lumon 的本地 Workspace Agent。它通过飞书 WebSocket 长连接�
   `lumon/workspace.toml` 和 Repository metadata。
 - 使用当前配置的 Agent CLI 完成用户明确提出的 Workspace 内分析、命令和文件操作；
   对话使用本机 `codex app-server`，支持执行中追加输入。
-- 发送简短进度消息和最终回答。规划草稿随回复附上完整 Markdown 文件。
+- 发送简短进度消息和最终回答。规划草稿以 Markdown 全文直接显示在会话中。
 - 使用本地 SQLite 做 Session、消息去重、历史记录、运行结果和中断恢复。
 - 首次调用保存完整 bootstrap Prompt；后续调用复用 Codex 原生 Session，只发送新的用户消息，减少重复上下文。
 - 根据当前 Workspace 的 Flow ID 和 brief 语义选择最多一个适用流程，并在执行前读取流程文件的完整说明。
@@ -59,9 +59,9 @@ Lumon 会移除这个标记后再回复飞书，并把经过 Workspace 校验的
 2. 「补一条验收标准，已完成的问卷仍显示完成提示。」
 3. 「确认最新稿，请在 QA 项目创建这条 Jira Story。」
 
-首次出稿和每次修改时，Agent 用简短的消息说明变化和待确认事项，并用一份独立的
-`.md` 文件提供含未改章节的全文。文件名包含类型、UTC 时间和内容摘要值。
-如果上传失败，Lumon 在原会话中直接回复全文。只需澄清问题时不发文件。
+首次出稿和每次修改时，Agent 先简述变化和待确认事项，随后直接在会话中展示最新的
+Markdown 全文，包含未改动的章节。长稿会在同一会话中分条发送，无需下载附件。
+只需澄清问题或报告 Jira 写入结果时，Agent 会简短回复。
 
 - `lumon-story-planning` 用于起草、修订和确认 Story。新建时可不提供现有 Jira Key。
 - `lumon-technical-planning` 用于根据已确认的需求编写技术方案。可以说「为 QA-123

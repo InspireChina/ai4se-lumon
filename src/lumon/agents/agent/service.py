@@ -31,12 +31,7 @@ from lumon.agents.agent.model import (
     RecalledMessage,
     WorkspaceContext,
 )
-from lumon.agents.agent.planning import (
-    PlanningBrief,
-    PlanningDraft,
-    extract_draft,
-    strip_draft_tags,
-)
+from lumon.agents.agent.planning import PlanningBrief, strip_draft_tags
 from lumon.agents.agent.prompt import feishu_source_rules_text, has_feishu_source_markers
 from lumon.agents.agent.reference_context import (
     ChatAttachmentEvidence,
@@ -607,15 +602,10 @@ class AgentService:
                     self._thread_repositories[resume_session_id] = context.repositories
                 status = result.status
                 error_code = result.error_code.value if result.error_code is not None else None
-                draft = None
                 if result.status == "succeeded" and result.final_text:
                     stage = "sanitize_final_text"
                     final_text = sanitize_output(result.final_text)
-                    if isinstance(flow, PlanningBrief):
-                        draft = extract_draft(final_text, flow.flow_id, self._now())
-                    if draft:
-                        final_text = draft.transcript
-                    elif any(isinstance(brief, PlanningBrief) for brief in context.flow_briefs):
+                    if any(isinstance(brief, PlanningBrief) for brief in context.flow_briefs):
                         final_text = strip_draft_tags(final_text)
                 if status == "succeeded" and final_text:
                     stage = "send_final_reply"
@@ -623,11 +613,7 @@ class AgentService:
                         "feishu.reply",
                         metadata={"reply_type": "final"},
                     ) as reply_span:
-                        delivered = (
-                            await self._send_draft(message, draft)
-                            if draft
-                            else await self._send(message, final_text)
-                        )
+                        delivered = await self._send(message, final_text)
                         reply_metadata = _reply_metadata(delivered)
                         reply_span.update(metadata=reply_metadata)
                         trace.update(metadata=reply_metadata)
@@ -894,15 +880,6 @@ class AgentService:
         except (LumonError, OSError):
             self.session_store.mark_event_status(message.event_id, "failed")
             await self._send(message, "追加訊息未能送入任務，請重試；若要停止操作，請輸入 /pause。")
-
-    async def _send_draft(self, message: InboundMessage, draft: PlanningDraft) -> bool:
-        if self._channel is None:
-            return False
-        try:
-            await self._channel.reply_markdown_file(message, draft.filename, draft.markdown)
-        except AgentRuntimeError:
-            return await self._send(message, draft.transcript)
-        return not draft.summary or await self._send(message, draft.summary)
 
     async def _send(self, message: InboundMessage, text: str) -> bool:
         if self._channel is None:

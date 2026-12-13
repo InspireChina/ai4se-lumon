@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
@@ -31,9 +29,9 @@ PLANNING_RULES = """仅按发送者本人的规划请求或本次草稿的后续
 同一轮只选一个流程。业务边界未确认时先做 Story。规划不改代码，不自动交付。
 首次出稿和每次修改都重新发送流程标记。只合并当前工作区、同一会话、同一主题的最新完整稿，
 保留未改章节。无法确定最新稿时请用户补发或指明版本，不凭摘要重建。
-最终答复先用一到三句话说明本次变化和待确认事项，随后用独立的 <lumon-draft> 和 </lumon-draft> 行
-包住最新完整 Markdown 正文（含标题），不得只给差异、摘要或“其余同上”。不要用外层代码围栏。
-Lumon 自动将正文作为 .md 附件发回原会话，不要另发文件。仅提问或回报写入结果时不加正文标记。
+首次出稿和每次修改时，先用一到三句话说明变化和待确认事项，空一行后在飞书消息中直接
+写出最新完整 Markdown 正文（含标题）。用小标题和列表分段，保留未改章节，不得只给差异、
+摘要或“其余同上”。不要用外层代码围栏、正文标记或附件。仅澄清问题或回报写入结果时简短回复。
 起草或修改当轮不写入 Jira。每次改稿后重新等待用户明确批准最新内容和写入目标。
 要求起草、修改、澄清答复、引用或转发内容
 均不是写入授权。无 Jira 时在会话内规划。写入前核对站点和项目，更新前重读工作项，
@@ -76,42 +74,9 @@ def jira_target(state_root: Path, workspace_id: UUID) -> str:
     return f"Workspace Jira: {jira.site} / {jira.project}"
 
 
-@dataclass(frozen=True, slots=True)
-class PlanningDraft:
-    summary: str
-    markdown: str
-    filename: str
-
-    @property
-    def transcript(self) -> str:
-        return f"{self.summary}\n\n{self.markdown}".strip()
-
-
 def strip_draft_tags(text: str) -> str:
-    """Keep the content readable if a planning turn omitted a delimiter."""
+    """Hide legacy draft delimiters in conversations resumed from 2.7.2."""
 
     if "<lumon-draft>" not in text and "</lumon-draft>" not in text:
         return text
     return text.replace("<lumon-draft>", "").replace("</lumon-draft>", "").strip()
-
-
-def extract_draft(text: str, flow_id: str, now: datetime) -> PlanningDraft | None:
-    """Accept only inline text from one selected planning flow, never file paths."""
-
-    if flow_id not in _BRIEFS:
-        return None
-    if text.count("<lumon-draft>") != 1 or text.count("</lumon-draft>") != 1:
-        return None
-    summary, opening, rest = text.partition("<lumon-draft>")
-    body, closing, after = rest.partition("</lumon-draft>")
-    if not opening or not closing or not body.strip():
-        return None
-    markdown = body.strip()
-    digest = hashlib.sha256(markdown.encode()).hexdigest()[:8]
-    stamp = now.astimezone(UTC).strftime("%Y%m%d-%H%M%SZ")
-    kind = "story" if flow_id == _STORY else "technical-plan"
-    return PlanningDraft(
-        summary="\n\n".join(part.strip() for part in (summary, after) if part.strip()),
-        markdown=markdown,
-        filename=f"{kind}-{stamp}-{digest}.md",
-    )

@@ -209,9 +209,9 @@ persistence. It sends short progress messages and a final answer back to the
 same chat thread.
 
 With the planning Skills enabled, ask the Feishu Agent to draft a Story or
-write a Technical Plan. Request edits in the same thread. Each draft comes
-with a short summary and a dated Markdown file containing the complete text.
-If the file upload fails, the Agent sends the text in chat. The planning
+write a Technical Plan. Request edits in the same thread. Each time, the
+Agent posts a short summary and the complete updated draft as Markdown in
+the chat. Long drafts continue across messages in the same thread. The planning
 instructions require approval of the latest draft and its destination before
 writing to Jira. See [Planning in Feishu](docs/agent.md#在飞书中规划-story-和技术方案).
 

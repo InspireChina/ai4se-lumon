@@ -414,13 +414,15 @@ def test_planning_skills_are_interactive_and_respect_workspace_choices(
     assert "lumon-story-planning" not in resumed
     assert "lumon-technical-planning" in resumed
     assert "qa.atlassian.net / QA" in resumed
-    assert "<lumon-draft>" in resumed
+    for request in (prompt, resumed):
+        assert "在飞书消息中直接" in request
+        assert "<lumon-draft>" not in request
 
     custom = FlowCatalog(target).create(
         _flow_content().replace("test-case-generation", "lumon-technical-planning")
     )
     context = builder.resolve_workspace(interactive=True)
     assert context.flow_briefs == (custom.flow_brief,)
-    assert "<lumon-draft>" not in builder.build_prompt(context, (), "hello")
+    assert "在飞书消息中直接" not in builder.build_prompt(context, (), "hello")
     FlowCatalog(target).save(custom.content.replace("enabled = true", "enabled = false"))
     assert not builder.resolve_workspace(interactive=True).flow_briefs

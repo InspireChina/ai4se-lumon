@@ -493,8 +493,7 @@ def test_group_reply_creates_a_thread_for_a_top_level_message(
             return None
 
         await channel.connect(handler)
-        await channel.reply(message, "answer")
-        await channel.reply_markdown_file(message, "story.md", "# 故事")
+        await channel.reply(message, "Updated scope.\n\n# 故事\n\n- Web\n- iOS")
         await channel.disconnect()
 
     asyncio.run(run())
@@ -504,12 +503,7 @@ def test_group_reply_creates_a_thread_for_a_top_level_message(
     assert sdk_channel.sent == [
         (
             "oc_1",
-            {"markdown": "answer"},
-            {"reply_to": "om_1", "reply_in_thread": True},
-        ),
-        (
-            "oc_1",
-            {"file": {"source": "# 故事".encode(), "file_name": "story.md"}},
+            {"markdown": "Updated scope.\n\n# 故事\n\n- Web\n- iOS"},
             {"reply_to": "om_1", "reply_in_thread": True},
         ),
     ]
@@ -538,8 +532,7 @@ def test_private_reply_is_sent_without_a_reply_target(
             return None
 
         await channel.connect(handler)
-        await channel.reply(message, "answer")
-        await channel.reply_markdown_file(message, "story.md", "# 故事")
+        await channel.reply(message, "Updated scope.\n\n# 故事\n\n- Web\n- iOS")
         await channel.disconnect()
 
     asyncio.run(run())
@@ -547,8 +540,7 @@ def test_private_reply_is_sent_without_a_reply_target(
     sdk_channel = _FakeSdkChannel.instance
     assert sdk_channel is not None
     assert sdk_channel.sent == [
-        ("oc_1", {"markdown": "answer"}, {}),
-        ("oc_1", {"file": {"source": "# 故事".encode(), "file_name": "story.md"}}, {}),
+        ("oc_1", {"markdown": "Updated scope.\n\n# 故事\n\n- Web\n- iOS"}, {}),
     ]
 
 

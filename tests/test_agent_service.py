@@ -2027,20 +2027,12 @@ def test_feishu_planning_turns_send_full_revisions_and_keep_the_transcript(
     runtime = reload_runtime
     runner = FakeRunner()
     runtime.service.agent_runner = runner
-    attachments: list[tuple[str, str]] = []
     flow_id = f"lumon-{kind}-planning"
     title = "# Story" if kind == "story" else "## Technical Plan"
     original = f"{title}\n\n### Goal\nShow a warning\n\n### Scope\nWeb"
     updated = original.replace("Web", "Web and iOS")
+    revised = f"{updated}\n\n### Help\nContact support"
     marker = f'<lumon-flow>{{"flow_id":"{flow_id}","status":"selected"}}</lumon-flow>'
-
-    async def send_file(message: InboundMessage, filename: str, markdown: str) -> None:
-        assert message.chat_id == "oc-reload"
-        if message.event_id == "fallback":
-            raise AgentRuntimeError("upload failed")
-        attachments.append((filename, markdown))
-
-    monkeypatch.setattr(runtime.channel, "reply_markdown_file", send_file)
 
     async def turn(event: str, request: str, response: str) -> None:
         runner.next_final_text = f"{marker}\n{response}"
@@ -2049,30 +2041,33 @@ def test_feishu_planning_turns_send_full_revisions_and_keep_the_transcript(
 
     async def run() -> None:
         await turn("ask", f"Plan a {kind} draft", "Which platforms?")
-        await turn("first", "Web", f"First draft\n<lumon-draft>\n{original}\n</lumon-draft>")
-        await turn("edit", "Add iOS", f"Added iOS\n<lumon-draft>\n{updated}\n</lumon-draft>")
+        await turn("first", "Web", f"First draft\n\n{original}")
+        await turn("edit", "Add iOS", f"Added iOS\n\n{updated}")
+        await turn("help", "Add help", f"Added help\n\n{revised}")
         await turn(
-            "fallback", "Add help", f"Added help\n<lumon-draft>{updated}\nHelp</lumon-draft>"
+            "legacy", "Show again", f"Current draft\n<lumon-draft>\n{revised}\n</lumon-draft>"
         )
-        await turn("partial", "Show again", f"Current draft\n<lumon-draft>{updated}")
         await runtime.service.stop()
 
     asyncio.run(run())
-    assert [body for _, body in attachments] == [original, updated]
-    assert attachments[0][0] != attachments[1][0]
-    prefix = "story-" if kind == "story" else "technical-plan-"
-    assert all(name.startswith(prefix) and name.endswith(".md") for name, _ in attachments)
-    assert "Which platforms?" in runtime.channel.replies
-    assert "Added iOS" in runtime.channel.replies
-    assert f"Added help\n\n{updated}\nHelp" in runtime.channel.replies
-    assert runtime.channel.replies[-1] == f"Current draft\n{updated}"
-    assert all("<lumon-" not in reply for reply in runtime.channel.replies)
+    final_replies = [
+        text for text in runtime.channel.replies if text != "Test Agent 正在检查 Workspace 文件…"
+    ]
+    assert final_replies == [
+        "Which platforms?",
+        f"First draft\n\n{original}",
+        f"Added iOS\n\n{updated}",
+        f"Added help\n\n{revised}",
+        f"Current draft\n\n{revised}",
+    ]
     assert runner.agent_session_ids == [None] + ["provider-session-1"] * 4
     assert all(f"id: {flow_id};" in prompt for prompt in runner.prompts)
     with sqlite3.connect(runtime.service.session_store.path) as db:
         assert db.execute("SELECT DISTINCT flow_id FROM runs").fetchall() == [(flow_id,)]
-        replies = db.execute("SELECT text FROM messages WHERE direction='outbound'").fetchall()
-    assert (f"Added iOS\n\n{updated}",) in replies
+        replies = db.execute(
+            "SELECT text FROM messages WHERE direction='outbound' ORDER BY id"
+        ).fetchall()
+    assert [row[0] for row in replies] == final_replies
 
 
 def test_unselected_planning_output_stays_inline_and_empty_markers_fail(
