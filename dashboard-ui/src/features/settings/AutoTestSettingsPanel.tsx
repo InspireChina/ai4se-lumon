@@ -1,37 +1,15 @@
 import { ChevronDown, LoaderCircle, Save } from "lucide-react";
 import { useEffect, useState } from "react";
-import { ApiError, dashboardApi } from "../../app/api";
+import { ApiError } from "../../app/api";
 import { IconTile } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import { describeSchedule } from "../../shared/schedule";
-import type { AutoTestSettings, JiraColumn, JiraSettings } from "../../shared/types";
-import { AutoTestPlatforms } from "./AutoTestPlatforms";
+import type { AutoTestSettings, JiraColumn } from "../../shared/types";
+import type { JiraColumns } from "./jiraColumns";
 import { platformLabels } from "./platformLabels";
 
 type TestControls = Pick<AutoTestSettings,
   "enabled" | "schedule_expression" | "trigger_jql" | "qa_status" | "blocked_status">;
-
-function useJiraColumns(workspaceId: string, site: string, project: string) {
-  const [revision, reload] = useState(0);
-  const [lookup, setLookup] = useState<{ scope: string; columns: JiraColumn[] | null }>();
-  const scope = site && project ? `${workspaceId}/${site}/${project}/${revision}` : "";
-  useEffect(() => {
-    if (!scope) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    void dashboardApi.autoTestJiraColumns(workspaceId, signal).then(columns => {
-      if (!signal.aborted) setLookup({ scope, columns });
-    }).catch(() => {
-      if (!signal.aborted) setLookup({ scope, columns: null });
-    });
-    return () => controller.abort();
-  }, [scope, workspaceId]);
-  return {
-    configured: Boolean(scope),
-    columns: lookup?.scope === scope ? lookup.columns : undefined,
-    retry: () => reload(value => value + 1),
-  };
-}
 
 function resolveColumn(columns: JiraColumn[] | null | undefined, saved: string): string {
   const normalized = saved.trim().replace(/\s+/g, " ").toLowerCase();
@@ -40,9 +18,8 @@ function resolveColumn(columns: JiraColumn[] | null | undefined, saved: string):
   ))?.status ?? "";
 }
 
-export function AutoTestSettingsPanel({ workspaceId, jira, settings, onDirtyChange, onSave }: {
-  workspaceId: string;
-  jira?: JiraSettings;
+export function AutoTestSettingsPanel({ board, settings, onDirtyChange, onSave }: {
+  board: JiraColumns;
   settings?: AutoTestSettings;
   onDirtyChange: (dirty: boolean) => void;
   onSave: (update: Partial<AutoTestSettings>) => Promise<boolean>;
@@ -53,14 +30,10 @@ export function AutoTestSettingsPanel({ workspaceId, jira, settings, onDirtyChan
   const [draft, setDraft] = useState<TestControls>({ enabled, schedule_expression, trigger_jql, qa_status, blocked_status });
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string>();
-  const [platformDirty, setPlatformDirty] = useState(false);
   const controlsDirty = draft.enabled !== enabled || draft.schedule_expression !== schedule_expression
     || draft.trigger_jql !== trigger_jql || draft.qa_status !== qa_status || draft.blocked_status !== blocked_status;
-  const dirty = controlsDirty || platformDirty;
   const scheduleHint = describeSchedule(draft.schedule_expression, t);
-  const { configured, columns, retry } = useJiraColumns(
-    workspaceId, jira?.site ?? settings?.jira_site ?? "", jira?.project ?? settings?.jira_project ?? "",
-  );
+  const { configured, columns, retry } = board;
   const qa = resolveColumn(columns, draft.qa_status);
   const blocked = resolveColumn(columns, draft.blocked_status);
   const needsColumns = draft.qa_status !== qa_status || draft.blocked_status !== blocked_status
@@ -78,7 +51,7 @@ export function AutoTestSettingsPanel({ workspaceId, jira, settings, onDirtyChan
     setDraft({ enabled, schedule_expression, trigger_jql, qa_status, blocked_status });
   }, [enabled, schedule_expression, trigger_jql, qa_status, blocked_status]);
 
-  useEffect(() => { onDirtyChange(dirty); }, [dirty, onDirtyChange]);
+  useEffect(() => { onDirtyChange(controlsDirty); }, [controlsDirty, onDirtyChange]);
 
   function edit<Key extends keyof TestControls>(key: Key, value: TestControls[Key]): void {
     setSaveError(undefined);
@@ -177,9 +150,6 @@ export function AutoTestSettingsPanel({ workspaceId, jira, settings, onDirtyChan
               </button>
             </div>}
           </form>
-          <AutoTestPlatforms profiles={settings.platforms ?? []} version={settings.platforms_version}
-            repositories={settings.registered_repositories ?? []} onDirtyChange={setPlatformDirty}
-            onSave={(platforms, platforms_version) => onSave({ platforms, platforms_version })} />
         </div>
       ) : (
         <div className="loading-inline"><LoaderCircle className="spin" size={17} aria-hidden="true" />

@@ -11,22 +11,24 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import cast
+from typing import Self, cast
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import tomli_w
-from pydantic import SecretStr, ValidationError
+from pydantic import SecretStr, ValidationError, model_validator
 
 from lumon.auto_test.config import (
     JIRA_PROJECT_KEY_PATTERN,
     PLATFORM_CREDENTIALS_STORAGE,
     AutoTestPlatformSettings,
     AutoTestSettings,
+    JiraStatusName,
     LoginProfile,
     PlatformEnvironment,
     PlatformProfile,
     SavedLoginProfile,
+    SettingsModel,
     jira_status_matches,
 )
 from lumon.errors import InvalidInputError, PreflightError
@@ -34,7 +36,6 @@ from lumon.tools.feishu_webhook import validate_webhook_url
 from lumon.workspace.registry import UserStateLayout
 
 SETTINGS_SCHEMA_VERSION = 1
-DEFAULT_AUTO_DELIVERY_HOOKS = ("jira.delivery_ready",)
 DEFAULT_AUTO_DELIVERY_SCHEDULE = "*/5 * * * *"
 DEFAULT_AUTO_SCAN_SCHEDULE = "0 12 * * 1-5"
 DEFAULT_FLOW_SCHEDULE = "0 8 * * *"
@@ -42,7 +43,6 @@ DEFAULT_AUTO_SCAN_DESCRIPTION = (
     "Review recent repository changes for confirmed production-impacting bugs. "
     "Keep the review evidence-based and report-only."
 )
-_HOOK_ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9._:-]{0,63}\Z")
 _LEGACY_SCAN_JIRA_PROMPT = (
     "after this auto scan finishes its read-only review and generates a report, "
     "create jira bug cards for confirmed findings from this run only."
@@ -82,12 +82,31 @@ class DeliveryPublishMode(StrEnum):
     DIRECT = "direct"
 
 
+class DeliveryStatuses(SettingsModel):
+    """Workflow destinations selected from the Workspace Jira board."""
+
+    start: JiraStatusName
+    done: JiraStatusName
+    blocked: JiraStatusName
+
+    @model_validator(mode="after")
+    def distinct(self) -> Self:
+        names = {" ".join(name.split()).casefold() for name in self.targets}
+        if len(names) != 3:
+            raise ValueError("Choose three distinct Jira statuses.")
+        return self
+
+    @property
+    def targets(self) -> tuple[str, str, str]:
+        return self.start, self.done, self.blocked
+
+
 @dataclass(frozen=True, slots=True)
 class AutoDeliverySettings:
     """Workspace permission for automated Story delivery."""
 
     enabled: bool = False
-    trigger_hooks: tuple[str, ...] = DEFAULT_AUTO_DELIVERY_HOOKS
+    statuses: DeliveryStatuses | None = None
     schedule_expression: str = DEFAULT_AUTO_DELIVERY_SCHEDULE
     jira_site: str = ""
     trigger_jql: str = ""
@@ -480,9 +499,10 @@ def _parse_settings(
     if not isinstance(delivery_notifications, bool):
         raise PreflightError(f"Invalid Auto Delivery Feishu notifications value: {source}")
     try:
-        trigger_hooks = normalize_trigger_hooks(
-            auto_delivery.get("trigger_hooks", DEFAULT_AUTO_DELIVERY_HOOKS),
-            allow_empty=not auto_delivery_enabled,
+        statuses = (
+            DeliveryStatuses.model_validate(auto_delivery["statuses"])
+            if "statuses" in auto_delivery
+            else None
         )
         schedule_expression = validate_schedule_expression(
             auto_delivery.get("schedule_expression", DEFAULT_AUTO_DELIVERY_SCHEDULE)
@@ -580,7 +600,7 @@ def _parse_settings(
         auto_delivery=AutoDeliverySettings(
             enabled=auto_delivery_enabled,
             feishu_notifications=delivery_notifications,
-            trigger_hooks=trigger_hooks,
+            statuses=statuses,
             schedule_expression=schedule_expression,
             jira_site=jira_site,
             trigger_jql=trigger_jql,
@@ -633,12 +653,18 @@ def _render(settings: WorkspaceSettings) -> str:
             "[auto_delivery]",
             f"enabled = {'true' if settings.auto_delivery.enabled else 'false'}",
             f"feishu_notifications = {str(settings.auto_delivery.feishu_notifications).lower()}",
-            f"trigger_hooks = {_toml_array(settings.auto_delivery.trigger_hooks)}",
             f"schedule_expression = {_toml_string(settings.auto_delivery.schedule_expression)}",
             f"jira_site = {_toml_string(settings.auto_delivery.jira_site)}",
             f"trigger_jql = {_toml_string(settings.auto_delivery.trigger_jql)}",
             f"publish_mode = {_toml_string(settings.auto_delivery.publish_mode)}",
             f"target_branch = {_toml_string(settings.auto_delivery.target_branch)}",
+        ]
+    )
+    if settings.auto_delivery.statuses:
+        lines.extend(["", "[auto_delivery.statuses]"])
+        lines.append(tomli_w.dumps(settings.auto_delivery.statuses.model_dump()).strip())
+    lines.extend(
+        [
             "",
             "[auto_scan]",
             f"enabled = {'true' if settings.auto_scan.enabled else 'false'}",
@@ -683,10 +709,6 @@ def _toml_string(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def _toml_array(values: tuple[str, ...]) -> str:
-    return "[" + ", ".join(_toml_string(value) for value in values) + "]"
-
-
 def _normalize_hook_instructions(values: object, *, label: str) -> tuple[str, ...]:
     """Accept bounded Agent instructions while retaining legacy hook IDs."""
 
@@ -714,24 +736,6 @@ def _normalize_hook_instructions(values: object, *, label: str) -> tuple[str, ..
     return tuple(normalized)
 
 
-def normalize_trigger_hooks(
-    values: object,
-    *,
-    allow_empty: bool = False,
-    label: str = "Auto Delivery",
-) -> tuple[str, ...]:
-    """Accept Agent instructions while preserving legacy newline-separated hook IDs."""
-
-    if isinstance(values, str) and not _UNSUPPORTED_PROMPT_CHARACTERS.search(values):
-        lines = values.splitlines()
-        if all(_HOOK_ID_PATTERN.fullmatch(line.strip()) for line in lines if line.strip()):
-            values = lines
-    normalized = _normalize_hook_instructions(values, label=f"{label} trigger hooks")
-    if not normalized and not allow_empty:
-        raise InvalidInputError(f"{label} requires a trigger prompt or legacy hook ID.")
-    return normalized
-
-
 def validate_schedule_expression(value: object, *, label: str = "Auto Delivery") -> str:
     """Validate the supported five-field numeric cron expression."""
 
@@ -749,7 +753,6 @@ def validate_schedule_expression(value: object, *, label: str = "Auto Delivery")
 def _validate_auto_delivery(settings: AutoDeliverySettings) -> None:
     """Validate all values that control a scheduled Auto Delivery poll."""
 
-    normalize_trigger_hooks(settings.trigger_hooks, allow_empty=not settings.enabled)
     validate_schedule_expression(settings.schedule_expression)
     validate_delivery_jira_site(settings.jira_site)
     validate_delivery_jql(settings.trigger_jql)

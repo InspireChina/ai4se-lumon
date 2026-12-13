@@ -22,7 +22,7 @@ const flows: FlowSummary[] = [
 const settings: WorkspaceSettings = {
   workspace_id: "one", feishu_webhook: { enabled: false, configured: false, masked_url: null },
   auto_scan: { enabled: true, lookback_days: 7, create_jira_bugs: false, schedule_expression: "0 12 * * 1-5", workflow_description: "" },
-  auto_delivery: { enabled: false, trigger_hooks: [], schedule_expression: "", jira_site: "", trigger_jql: "", publish_mode: "local", target_branch: "" },
+  auto_delivery: { enabled: false, schedule_expression: "", jira_site: "", trigger_jql: "", publish_mode: "local", target_branch: "" },
 };
 const agent: AgentSettings = {
   enabled: true, default_workspace_id: "other", agent_provider: "codex", agent_model: "example-model", agent_reasoning_effort: "high",

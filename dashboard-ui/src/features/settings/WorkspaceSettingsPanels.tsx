@@ -7,6 +7,8 @@ import { useI18n } from "../../shared/i18n";
 import type { AutoTestSettings, SettingsUpdate, WorkspaceSettings } from "../../shared/types";
 import { AutoDeliverySettingsPanel } from "./AutoDeliverySettingsPanel";
 import { AutoScanSettingsPanel } from "./AutoScanSettingsPanel";
+import { useJiraColumns } from "./jiraColumns";
+import { AutoTestPlatforms } from "./AutoTestPlatforms";
 import { AutoTestSettingsPanel } from "./AutoTestSettingsPanel";
 import { EnvironmentChecksPanel } from "./EnvironmentChecksPanel";
 import { JiraSettingsPanel } from "./JiraSettingsPanel";
@@ -35,8 +37,11 @@ export function WorkspaceSettingsPanels({
   const [deliveryDirty, setDeliveryDirty] = useState(false);
   const [scanDirty, setScanDirty] = useState(false);
   const [testDirty, setTestDirty] = useState(false);
+  const [platformDirty, setPlatformDirty] = useState(false);
+  const board = useJiraColumns(settings.workspace_id,
+    settings.jira?.site ?? tests?.jira_site ?? "", settings.jira?.project ?? tests?.jira_project ?? "");
   const pendingSave = useRef(Promise.resolve(true));
-  const dirty = webhookDirty || jiraDirty || deliveryDirty || scanDirty || testDirty;
+  const dirty = webhookDirty || jiraDirty || deliveryDirty || scanDirty || testDirty || platformDirty;
 
   useEffect(() => { onDirtyChange(dirty); }, [dirty, onDirtyChange]);
   useEffect(() => {
@@ -76,7 +81,7 @@ export function WorkspaceSettingsPanels({
     </div>
     <SectionTabs<SettingsSection> label={t("settings.title")} selected={section} onChange={onSelect} items={[
       {
-        id: "general", label: t("settings.general"), icon: SlidersHorizontal, dirty: webhookDirty || jiraDirty,
+        id: "general", label: t("settings.general"), icon: SlidersHorizontal, dirty: webhookDirty || jiraDirty || platformDirty,
         content: <>
           <EnvironmentChecksPanel visible={section === "general"} />
           <SettingsPage settings={settings} onSave={saveSettings} onTest={onTest} onDirtyChange={setWebhookDirty} />
@@ -85,19 +90,25 @@ export function WorkspaceSettingsPanels({
         </>,
       },
       {
-        id: "auto-delivery", label: t("app.autoDelivery"), icon: dashboardIcons["auto-delivery"], dirty: deliveryDirty,
-        content: <AutoDeliverySettingsPanel settings={settings} onSave={saveSettings} onDirtyChange={setDeliveryDirty} />,
+        id: "auto-delivery", label: t("app.autoDelivery"), icon: dashboardIcons["auto-delivery"], dirty: deliveryDirty || platformDirty,
+        content: <AutoDeliverySettingsPanel board={board} settings={settings} onSave={saveSettings} onDirtyChange={setDeliveryDirty} />,
       },
       {
         id: "auto-scan", label: t("app.autoScan"), icon: dashboardIcons["auto-scan"], dirty: scanDirty,
         content: <AutoScanSettingsPanel settings={settings} onSave={saveSettings} onDirtyChange={setScanDirty} />,
       },
       {
-        id: "auto-test", label: t("app.autoTest"), icon: dashboardIcons["auto-test"], dirty: testDirty,
-        content: <AutoTestSettingsPanel workspaceId={settings.workspace_id} jira={settings.jira} settings={tests}
+        id: "auto-test", label: t("app.autoTest"), icon: dashboardIcons["auto-test"], dirty: testDirty || platformDirty,
+        content: <AutoTestSettingsPanel board={board} settings={tests}
           onSave={saveAutoTest} onDirtyChange={setTestDirty} />,
       },
       { id: "agent", label: t("app.agentSettings"), icon: dashboardIcons.agent, dirty: agentDirty, content: children },
     ]} />
+    {tests && <div className="panel settings-panel auto-test-settings-panel shared-platforms"
+      hidden={section !== "auto-delivery" && section !== "auto-test" && section !== "general"}>
+      <AutoTestPlatforms profiles={tests.platforms ?? []} version={tests.platforms_version}
+        repositories={tests.registered_repositories ?? []} onDirtyChange={setPlatformDirty}
+        onSave={(platforms, platforms_version) => saveAutoTest({ platforms, platforms_version })} />
+    </div>}
   </>;
 }

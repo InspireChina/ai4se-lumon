@@ -14,6 +14,7 @@ from lumon.errors import InvalidInputError, PreflightError
 from lumon.workspace.settings import (
     AutoDeliverySettings,
     DeliveryPublishMode,
+    DeliveryStatuses,
     FeishuWebhookSettings,
     FlowScheduleSettings,
     JiraSettings,
@@ -70,27 +71,14 @@ def test_old_auto_test_profile_loads_and_drops_removed_capability_settings(tmp_p
     assert store.load(workspace_id) == expected
 
 
-@pytest.mark.parametrize(
-    "hooks",
-    [
-        ("jira.delivery_ready", "mail.delivery_ready"),
-        (
-            'Check approved Stories.\n\nInclude "verification" and paths like src\\app.py.\n'
-            "保留原始證據。",
-        ),
-        ("x" * 8000,),
-    ],
-)
-def test_auto_delivery_settings_round_trip_trigger_hooks_and_schedule(
-    tmp_path: Path, hooks: tuple[str, ...]
-) -> None:
+def test_auto_delivery_settings_round_trip_statuses_and_schedule(tmp_path: Path) -> None:
     store = WorkspaceSettingsStore(tmp_path / "lumon")
     workspace_id = uuid4()
     expected = WorkspaceSettings(
         workspace_id,
         auto_delivery=AutoDeliverySettings(
             enabled=True,
-            trigger_hooks=hooks,
+            statuses=DeliveryStatuses(start="進行中", done="Dev Done", blocked="Block (migrated)"),
             schedule_expression="0 9 * * 1-5",
         ),
     )
@@ -272,42 +260,19 @@ def test_legacy_scan_jira_settings_migrate_on_load_and_save(
     assert stat.S_IMODE(store.path_for(workspace_id).stat().st_mode) == 0o600
 
 
-@pytest.mark.parametrize("prompt", ["x" * 8001, "private-prompt\x00", "private-prompt\x7f"])
-def test_auto_delivery_rejects_unsafe_prompts_without_echoing_them(
-    tmp_path: Path, prompt: str
-) -> None:
-    store = WorkspaceSettingsStore(tmp_path / "lumon")
-    workspace_id = uuid4()
-    store.save(WorkspaceSettings(workspace_id))
-    snapshot = store.path_for(workspace_id).read_bytes()
-
-    with pytest.raises(InvalidInputError) as error:
-        settings = WorkspaceSettings(
-            workspace_id, auto_delivery=AutoDeliverySettings(trigger_hooks=(prompt,))
-        )
-        store.save(settings)
-
-    assert prompt not in str(error.value)
-    assert store.path_for(workspace_id).read_bytes() == snapshot
-
-
-def test_auto_delivery_empty_prompt_is_allowed_only_when_disabled(tmp_path: Path) -> None:
-    store = WorkspaceSettingsStore(tmp_path / "lumon")
-    workspace_id = uuid4()
-    store.save(
-        WorkspaceSettings(workspace_id, auto_delivery=AutoDeliverySettings(trigger_hooks=()))
+def test_legacy_delivery_instructions_are_ignored_and_removed_on_save(tmp_path: Path) -> None:
+    store = WorkspaceSettingsStore(tmp_path)
+    uid = uuid4()
+    path = store.path_for(uid)
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        f'schema_version = 1\nworkspace_id = "{uid}"\n[auto_delivery]\n'
+        'enabled = true\ntrigger_hooks = ["legacy"]\n'
     )
-    snapshot = store.path_for(workspace_id).read_bytes()
-
-    assert store.load(workspace_id).auto_delivery.trigger_hooks == ()
-    with pytest.raises(InvalidInputError, match="requires a trigger prompt"):
-        store.save(
-            WorkspaceSettings(
-                workspace_id,
-                auto_delivery=AutoDeliverySettings(enabled=True, trigger_hooks=()),
-            )
-        )
-    assert store.path_for(workspace_id).read_bytes() == snapshot
+    settings = store.load(uid)
+    assert settings.auto_delivery == AutoDeliverySettings(enabled=True)
+    store.save(settings)
+    assert "trigger_hooks" not in path.read_text()
 
 
 def test_flow_schedules_round_trip_and_old_profiles_default_to_unscheduled(

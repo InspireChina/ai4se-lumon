@@ -9,7 +9,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves the Jira Bug switch in %s", as
   const settings: WorkspaceSettings = {
     workspace_id: "workspace-id",
     feishu_webhook: { enabled: true, configured: true, masked_url: null },
-    auto_delivery: { enabled: false, trigger_hooks: [], schedule_expression: "*/5 * * * *", jira_site: "", trigger_jql: "", publish_mode: "local", target_branch: "" },
+    auto_delivery: { enabled: false, schedule_expression: "*/5 * * * *", jira_site: "", trigger_jql: "", publish_mode: "local", target_branch: "" },
     jira: { site: "test.atlassian.net", project: "TEST", configured: true },
     auto_scan: { enabled: true, create_jira_bugs: true, schedule_expression: "0 12 * * 1-5", lookback_days: 7, workflow_description: "Review confirmed bugs only." },
   };

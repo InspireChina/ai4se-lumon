@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -16,6 +17,7 @@ from lumon.agents.agent.model import AgentErrorCode, AgentEvent, AgentProgress, 
 from lumon.agents.agent.prompt import render_automation_prompt
 from lumon.agents.agent.runner import AgentRunner, create_agent_runner
 from lumon.agents.agent.workspace_context import WorkspaceContextBuilder
+from lumon.auto_test.diagnostics import TestRedactor
 from lumon.delivery.control import acknowledge_stop, prepare_resume, require_owned, save_checkpoint
 from lumon.delivery.model import (
     DeliveryActivity,
@@ -25,6 +27,7 @@ from lumon.delivery.model import (
     DeliveryRun,
     DeliveryState,
 )
+from lumon.delivery.platforms import delivery_platforms, platform_context
 from lumon.delivery.scheduler import delivery_lock
 from lumon.delivery.service import DeliveryService
 from lumon.delivery.store import DeliveryRunStore
@@ -289,10 +292,13 @@ async def _execute_poll(
         and load_workspace_config(context.workspace_config_path).repositories
     ):
         raise PreflightError("No Repositories are enabled for Auto Delivery.")
+    targets = delivery_platforms(service.settings_store, workspace_id)
+    clean = TestRedactor.from_settings(targets, os.environ)
+    platforms = platform_context(workspace_id, targets, clean)
     prompt = context_builder.build_prompt(
         context,
         (),
-        _scheduled_poll_prompt(settings, poll.run_id, candidate)
+        _scheduled_poll_prompt(settings, poll.run_id, candidate, platforms)
         + _resume_prompt(resume_run, candidate.blocker_reply_ids),
     )
     secrets = (
@@ -301,10 +307,13 @@ async def _execute_poll(
         config.observability.public_key,
     )
 
+    def safe_detail(text: str) -> str:
+        return clean(redact_text(text, secrets))
+
     async def observe_progress(progress: AgentProgress) -> None:
         # Story stages come from explicit receipts, not generic Agent tool execution.
         phase = "discover"
-        detail = redact_text(progress.message, secrets)[:500]
+        detail = safe_detail(progress.message)[:500]
         service.run_store.save_poll(workspace, replace(poll, phase=phase, detail=detail))
         service.run_store.record_activity(
             workspace, poll.run_id, DeliveryActivity(datetime.now(UTC), phase, detail)
@@ -334,10 +343,8 @@ async def _execute_poll(
                 datetime.now(UTC),
                 current.phase,
                 detail,
-                command=redact_text(event.command, secrets) if event.command else None,
-                operation_id=redact_text(event.operation_id, secrets)
-                if event.operation_id
-                else None,
+                command=safe_detail(event.command) if event.command else None,
+                operation_id=safe_detail(event.operation_id) if event.operation_id else None,
                 exit_code=event.exit_code,
             ),
         )
@@ -388,9 +395,7 @@ async def _execute_poll(
                     workspace, replace(run, agent_session_id=result.agent_session_id)
                 )
     if result.status != "succeeded":
-        diagnostic = redact_text(
-            result.failure_diagnostic or "Agent poll did not complete.", secrets
-        )
+        diagnostic = safe_detail(result.failure_diagnostic or "Agent poll did not complete.")
         raise AgentRuntimeError(diagnostic)
     if any(
         run.story_key != candidate.key
@@ -398,7 +403,7 @@ async def _execute_poll(
         if run.poll_id == poll.run_id
     ):
         raise AgentRuntimeError("Agent claimed a Story other than the selected Jira candidate.")
-    return replace(result, final_text=redact_text(result.final_text or "", secrets))
+    return replace(result, final_text=safe_detail(result.final_text or ""))
 
 
 async def _select_delivery(
@@ -562,11 +567,12 @@ class DeliveryTasks:
 
 
 def _scheduled_poll_prompt(
-    settings: AutoDeliverySettings, poll_id: str, candidate: JiraDeliveryCandidate
+    settings: AutoDeliverySettings, poll_id: str, candidate: JiraDeliveryCandidate, platforms: str
 ) -> str:
     return render_automation_prompt(
         "auto_delivery.md",
-        instructions="\n\n".join(settings.trigger_hooks),
+        statuses=settings.statuses.model_dump_json() if settings.statuses else "null",
+        platforms=platforms,
         poll_id=poll_id,
         candidate=json.dumps(
             {"key": candidate.key, "title": candidate.title, "url": candidate.url}

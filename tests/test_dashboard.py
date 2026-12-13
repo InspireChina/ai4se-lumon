@@ -1262,7 +1262,7 @@ def test_settings_update_masks_webhook_and_test_does_not_persist_draft(
     assert saved.json()["auto_delivery"] == {
         "enabled": False,
         "feishu_notifications": True,
-        "trigger_hooks": ["jira.delivery_ready"],
+        "statuses": None,
         "schedule_expression": "*/5 * * * *",
         "jira_site": "",
         "trigger_jql": "",
@@ -1277,7 +1277,6 @@ def test_settings_update_masks_webhook_and_test_does_not_persist_draft(
             "feishu_webhook": {"enabled": True},
             "auto_delivery": {
                 "enabled": True,
-                "trigger_hooks": ["jira.delivery_ready", "mail.delivery_ready"],
                 "schedule_expression": "0 9 * * 1-5",
                 "jira_site": "test.atlassian.net",
                 "trigger_jql": "project = TEST",
@@ -1288,7 +1287,7 @@ def test_settings_update_masks_webhook_and_test_does_not_persist_draft(
     assert enabled.json()["auto_delivery"] == {
         "enabled": True,
         "feishu_notifications": True,
-        "trigger_hooks": ["jira.delivery_ready", "mail.delivery_ready"],
+        "statuses": None,
         "schedule_expression": "0 9 * * 1-5",
         "jira_site": "test.atlassian.net",
         "trigger_jql": "project = TEST",
@@ -1329,10 +1328,7 @@ def test_settings_update_masks_webhook_and_test_does_not_persist_draft(
     )
     assert preserved.json()["feishu_webhook"]["configured"] is True
     assert preserved.json()["auto_delivery"]["enabled"] is True
-    assert preserved.json()["auto_delivery"]["trigger_hooks"] == [
-        "jira.delivery_ready",
-        "mail.delivery_ready",
-    ]
+    assert preserved.json()["auto_delivery"]["statuses"] is None
 
     cleared = client.put(
         f"/api/workspaces/{workspace_id}/settings",
@@ -1456,7 +1452,7 @@ def test_delivery_query_and_publish_policy_are_saved_without_rescheduling(
     delivery = {
         "enabled": False,
         "feishu_notifications": False,
-        "trigger_hooks": ["Use the optional Technical Plan when present."],
+        "statuses": None,
         "schedule_expression": "*/5 * * * *",
         "jira_site": "test.atlassian.net",
         "trigger_jql": "project = TEST AND Flagged = Impediment",
@@ -1497,7 +1493,7 @@ def test_delivery_query_and_publish_policy_are_saved_without_rescheduling(
     assert changed.status_code == 200 and len(scheduler.calls) == 1
     assert changed.json()["auto_delivery"]["target_branch"] == "release"
     assert changed.json()["auto_delivery"]["feishu_notifications"] is False
-    assert changed.json()["auto_delivery"]["trigger_hooks"] == delivery["trigger_hooks"]
+    assert changed.json()["auto_delivery"]["statuses"] is None
     assert client.get(endpoint).json()["auto_delivery"] == changed.json()["auto_delivery"]
 
     notifications = client.put(endpoint, json={"auto_delivery": {"feishu_notifications": True}})
@@ -1616,9 +1612,7 @@ def test_settings_updates_do_not_reload_unchanged_automation_schedules(
         assert updated.json()[automation] == saved.json()[automation]
         assert (len(delivery_scheduler.calls), len(scan_scheduler.calls)) == expected_calls
 
-    execution_settings: dict[str, object] = {
-        "trigger_hooks": ["Check approved Stories.\n\nDeliver only after verification."]
-    }
+    execution_settings: dict[str, object] = {"publish_mode": "branch"}
     if automation == "auto_scan":
         execution_settings = {
             "lookback_days": 14,
@@ -1671,7 +1665,6 @@ def test_automation_scheduler_is_updated_and_settings_roll_back_on_failure(
         else {
             "jira_site": "test.atlassian.net",
             "trigger_jql": "project = TEST",
-            "trigger_hooks": ["jira.delivery_ready"],
         }
     )
 
@@ -1799,7 +1792,19 @@ def test_auto_scan_settings_and_history_are_available_from_dashboard(
     assert client.get(f"/api/workspaces/{workspace_id}/scans").json() == []
 
 
-def test_delivery_hook_prompt_saves_only_to_selected_workspace(tmp_path: Path) -> None:
+def test_delivery_statuses_use_workspace_jira_columns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lumon.auto_test.jira_columns import JiraColumn
+
+    async def columns(site: str, project: str) -> tuple[JiraColumn, ...]:
+        assert (site, project) == ("test.atlassian.net", "TEST")
+        return tuple(
+            JiraColumn(label=name, status=name, aliases=())
+            for name in ("Active", "Done", "Blocked")
+        )
+
+    monkeypatch.setattr("lumon.dashboard.service.jira_columns", columns)
     service = _service(tmp_path)
     client = _client(service)
     workspace_ids = [
@@ -1813,31 +1818,36 @@ def test_delivery_hook_prompt_saves_only_to_selected_workspace(tmp_path: Path) -
         for name in ("first", "second")
     ]
     endpoint = f"/api/workspaces/{workspace_ids[0]}/settings"
-    prompt = 'Deliver approved Jira Stories.\n\nInclude "code evidence" and reuse duplicates.'
-
+    statuses = {"start": "Active", "done": "Done", "blocked": "Blocked"}
     saved = client.put(
         endpoint,
         json={
-            "feishu_webhook": {"enabled": False},
-            "auto_delivery": {"enabled": False, "trigger_hooks": [prompt]},
+            "jira": {"site": "test.atlassian.net", "project": "TEST"},
+            "auto_delivery": {"statuses": statuses},
         },
     )
-
     assert saved.status_code == 200
-    assert client.get(endpoint).json()["auto_delivery"]["trigger_hooks"] == [prompt]
-    assert client.get(f"/api/workspaces/{workspace_ids[1]}/settings").json()["auto_delivery"][
-        "trigger_hooks"
-    ] == ["jira.delivery_ready"]
-
-    rejected = client.put(
-        endpoint,
-        json={
-            "feishu_webhook": {"enabled": False},
-            "auto_delivery": {"enabled": False, "trigger_hooks": ["x" * 8001]},
-        },
+    assert client.get(endpoint).json()["auto_delivery"]["statuses"] == statuses
+    assert (
+        client.get(f"/api/workspaces/{workspace_ids[1]}/settings").json()["auto_delivery"][
+            "statuses"
+        ]
+        is None
     )
-    assert rejected.status_code == 422
-    assert client.get(endpoint).json()["auto_delivery"]["trigger_hooks"] == [prompt]
+    for invalid in (
+        {"trigger_hooks": ["legacy"]},
+        {"statuses": {**statuses, "start": "Unknown"}},
+        {"statuses": {**statuses, "done": "active"}},
+    ):
+        assert client.put(endpoint, json={"auto_delivery": invalid}).status_code == 422
+    assert client.get(endpoint).json()["auto_delivery"]["statuses"] == statuses
+    cleared = client.put(endpoint, json={"auto_delivery": {"statuses": None}})
+    assert cleared.json()["auto_delivery"]["statuses"] is None
+    assert client.put(endpoint, json={"auto_delivery": {"statuses": statuses}}).status_code == 200
+    changed = client.put(
+        endpoint, json={"jira": {"site": "test.atlassian.net", "project": "OTHER"}}
+    )
+    assert changed.json()["auto_delivery"]["statuses"] is None
 
 
 @pytest.mark.parametrize(

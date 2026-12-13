@@ -828,11 +828,8 @@ def create_app(service: DashboardService | None = None) -> FastAPI:
             auto_delivery_feishu_notifications=(
                 auto_delivery.feishu_notifications if auto_delivery is not None else None
             ),
-            auto_delivery_trigger_hooks=(
-                tuple(auto_delivery.trigger_hooks)
-                if auto_delivery is not None and auto_delivery.trigger_hooks is not None
-                else None
-            ),
+            auto_delivery_statuses=auto_delivery.statuses if auto_delivery else None,
+            statuses_provided=bool(auto_delivery and "statuses" in auto_delivery.model_fields_set),
             auto_delivery_schedule_expression=(
                 auto_delivery.schedule_expression if auto_delivery is not None else None
             ),
@@ -936,7 +933,7 @@ def _settings_response(settings: WorkspaceSettingsView) -> WorkspaceSettingsResp
         auto_delivery=AutoDeliveryResponse(
             enabled=settings.auto_delivery.enabled,
             feishu_notifications=settings.auto_delivery.feishu_notifications,
-            trigger_hooks=list(settings.auto_delivery.trigger_hooks),
+            statuses=settings.auto_delivery.statuses,
             schedule_expression=settings.auto_delivery.schedule_expression,
             jira_site=settings.auto_delivery.jira_site,
             trigger_jql=settings.auto_delivery.trigger_jql,

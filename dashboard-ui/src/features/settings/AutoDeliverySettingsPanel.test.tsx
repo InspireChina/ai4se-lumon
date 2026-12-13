@@ -5,11 +5,17 @@ import { I18nProvider } from "../../shared/i18n";
 import type { WorkspaceSettings } from "../../shared/types";
 import { AutoDeliverySettingsPanel } from "./AutoDeliverySettingsPanel";
 
-it.each(["en", "zh-CN", "zh-TW"] as const)("saves a multiline trigger prompt and supports clearing it while disabled in %s", async (locale) => {
+const board = { configured: true, retry: vi.fn(), columns: [
+  { label: "In Dev", status: "In Progress", aliases: [] },
+  { label: "DEV DONE", status: "DEV DONE", aliases: [] },
+  { label: "Block", status: "Block (migrated)", aliases: ["Block"] },
+] };
+
+it.each(["en", "zh-CN", "zh-TW"] as const)("saves a multiline trigger query and supports clearing it while disabled in %s", async (locale) => {
   const settings: WorkspaceSettings = {
     workspace_id: "workspace-id",
     feishu_webhook: { enabled: true, configured: true, masked_url: null },
-    auto_delivery: { enabled: false, trigger_hooks: ["jira.delivery_ready", "mail.delivery_ready"], schedule_expression: "*/5 * * * *", jira_site: "", trigger_jql: "", publish_mode: "branch", target_branch: "" },
+    auto_delivery: { enabled: false, schedule_expression: "*/5 * * * *", jira_site: "", trigger_jql: "", publish_mode: "branch", target_branch: "" },
     auto_scan: { enabled: false, create_jira_bugs: false, schedule_expression: "0 12 * * 1-5", lookback_days: 7, workflow_description: "Review confirmed bugs only." },
   };
   const container = document.createElement("div");
@@ -17,7 +23,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves a multiline trigger prompt and
   const root = createRoot(container);
   const onSave = vi.fn().mockResolvedValue(true);
   const onDirtyChange = vi.fn();
-  const prompt = "Check approved Stories.\n\n1. Verify the requirements.\n2. Follow the delivery workflow.";
+  const query = "project = TEST\nAND status = Open";
   try {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     vi.stubGlobal("innerWidth", 400);
@@ -28,25 +34,26 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves a multiline trigger prompt and
       return new DOMRect();
     });
     localStorage.setItem("lumon.locale", locale);
-    const render = async (next: WorkspaceSettings) => act(async () => root.render(<I18nProvider><AutoDeliverySettingsPanel
+    const render = async (next: WorkspaceSettings) => act(async () => root.render(<I18nProvider><AutoDeliverySettingsPanel board={board}
       settings={next} onSave={onSave} onDirtyChange={onDirtyChange}
     /></I18nProvider>));
     await render(settings);
     expect(container.querySelector(".settings-description")).toBeNull();
-    const field = container.querySelector<HTMLTextAreaElement>("#auto-delivery-hooks")!;
+    expect(container.querySelector("#auto-delivery-hooks")).toBeNull();
+    const field = container.querySelector<HTMLTextAreaElement>("#auto-delivery-jql")!;
     const save = container.querySelector<HTMLButtonElement>(".settings-actions .button-primary")!;
-    expect(field.value).toBe("jira.delivery_ready\nmail.delivery_ready");
+    expect(field.value).toBe("");
     expect(document.querySelector("#auto-delivery-target-help")?.textContent).toContain("lumon/delivery-<Story key>");
     expect(document.body.textContent).not.toContain("codex/delivery-");
     expect(field.maxLength).toBe(8000);
-    expect(field.getAttribute("aria-describedby")).toBe("auto-delivery-hooks-help");
-    expect(field.classList.contains("mono")).toBe(false);
-    expect(field.placeholder).not.toBe("jira.delivery_ready");
+    expect(field.getAttribute("aria-describedby")).toBe("auto-delivery-jql-help");
+    expect(field.classList.contains("mono")).toBe(true);
+    expect(field.placeholder).toContain("openSprints()");
     expect(save.disabled).toBe(true);
     expect(save.textContent).toBe({ en: "Save", "zh-CN": "保存", "zh-TW": "儲存" }[locale]);
 
     const helpButtons = Array.from(container.querySelectorAll<HTMLButtonElement>(".field-help-toggle"));
-    expect(helpButtons).toHaveLength(6);
+    expect(helpButtons).toHaveLength(5);
     for (const button of helpButtons) {
       const helpId = button.getAttribute("aria-controls")!;
       const help = document.querySelector<HTMLParagraphElement>(`#${helpId}`)!;
@@ -106,22 +113,45 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves a multiline trigger prompt and
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, text);
       field.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    await fill(prompt);
+    await fill(query);
     await act(async () => save.click());
     const deliveryControls = { enabled: false, schedule_expression: "*/5 * * * *", publish_mode: "branch", target_branch: "", trigger_jql: "" };
     expect(onSave).toHaveBeenLastCalledWith({
-      auto_delivery: { ...deliveryControls, trigger_hooks: [prompt] },
+      auto_delivery: { ...deliveryControls, trigger_jql: query },
     });
-    await render({ ...settings, auto_delivery: { ...settings.auto_delivery, trigger_hooks: [prompt] } });
-    expect(field.value).toBe(prompt);
+    await render({ ...settings, auto_delivery: { ...settings.auto_delivery, trigger_jql: query } });
+    expect(field.value).toBe(query);
     expect(save.disabled).toBe(true);
 
     await fill(" \n ");
     await act(async () => save.click());
     expect(onSave).toHaveBeenLastCalledWith({
-      auto_delivery: { ...deliveryControls, trigger_hooks: [] },
+      auto_delivery: { ...deliveryControls },
     });
     expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+    const fields = container.querySelectorAll<HTMLSelectElement>(".delivery-statuses select");
+    const choose = (index: number, value: string) => act(async () => {
+      fields[index].value = value;
+      fields[index].dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(fields[0].options[1].text).toBe("In Dev");
+    await choose(0, "In Progress");
+    expect(save.disabled).toBe(true);
+    await choose(1, "In Progress");
+    await choose(2, "Block (migrated)");
+    expect(save.disabled).toBe(true);
+    await choose(1, "DEV DONE");
+    expect(save.disabled).toBe(false);
+    await act(async () => save.click());
+    const statuses = { start: "In Progress", done: "DEV DONE", blocked: "Block (migrated)" };
+    expect(onSave).toHaveBeenLastCalledWith({ auto_delivery: { ...deliveryControls, statuses } });
+    await render({ ...settings, auto_delivery: { ...settings.auto_delivery, statuses } });
+    await choose(0, "");
+    expect(save.disabled).toBe(true);
+    await choose(1, "");
+    await choose(2, "");
+    await act(async () => save.click());
+    expect(onSave).toHaveBeenLastCalledWith({ auto_delivery: { ...deliveryControls, statuses: null } });
   } finally {
     await act(async () => root.unmount());
     container.remove();
@@ -136,7 +166,7 @@ it("saves only the delivery notification preference and retains it while the web
     workspace_id: "notifications",
     feishu_webhook: { enabled: true, configured: true, masked_url: null },
     auto_delivery: {
-      enabled: true, trigger_hooks: ["jira.delivery_ready", "mail.delivery_ready"],
+      enabled: true,
       schedule_expression: "*/5 * * * *", jira_site: "team.atlassian.net", trigger_jql: "project = TEAM",
       publish_mode: "local", target_branch: "",
     },
@@ -147,7 +177,7 @@ it("saves only the delivery notification preference and retains it while the web
   const onSave = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
   const onDirtyChange = vi.fn();
   const render = (next: WorkspaceSettings) => act(async () => root.render(<I18nProvider>
-    <AutoDeliverySettingsPanel settings={next} onSave={onSave} onDirtyChange={onDirtyChange} />
+    <AutoDeliverySettingsPanel board={board} settings={next} onSave={onSave} onDirtyChange={onDirtyChange} />
   </I18nProvider>));
   try {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -186,7 +216,7 @@ it("requires saved Jira settings before enabling and retains publication edits a
   const settings: WorkspaceSettings = {
     workspace_id: "workspace-id",
     feishu_webhook: { enabled: false, configured: false, masked_url: null },
-    auto_delivery: { enabled: false, trigger_hooks: ["Deliver flagged Stories."], schedule_expression: "*/5 * * * *", jira_site: "", trigger_jql: "", publish_mode: "local", target_branch: "" },
+    auto_delivery: { enabled: false, schedule_expression: "*/5 * * * *", jira_site: "", trigger_jql: "", publish_mode: "local", target_branch: "" },
     auto_scan: { enabled: false, create_jira_bugs: false, schedule_expression: "0 12 * * 1-5", lookback_days: 7, workflow_description: "Review bugs only." },
   };
   const container = document.createElement("div");
@@ -197,7 +227,7 @@ it("requires saved Jira settings before enabling and retains publication edits a
   try {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     localStorage.setItem("lumon.locale", "en");
-    await act(async () => root.render(<I18nProvider><AutoDeliverySettingsPanel
+    await act(async () => root.render(<I18nProvider><AutoDeliverySettingsPanel board={board}
       settings={settings} onSave={onSave} onDirtyChange={onDirtyChange}
     /></I18nProvider>));
     const policy = container.querySelector<HTMLSelectElement>("#auto-delivery-publish-mode")!;
@@ -224,7 +254,7 @@ it("requires saved Jira settings before enabling and retains publication edits a
     await act(async () => save.click());
     expect(onSave).toHaveBeenLastCalledWith({
       auto_delivery: {
-        enabled: false, trigger_hooks: ["Deliver flagged Stories."], schedule_expression: "*/5 * * * *",
+        enabled: false, schedule_expression: "*/5 * * * *",
         publish_mode: "pr", target_branch: "release", trigger_jql: "project = TEST AND Flagged = Impediment",
       },
     });

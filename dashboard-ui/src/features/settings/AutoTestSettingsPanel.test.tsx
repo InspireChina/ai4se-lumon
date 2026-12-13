@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { dashboardApi } from "../../app/api";
 import { I18nProvider } from "../../shared/i18n";
 import type { AutoTestSettings, JiraColumn } from "../../shared/types";
+import { useJiraColumns } from "./jiraColumns";
 import { AutoTestSettingsPanel } from "./AutoTestSettingsPanel";
 
 const saved: AutoTestSettings = {
@@ -24,9 +25,12 @@ function setup() {
   const root = createRoot(mount);
   const save = vi.fn().mockResolvedValue(true);
   const dirty = vi.fn();
+  function Panel({ project }: { project: string }) {
+    const board = useJiraColumns("ws", saved.jira_site, project);
+    return <AutoTestSettingsPanel board={board} settings={saved} onSave={save} onDirtyChange={dirty} />;
+  }
   const render = (project: string) => act(async () => {
-    root.render(<I18nProvider><AutoTestSettingsPanel workspaceId="ws" settings={saved}
-      jira={{ site: saved.jira_site, project }} onSave={save} onDirtyChange={dirty} /></I18nProvider>);
+    root.render(<I18nProvider><Panel project={project} /></I18nProvider>);
   });
   const controls = () => mount.querySelectorAll<HTMLSelectElement>("#auto-test-schedule-form select");
   const retry = () => act(async () => mount.querySelector<HTMLButtonElement>(".at-jira-notice button")!.click());

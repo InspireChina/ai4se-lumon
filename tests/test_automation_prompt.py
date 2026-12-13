@@ -24,11 +24,12 @@ def test_scan_requires_evidence_for_non_ignored_history_and_matches_ignored_cand
     assert "duplicate candidate need not also appear in findings" in " ".join(prompt.split())
 
 
-def test_delivery_document_preserves_literal_hook_text_and_lifecycle() -> None:
-    instructions = "Check approved Stories.\n\nKeep $variables and {braces} literal."
+def test_delivery_document_preserves_literal_platform_text_and_lifecycle() -> None:
+    platforms = "Keep $variables and {braces} literal."
     prompt = render_automation_prompt(
         "auto_delivery.md",
-        instructions=instructions,
+        platforms=platforms,
+        statuses="null",
         poll_id="poll-123",
         candidate='{"key": "TEST-1"}',
         jira_site="test.atlassian.net",
@@ -36,7 +37,7 @@ def test_delivery_document_preserves_literal_hook_text_and_lifecycle() -> None:
         publish_mode="local",
         target_branch="registered branch",
     )
-    assert instructions in prompt
+    assert platforms in prompt
     normalized = " ".join(prompt.split())
     assert "--poll-id poll-123" in prompt
     assert "AUTO_DELIVERY_IDLE" in prompt
@@ -63,11 +64,43 @@ def test_delivery_document_preserves_literal_hook_text_and_lifecycle() -> None:
     assert "$instructions" not in prompt
 
 
+def test_delivery_standard_rules_apply_without_custom_instructions() -> None:
+    prompt = render_automation_prompt(
+        "auto_delivery.md",
+        statuses='{"start":"Dev","done":"Done","blocked":"Blocked"}',
+        platforms="[]",
+        poll_id="poll-123",
+        candidate='{"key": "TEST-1", "title": "調整問卷文案"}',
+        jira_site="test.atlassian.net",
+        trigger_jql='"project = TEST"',
+        publish_mode="local",
+        target_branch="registered branch",
+    )
+    rules = " ".join(prompt.split())
+    assert "Do not add an issue-type filter" in rules
+    assert "Use only a transition ID returned for this Story" in rules
+    assert "Read back the status after each move" in rules
+    assert "Mock UI evidence cannot establish real service behavior" in rules
+    assert "verify inline playback in the saved comment" in rules
+    assert "If null, leave Jira status unchanged" in rules
+    assert "device-cleanup.json" in rules
+    assert "Verify absence and unchanged baseline devices" in rules
+    assert "annotate a sequence of screenshots" in rules
+    assert "verification_target" in rules
+    language = rules.split("## Jira reporting language", 1)[1].split("## Jira blocker", 1)[0]
+    assert "every new blocker entry and final result" in language
+    assert "Traditional or Simplified" in language
+    assert "description and acceptance criteria" in language
+    assert "exact Lumon markers unchanged" in language
+    assert "Use the Story's language" in rules.split("## Final Jira result", 1)[1]
+
+
 @pytest.mark.parametrize("mode", list(DeliveryPublishMode))
 def test_delivery_uses_explicit_policy_and_selected_story(mode: DeliveryPublishMode) -> None:
     prompt = render_automation_prompt(
         "auto_delivery.md",
-        instructions="Legacy local-only instructions.",
+        statuses="null",
+        platforms="[]",
         poll_id="poll-123",
         candidate='{"key": "TEST-1"}',
         jira_site="test.atlassian.net",

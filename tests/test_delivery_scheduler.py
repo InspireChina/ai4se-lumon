@@ -30,9 +30,9 @@ from lumon.workspace.model import InitRequest
 from lumon.workspace.registry import WorkspaceRegistry
 from lumon.workspace.settings import (
     AutoDeliverySettings,
+    DeliveryStatuses,
     WorkspaceSettings,
     WorkspaceSettingsStore,
-    normalize_trigger_hooks,
     validate_schedule_expression,
 )
 
@@ -72,35 +72,11 @@ def _candidate(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(JiraDeliveryTrigger, "find_candidate", find)
 
 
-def test_trigger_hooks_are_normalized_and_deduplicated() -> None:
-    assert normalize_trigger_hooks("jira.delivery_ready\njira.delivery_ready\n") == (
-        "jira.delivery_ready",
-    )
-
-
-def test_trigger_prompt_preserves_paragraphs_and_normalizes_line_endings() -> None:
-    assert normalize_trigger_hooks(
-        "  Check approved Stories.\r\n\r\n  1. Verify before delivery.\r\n"
-    ) == ("Check approved Stories.\n\n  1. Verify before delivery.",)
-    with pytest.raises(InvalidInputError, match="control characters"):
-        normalize_trigger_hooks("jira.delivery_ready\x0bmail.delivery_ready")
-    with pytest.raises(InvalidInputError, match="strings"):
-        normalize_trigger_hooks([123])
-
-
-@pytest.mark.parametrize(
-    "hooks",
-    [
-        ("jira.delivery_ready", "mail.delivery_ready"),
-        ("Check approved Stories.\n\n1. Verify before delivery.\n2. Follow the workflow.",),
-    ],
-)
 @pytest.mark.parametrize("status", ["succeeded", "failed"])
-def test_scheduled_poll_runs_saved_instructions_and_loads_edits_on_next_poll(
+def test_scheduled_poll_runs_saved_statuses_and_loads_edits_on_next_poll(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    hooks: tuple[str, ...],
     status: AgentResultStatus,
 ) -> None:
     state_root = tmp_path / "state"
@@ -166,13 +142,13 @@ def test_scheduled_poll_runs_saved_instructions_and_loads_edits_on_next_poll(
 
     monkeypatch.setattr("lumon.cli.commands.delivery.create_agent_runner", create_runner)
     _candidate(monkeypatch)
-    for instructions in (hooks, ("Check the newly approved Stories.\n\nVerify before delivery.",)):
+    for statuses in (None, DeliveryStatuses(start="Active", done="Delivered", blocked="Blocked")):
         settings_store.save(
             WorkspaceSettings(
                 workspace_id,
                 auto_delivery=AutoDeliverySettings(
                     enabled=True,
-                    trigger_hooks=instructions,
+                    statuses=statuses,
                     jira_site="test.atlassian.net",
                     trigger_jql="project = MBPAS",
                 ),
@@ -180,7 +156,8 @@ def test_scheduled_poll_runs_saved_instructions_and_loads_edits_on_next_poll(
         )
         exit_code = main(["delivery", "poll", "--workspace", str(workspace), "--json"])
         output = capsys.readouterr()
-        assert "\n\n".join(instructions) in prompts[-1]
+        mapping = statuses.model_dump_json() if statuses else "null"
+        assert f"Configured Jira destinations (JSON): {mapping}" in prompts[-1]
         assert "lumon delivery start" in prompts[-1]
         assert "AUTO_DELIVERY_IDLE" in prompts[-1]
         assert "exactly one terminal command" in prompts[-1]
@@ -198,7 +175,7 @@ def test_scheduled_poll_runs_saved_instructions_and_loads_edits_on_next_poll(
         assert activity[2].exit_code == 0
         assert "hidden cli credential" not in str(activity)
         assert "secret raw output" not in str(activity)
-        assert "\n\n".join(instructions) not in output.out + output.err
+        assert "Configured Jira destinations" not in output.out + output.err
         if status == "succeeded":
             assert exit_code == 0
             assert '"status": "idle"' in output.out

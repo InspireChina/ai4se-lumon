@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import fcntl
 import hashlib
 import os
@@ -21,6 +22,7 @@ from lumon.agents.agent.config import (
     AgentReasoningEffort,
     ObservabilityConfig,
 )
+from lumon.auto_test.jira_columns import jira_columns
 from lumon.capabilities.catalog import CapabilityCatalog, CapabilityValidationError
 from lumon.capabilities.model import CapabilityDefinition
 from lumon.dashboard.chat_history import (
@@ -83,6 +85,7 @@ from lumon.workspace.settings import (
     AutoDeliverySettings,
     AutoScanSettings,
     DeliveryPublishMode,
+    DeliveryStatuses,
     FeishuWebhookSettings,
     FlowScheduleSettings,
     JiraSettings,
@@ -204,7 +207,7 @@ class AutoDeliverySettingsView:
 
     enabled: bool
     feishu_notifications: bool
-    trigger_hooks: tuple[str, ...]
+    statuses: DeliveryStatuses | None
     schedule_expression: str
     jira_site: str
     trigger_jql: str
@@ -1170,7 +1173,8 @@ class DashboardService:
         url: str | None,
         auto_delivery_enabled: bool | None = None,
         auto_delivery_feishu_notifications: bool | None = None,
-        auto_delivery_trigger_hooks: tuple[str, ...] | None = None,
+        auto_delivery_statuses: DeliveryStatuses | None = None,
+        statuses_provided: bool = False,
         auto_delivery_schedule_expression: str | None = None,
         auto_delivery_jira_site: str | None = None,
         auto_delivery_trigger_jql: str | None = None,
@@ -1199,6 +1203,9 @@ class DashboardService:
             next_url = url.strip() if url and url.strip() else None
             if next_url:
                 validate_webhook_url(next_url)
+        statuses = current.auto_delivery.statuses if shared_jira == current.jira else None
+        if statuses_provided:
+            statuses = auto_delivery_statuses
         updated = WorkspaceSettings(
             workspace_id=workspace_id,
             feishu_webhook=FeishuWebhookSettings(
@@ -1215,11 +1222,7 @@ class DashboardService:
                     if auto_delivery_feishu_notifications is None
                     else auto_delivery_feishu_notifications
                 ),
-                trigger_hooks=(
-                    current.auto_delivery.trigger_hooks
-                    if auto_delivery_trigger_hooks is None
-                    else auto_delivery_trigger_hooks
-                ),
+                statuses=statuses,
                 schedule_expression=(
                     current.auto_delivery.schedule_expression
                     if auto_delivery_schedule_expression is None
@@ -1292,6 +1295,17 @@ class DashboardService:
             raise InvalidInputError(
                 "Configure Auto Delivery's Jira site and trigger JQL before enabling it."
             )
+        delivery = updated.auto_delivery
+        if delivery.statuses and (
+            delivery.statuses != current.auto_delivery.statuses
+            or shared_jira != current.jira
+            or (delivery.enabled and not current.auto_delivery.enabled)
+        ):
+            options = asyncio.run(jira_columns(delivery.jira_site, delivery.jira_project))
+            if not set(delivery.statuses.targets).issubset({option.status for option in options}):
+                raise InvalidInputError("Select a current Jira board column for each status.")
+            if self.settings_store.load(workspace_id) != current:
+                raise PreflightError("Workspace settings changed. Reload before saving.")
         snapshot = self.settings_store.raw_snapshot(workspace_id)
         try:
             self.settings_store.save(updated)
@@ -1398,7 +1412,7 @@ def _settings_view(settings: WorkspaceSettings) -> WorkspaceSettingsView:
         auto_delivery=AutoDeliverySettingsView(
             enabled=settings.auto_delivery.enabled,
             feishu_notifications=settings.auto_delivery.feishu_notifications,
-            trigger_hooks=settings.auto_delivery.trigger_hooks,
+            statuses=settings.auto_delivery.statuses,
             schedule_expression=settings.auto_delivery.schedule_expression,
             jira_site=settings.auto_delivery.jira_site,
             trigger_jql=settings.auto_delivery.trigger_jql,

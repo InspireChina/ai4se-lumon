@@ -15,7 +15,7 @@ from lumon.scenarios import AGENT_REASONING_EFFORT_PATTERN, ScenarioOverrides
 from lumon.tools.codex_status import CodexCliUpdateStatus
 from lumon.tools.github_auth import DependencyState
 from lumon.tools.github_mcp_proxy import github_endpoint
-from lumon.workspace.settings import DeliveryPublishMode
+from lumon.workspace.settings import DeliveryPublishMode, DeliveryStatuses
 
 
 class StrictModel(BaseModel):
@@ -335,7 +335,7 @@ class AutoDeliveryResponse(StrictModel):
 
     enabled: bool
     feishu_notifications: bool
-    trigger_hooks: list[str]
+    statuses: DeliveryStatuses | None
     schedule_expression: str
     jira_site: str
     trigger_jql: str
@@ -442,7 +442,7 @@ class AutoDeliveryUpdate(StrictModel):
 
     enabled: bool | None = None
     feishu_notifications: bool | None = Field(default=None, strict=True)
-    trigger_hooks: list[str] | None = None
+    statuses: DeliveryStatuses | None = None
     schedule_expression: str | None = None
     jira_site: str | None = Field(default=None, max_length=253)
     trigger_jql: str | None = Field(default=None, max_length=8_000)

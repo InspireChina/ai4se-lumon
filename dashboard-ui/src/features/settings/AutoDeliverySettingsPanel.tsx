@@ -1,28 +1,54 @@
-import { LoaderCircle, Save } from "lucide-react";
+import { ChevronDown, LoaderCircle, Save } from "lucide-react";
 import { useEffect, useState } from "react";
 import { FieldLabelWithHelp, HelpTooltip } from "../shared/HelpTooltip";
 import { IconTile } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
-import type { DeliveryPublishMode, SettingsUpdate, WorkspaceSettings } from "../../shared/types";
+import type { JiraColumns } from "./jiraColumns";
+import { platformLabels } from "./platformLabels";
+import type { DeliveryStatuses, DeliveryPublishMode, SettingsUpdate, WorkspaceSettings } from "../../shared/types";
+
+const emptyStatuses: DeliveryStatuses = { start: "", done: "", blocked: "" };
+const destinations = ["start", "done", "blocked"] as const;
 
 interface AutoDeliverySettingsPanelProps {
+  board: JiraColumns;
   settings: WorkspaceSettings;
   onSave: (update: SettingsUpdate) => Promise<boolean>;
   onDirtyChange: (dirty: boolean) => void;
 }
 
 export function AutoDeliverySettingsPanel({
+  board,
   settings,
   onSave,
   onDirtyChange,
 }: AutoDeliverySettingsPanelProps): React.JSX.Element {
-  const { t } = useI18n();
-  const savedHooks = settings.auto_delivery.trigger_hooks.join("\n");
+  const { t, locale } = useI18n();
+  const labels = platformLabels[locale];
+  const [enabled, setEnabled] = useState(settings.auto_delivery.enabled);
+  const { configured, columns, retry } = board;
+  const { start, done, blocked } = settings.auto_delivery.statuses ?? emptyStatuses;
+  const [statuses, setStatuses] = useState({ start, done, blocked });
+  const changedStatuses = destinations.some(key => statuses[key] !== (settings.auto_delivery.statuses?.[key] ?? ""));
+  const selected = Object.values(statuses).filter(Boolean);
+  const stale = columns && selected.some(name => !columns.some(column => column.status === name));
+  const incomplete = selected.length > 0 && new Set(selected).size !== 3;
+  const loading = configured && columns === undefined;
+  const needsValidation = changedStatuses || (enabled && !settings.auto_delivery.enabled);
+  const invalidStatuses = needsValidation && selected.length > 0 && (incomplete || !columns?.length || stale);
+  let notice = "";
+  if (columns === null) notice = labels.columnsFailed;
+  else if (columns?.length === 0) notice = labels.noColumns;
+  else if (stale) notice = labels.missingColumn;
+  else if (incomplete) notice = t("settings.deliveryStatus.invalid");
+
+  useEffect(() => {
+    setStatuses({ start, done, blocked });
+  }, [settings.workspace_id, settings.jira?.site, settings.jira?.project, start, done, blocked]);
+
   const savedNotifications = settings.auto_delivery.feishu_notifications ?? true;
   const webhookReady = settings.feishu_webhook.enabled && settings.feishu_webhook.configured;
-  const [enabled, setEnabled] = useState(settings.auto_delivery.enabled);
   const [notifications, setNotifications] = useState(savedNotifications);
-  const [triggerHooks, setTriggerHooks] = useState(savedHooks);
   const [scheduleExpression, setScheduleExpression] = useState(
     settings.auto_delivery.schedule_expression,
   );
@@ -34,7 +60,6 @@ export function AutoDeliverySettingsPanel({
   useEffect(() => {
     setEnabled(settings.auto_delivery.enabled);
     setNotifications(savedNotifications);
-    setTriggerHooks(savedHooks);
     setScheduleExpression(settings.auto_delivery.schedule_expression);
     setTriggerJql(settings.auto_delivery.trigger_jql);
     setPublishMode(settings.auto_delivery.publish_mode);
@@ -43,7 +68,6 @@ export function AutoDeliverySettingsPanel({
     settings.workspace_id,
     settings.auto_delivery.enabled,
     savedNotifications,
-    savedHooks,
     settings.auto_delivery.schedule_expression,
     settings.auto_delivery.trigger_jql,
     settings.auto_delivery.publish_mode,
@@ -51,14 +75,14 @@ export function AutoDeliverySettingsPanel({
   ]);
 
   const controlsChanged = enabled !== settings.auto_delivery.enabled
-    || triggerHooks !== savedHooks
+    || changedStatuses
     || scheduleExpression !== settings.auto_delivery.schedule_expression
     || triggerJql !== settings.auto_delivery.trigger_jql
     || publishMode !== settings.auto_delivery.publish_mode
     || targetBranch !== settings.auto_delivery.target_branch;
   const hasChanges = controlsChanged || notifications !== savedNotifications;
   const missingTrigger = enabled && (
-    !settings.auto_delivery.jira_site.trim() || !triggerJql.trim() || !triggerHooks.trim()
+    !settings.auto_delivery.jira_site.trim() || !triggerJql.trim()
   );
 
   useEffect(() => { onDirtyChange(hasChanges); }, [hasChanges, onDirtyChange]);
@@ -68,12 +92,12 @@ export function AutoDeliverySettingsPanel({
     try {
       const update: NonNullable<SettingsUpdate["auto_delivery"]> = controlsChanged ? {
         enabled,
-        trigger_hooks: triggerHooks.trim() ? [triggerHooks.trim()] : [],
         schedule_expression: scheduleExpression.trim(),
         trigger_jql: triggerJql.trim(),
         publish_mode: publishMode,
         target_branch: targetBranch.trim(),
       } : {};
+      if (changedStatuses) update.statuses = selected.length ? statuses : null;
       if (notifications !== savedNotifications) update.feishu_notifications = notifications;
       const saved = await onSave({ auto_delivery: update });
       if (saved) onDirtyChange(false);
@@ -153,28 +177,41 @@ export function AutoDeliverySettingsPanel({
           <div className="delivery-editor">
             <FieldLabelWithHelp htmlFor="auto-delivery-jql" helpId="auto-delivery-jql-help"
               label={t("settings.jiraQuery")} help={t("settings.autoDeliveryJqlHelp")} />
-            <textarea id="auto-delivery-jql" className="text-input text-area mono" rows={8}
+            <textarea id="auto-delivery-jql" className="text-input text-area mono" rows={5}
               maxLength={8000} spellCheck={false} value={triggerJql} aria-describedby="auto-delivery-jql-help"
               placeholder={'sprint in openSprints() AND status = "To Do" AND Flagged = Impediment ORDER BY Rank ASC'}
               onChange={(event) => setTriggerJql(event.target.value)} />
           </div>
-          <div className="delivery-editor">
-            <FieldLabelWithHelp htmlFor="auto-delivery-hooks" helpId="auto-delivery-hooks-help"
-              label={t("settings.autoDeliveryHooks")} help={t("settings.autoDeliveryHooksHelp")} />
-            <textarea
-              id="auto-delivery-hooks"
-              aria-describedby="auto-delivery-hooks-help"
-              className="text-input text-area"
-              rows={8}
-              maxLength={8000}
-              value={triggerHooks}
-              placeholder={t("settings.autoDeliveryHooksPlaceholder")}
-              onChange={(event) => setTriggerHooks(event.target.value)}
-            />
-          </div>
         </div>
+        <fieldset className="auto-test-settings-fields delivery-statuses" disabled={saving}>
+          {destinations.map(key => {
+            const current = statuses[key];
+            let placeholder = t("settings.deliveryStatus.none");
+            if (!configured) placeholder = labels.connectJira;
+            else if (loading) placeholder = labels.loadingColumns;
+            return <label key={key}>
+              <span className="field-label">{t(`settings.deliveryStatus.${key}`)}</span>
+              <span className="at-jira-column">
+                <select name={key} className="text-input" value={current} disabled={!columns?.length}
+                  aria-busy={loading} aria-describedby={notice ? "delivery-status-notice" : undefined}
+                  onChange={event => setStatuses({ ...statuses, [key]: event.target.value })}>
+                  <option value="">{placeholder}</option>
+                  {current && !columns?.some(column => column.status === current) &&
+                    <option value={current} disabled>{current}</option>}
+                  {columns?.map(column => <option key={column.status} value={column.status}>{column.label}</option>)}
+                </select>
+                <ChevronDown size={15} aria-hidden="true" />
+              </span>
+            </label>;
+          })}
+          {notice && <div className="at-jira-notice">
+            <span id="delivery-status-notice" role="status">{notice}</span>
+            {(stale || columns === null || columns?.length === 0) &&
+              <button type="button" className="button button-secondary" onClick={retry}>{labels.retryColumns}</button>}
+          </div>}
+        </fieldset>
       </div>
-      {missingTrigger && <p className="settings-description" role="status">{t("settings.autoDeliveryMissingTrigger")}</p>}
+      {missingTrigger && <p className="settings-description" role="status">{t("settings.autoDeliveryNeedsJql")}</p>}
       <div className="settings-actions delivery-actions">
         <div>
           <div className="field-label-heading">
@@ -194,7 +231,8 @@ export function AutoDeliverySettingsPanel({
           </p>}
         </div>
         <button className="button button-primary" type="button" onClick={() => void save()}
-          disabled={saving || !hasChanges || (controlsChanged && missingTrigger)}
+          disabled={saving || !hasChanges || (controlsChanged && missingTrigger)
+            || Boolean(invalidStatuses)}
           aria-label={`${t("settings.webhookSave")} ${t("settings.autoDelivery")}`}>
           {saving ? <LoaderCircle size={16} className="spin" /> : <Save size={16} />}{t("settings.webhookSave")}
         </button>

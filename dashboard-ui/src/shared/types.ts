@@ -330,10 +330,12 @@ export interface FeishuWebhookSettings {
 
 export type DeliveryPublishMode = "local" | "branch" | "pr" | "direct";
 
+export type DeliveryStatuses = { start: string; done: string; blocked: string };
+
 export interface AutoDeliverySettings {
   enabled: boolean;
   feishu_notifications?: boolean;
-  trigger_hooks: string[];
+  statuses?: DeliveryStatuses | null;
   schedule_expression: string;
   jira_site: string;
   trigger_jql: string;
@@ -425,7 +427,7 @@ export interface SettingsUpdate {
   auto_delivery?: {
     enabled?: boolean;
     feishu_notifications?: boolean;
-    trigger_hooks?: string[];
+    statuses?: DeliveryStatuses | null;
     schedule_expression?: string;
     jira_site?: string;
     trigger_jql?: string;

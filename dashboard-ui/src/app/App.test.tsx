@@ -24,7 +24,7 @@ const agent: AgentSettings = {
 };
 const settings: WorkspaceSettings = {
   workspace_id: "workspace-one", feishu_webhook: { enabled: true, configured: true, masked_url: "https://example.test/…1234" },
-  auto_delivery: { enabled: false, trigger_hooks: [], schedule_expression: "", jira_site: "", trigger_jql: "", publish_mode: "local", target_branch: "" },
+  auto_delivery: { enabled: false, schedule_expression: "", jira_site: "", trigger_jql: "", publish_mode: "local", target_branch: "" },
   auto_scan: { enabled: false, lookback_days: 7, create_jira_bugs: false, schedule_expression: "", workflow_description: "" },
 };
 const testSettings: AutoTestSettings = {
@@ -181,7 +181,7 @@ it("merges history into Agent, moves global configuration to Settings and protec
     expect(container.textContent).not.toContain("Global Agent settings");
     expect(container.textContent).not.toContain("Applies to the local Agent across all Workspaces.");
     expect(container.querySelectorAll('[role="switch"]')).toHaveLength(8);
-    expect(container.querySelector("#auto-delivery-hooks")).not.toBeNull();
+    expect(container.querySelector("#auto-delivery-hooks")).toBeNull();
     expect(container.querySelector("#auto-scan-lookback")).not.toBeNull();
     expect(container.querySelector("#auto-scan-create-jira-bugs")).not.toBeNull();
     expect(container.querySelector("#auto-scan-description")).toBeNull();
@@ -328,15 +328,17 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     expect(testPanel.closest<HTMLElement>('[role="tabpanel"]')?.hidden).toBe(false);
     expect(container.querySelectorAll('[role="tabpanel"]:not([hidden])')).toHaveLength(1);
     expect(Array.from(testPanel.querySelectorAll("h2"), (heading) => heading.textContent)).toEqual(["Auto Test"]);
-    expect(testPanel.querySelector(".at-platform-toolbar button")?.textContent).toBe(testLabels.add);
-    expect(testPanel.querySelector(".at-card h4")?.textContent).toBe("Admin Portal");
+    expect(container.querySelector(".shared-platforms .at-platform-toolbar button")?.textContent).toBe(testLabels.add);
+    expect(container.querySelector(".shared-platforms .at-card h4")?.textContent).toBe("Admin Portal");
     expect(testPanel.querySelector("#auto-test-schedule-hint")?.textContent).toBe(testLabels.scheduleHint);
-    const platformGroup = testPanel.querySelector(".auto-test-settings-content .at-platforms")!;
-    expect(platformGroup.previousElementSibling).toBe(testPanel.querySelector("#auto-test-schedule-form"));
+    const platformGroup = container.querySelector<HTMLElement>(".shared-platforms")!;
+    expect(platformGroup.hidden).toBe(false);
     expect(testPanel.querySelector(".settings-actions")).toBeNull();
     await act(async () => tabs[1].click());
     expect(window.location.hash).toBe("#auto-delivery-settings");
-    await edit("#auto-delivery-hooks", "Check approved Stories.\n\nVerify before delivery.");
+    expect(container.querySelector(".shared-platforms")).toBe(platformGroup);
+    expect(platformGroup.hidden).toBe(false);
+    await edit("#auto-delivery-jql", "project = TEST");
     expect(tabs[1].querySelector(".section-changed")).not.toBeNull();
     await act(async () => tabs[1].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })));
     expect(document.activeElement).toBe(tabs[2]);
@@ -349,7 +351,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     expect(container.querySelectorAll(".page-heading h1")).toHaveLength(1);
     await edit("#feishu-webhook-url", "https://example.test/replacement");
     await act(async () => tabs[1].click());
-    expect(field("#auto-delivery-hooks").value).toContain("Check approved Stories.");
+    expect(field("#auto-delivery-jql").value).toBe("project = TEST");
     await click(".auto-delivery-settings-panel .settings-actions .button-primary");
     expect(container.querySelector(".notice-success > span")?.textContent).not.toMatch(/[.。]$/u);
     expect(container.querySelector(".notice-success > span")?.textContent).toBeTruthy();
@@ -436,8 +438,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     await edit("#jira-site", "qa.atlassian.net");
     await edit("#jira-project", "QA");
     await edit("#auto-delivery-jql", 'status = "Ready for Dev"');
-    await edit("#auto-delivery-hooks", "Verify release evidence.");
-    const launchField = "#auto-test-settings .at-card input";
+    const launchField = ".shared-platforms .at-card input";
     await edit(launchField, "yarn start:dev");
     expect(container.querySelector("#auto-test-schedule-form .settings-actions")).toBeNull();
     expect(container.querySelector(".at-platforms .at-platform-actions")).not.toBeNull();
@@ -467,7 +468,6 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     expect(save).toHaveBeenLastCalledWith("workspace-one", {
       jira: { site: "qa.atlassian.net", project: "QA" },
     });
-    expect(field("#auto-delivery-hooks").value).toBe("Verify release evidence.");
     expect(field("#auto-delivery-jql").value).toBe('status = "Ready for Dev"');
     expect(field("#auto-test-jql").value).toBe('status = "Ready for Test"');
     expect(saveTest).not.toHaveBeenCalled();

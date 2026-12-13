@@ -189,7 +189,7 @@ their trace IDs cannot be inferred from Lumon's run IDs.
 
 ## Auto Delivery execution history
 
-Available in Lumon 1.4.13, alongside multiline Auto Delivery trigger prompts.
+Available in Lumon 1.4.13.
 
 Auto Delivery shows **Current progress** and **Delivery history** first.
 **Scheduler activity** loads in the background. Continue and Delete stay
@@ -245,9 +245,8 @@ polls across the entire history, including older checks outside the visible
 list. Recovery only updates local records and leaves an unknown interruption
 time unset.
 
-Configure eligibility in the current Workspace's Jira trigger query and delivery
-instructions in its execution prompt. Lumon does not add project-specific Jira
-rules to presets.
+Configure issue eligibility in the Workspace Jira trigger query. Choose Jira
+destinations under Auto Delivery. The built-in workflow handles execution.
 
 ## Workspace flows
 
@@ -362,9 +361,18 @@ configure the following fields.
 
 - **Trigger conditions (JQL)** select Stories in the configured project.
   Use the actual status IDs behind the board column.
-- **Execution prompt** gives the agent workspace rules for the selected issue,
-  such as Jira status changes and required tests. The limit is 8000 characters.
-  A Technical Plan is optional.
+- **Jira statuses** select three distinct board destinations for start,
+  completion and blockers. Lumon saves the underlying status names. Leave all
+  three blank to keep the issue status unchanged. Changing the Jira project
+  clears these selections. The Agent verifies moves and preserves the Flag.
+- **Test platforms** are shared across General, Auto Delivery and Auto Test.
+  Changes saved in any of these tabs update the same environments, commands
+  and accounts. Delivery sees only its enabled repositories. The Agent gets
+  account references and redacted notes. A local driver resolves the selected
+  account and command in memory. A changed profile requires a fresh selection.
+  Use a suitable test account, preferring the first one when equivalent.
+- The built-in workflow handles eligibility, isolation, verification, publication
+  and reporting. A Technical Plan is optional. Report mock and real checks separately.
 - **Feishu notifications** are on by default for new and existing workspaces.
   Turn the switch off and save to mute delivery messages without changing Auto Scan.
 - **Schedule expression** uses five numeric cron fields. The default is `*/5 * * * *`.
@@ -442,9 +450,14 @@ automatically reopened. Incomplete/denied history fails closed. A legacy receipt
 without a terminal timestamp requires manual continuation.
 The consumed changelog ID is retained, so that event cannot start another attempt.
 Jira cannot distinguish a UI drag from an API write using the same human account;
-the execution prompt therefore forbids the Agent from moving a card back to entry
+the built-in workflow forbids the Agent from moving a card back to entry
 conditions to authorize its own retry. Fully daemonized/reparented or remote jobs
 need explicit capability cleanup; Stop does not undo external effects.
+
+New blocker entries and final results use the issue's language, including the
+Chinese script. For mixed-language issues, the Agent starts with the description
+and acceptance criteria, then checks the title, recent human discussion and
+project language. This also applies to resumed runs. Lumon markers stay unchanged.
 
 The Agent uses TWG to keep one Jira blocker comment per Delivery. It appends the
 failed action and next step for each Blocked attempt in the Story's language.
@@ -458,6 +471,12 @@ Failures to publish the comment stay in the local Blocked receipt.
 The Agent writes one final Jira result comment per successful Delivery. Failed,
 stopped and rework outcomes stay in the local receipt. It uses TWG to look up the
 saved comment and stable marker, write text-only results, and verify the saved result.
+For UI changes, the Agent captures one to three redacted screenshots and a short
+recording of the interaction. If recording is unavailable, it annotates sequential
+screenshots and explains the limitation. It verifies the saved artifacts before
+removing only newly created, exclusively owned virtual devices, including on a
+blocker or graceful stop. It records baseline and cleanup in device-cleanup.json.
+A forced interruption can leave resources for manual review or reconciliation.
 For authorized visual evidence, it confirms a native insertion route before writing.
 If TWG lacks native insertion, the Agent inserts the images in the authorized Jira
 editor. Static email previews need screenshots only. It verifies native image nodes
@@ -476,8 +495,7 @@ Only a new candidate starts a bounded Agent turn with the Workspace's flows and
 capabilities, the selected Story and a snapshot of the saved publishing policy.
 Before claiming, the Agent must re-read that Story's eligibility, preserve its
 Flag and block unclear requirements rather than inventing them. It must not
-repeat a backlog scan. The saved publishing policy supersedes older hook wording
-about local-only handoff/commits/PRs, but never broadens work beyond this Story.
+repeat a backlog scan. The saved publishing policy applies to this Story only.
 Development stays in isolated `lumon/delivery-<Story-key>` worktrees, including
 direct mode, without changing registered checkouts or unrelated edits.
 For each relevant Repository, the Agent prepares the configured remote branch with
@@ -502,12 +520,11 @@ fails, or is blocked. Each event checks both the shared webhook in General and
 webhook is off. Saving only this preference leaves the schedule and any active
 Jira check in place. No notification instructions are needed in the prompt.
 
-The prompt is saved only for the current Workspace, with its line breaks preserved.
-It may be cleared while Auto Delivery is disabled; enabling in Settings requires
-the Jira site, query and execution prompt. Older profiles keep their pause state
-and acquire neither Jira query assumptions nor publishing permission; their
-unconfigured polls fail before starting Codex until a query is configured.
-Editing only the query, prompt or submission policy does not reload the job or
+Enabling Auto Delivery requires a Jira site and trigger query. Legacy delivery
+instructions are ignored and removed the next time settings are saved. Before
+running the updated workflow, select any required Jira destinations and review
+the shared test platforms. Lumon does not infer transitions from prose.
+Editing only the query, destinations or submission policy does not reload the job or
 interrupt active work. The next poll loads the saved settings. If the delivery
 rules change during a Jira check, Lumon stops the check before starting an agent.
 
@@ -644,7 +661,7 @@ The runtime renders these documents using the saved review lookback, run paths,
 poll IDs and Auto Delivery triggers. Auto Scan's window comes from `lookback_days`. The old
 `workflow_description` profile/API field is retained for compatibility and preserved
 by partial updates, but it is no longer displayed, edited or used as review instructions.
-Auto Delivery's custom Trigger prompt is editable in Settings. The built-in
+The built-in
 workflow documents are not Workspace library entries and are not exposed in Dashboard.
 
 Opening scan history or starting the next scan reconciles abandoned `running`

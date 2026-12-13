@@ -257,6 +257,7 @@ def test_dashboard_task_resumes_session_and_acknowledges_stop_only_after_cancell
             assert agent_session_id == run.agent_session_id
             assert "Do not call `lumon delivery start`" in " ".join(prompt.split())
             assert "Write one final comment" in prompt
+            assert "Apply this rule on resume and when updating a comment" in prompt
             assert "Leave automatic deployments to the repository." in prompt
             assert "Lumon Delivery Blocker: <story-run-id> (attempt <n>)" in prompt
             assert "--blocker-comment-id <id>" in prompt

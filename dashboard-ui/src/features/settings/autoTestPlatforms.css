@@ -5,7 +5,7 @@
 
 .auto-test-settings-panel .panel-heading { padding: 18px 24px; gap: 12px; }
 .auto-test-settings-panel .settings-toggle { cursor: pointer; }
-.auto-test-settings-content { padding: 20px 24px 0; }
+.auto-test-settings-content { padding: 20px 24px; }
 
 .auto-test-settings-fields {
   display: grid;
@@ -89,7 +89,14 @@
   border-radius: 8px;
 }
 
-.at-platforms { margin-top: 22px; padding-bottom: 4px; border-top: 1px solid var(--line); }
+.shared-platforms[hidden] { display: none; }
+.shared-platforms { margin-top: 20px; }
+.at-platforms { padding: 0 24px 4px; }
+.auto-delivery-fields .form-grid > .delivery-editor { grid-column: 1 / -1; }
+.auto-delivery-fields .delivery-statuses {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+  margin-top: 16px;
+}
 .at-platform-toolbar { padding: 17px 0 12px; justify-content: space-between; flex-wrap: wrap; }
 .at-platform-toolbar h3 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -.014em; }
 .at-count {
@@ -410,7 +417,8 @@ body:has(.at-dialog[open]) { overflow: hidden; }
 
 @container auto-test-settings (max-width: 590px) {
   .auto-test-settings-panel .panel-heading { padding: 14px; }
-  .auto-test-settings-content { padding: 16px 14px 0; }
+  .at-platforms { padding-inline: 14px; }
+  .auto-test-settings-content { padding: 16px 14px; }
   .auto-test-settings-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
   .auto-test-settings-fields .at-schedule { grid-column: 1 / -1; }
   .auto-test-settings-panel .settings-actions .unsaved-label { flex-basis: 100%; }

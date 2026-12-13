@@ -91,6 +91,7 @@ def planner_platform_context(
     *,
     redact: Redact | None = None,
     redact_username: Redact | None = None,
+    include_usernames: bool = True,
 ) -> list[dict[str, object]]:
     """Give the planner target details and account summaries."""
     clean = redact or TestRedactor.from_settings(settings, {})
@@ -128,11 +129,11 @@ def planner_platform_context(
                                 "note": clean(account.note),
                                 **(
                                     {"username": clean_username(account.username)}
-                                    if isinstance(account, SavedLoginProfile)
+                                    if include_usernames and isinstance(account, SavedLoginProfile)
                                     else {}
                                 ),
                             }
-                            for reference, account in _account_pool(
+                            for reference, account in platform_account_pool(
                                 profile_number, environment_number, env
                             ).items()
                         ],
@@ -144,7 +145,7 @@ def planner_platform_context(
     return contexts
 
 
-def _account_pool(
+def platform_account_pool(
     profile_number: int, environment_number: int, environment: PlatformEnvironment
 ) -> dict[str, LoginProfile]:
     # Planning and execution use the same immutable settings for the run.
@@ -166,7 +167,7 @@ def _platform_accounts(
             continue
         for environment_number, item in enumerate(profile.environments, 1):
             if environment is None or item.kind == environment:
-                pool.update(_account_pool(profile_number, environment_number, item))
+                pool.update(platform_account_pool(profile_number, environment_number, item))
     return pool
 
 
@@ -257,7 +258,7 @@ def platform_login(
             continue
         for environment_number, environment in enumerate(profile.environments, 1):
             if selection == (profile.name, environment):
-                pool = _account_pool(profile_number, environment_number, environment)
+                pool = platform_account_pool(profile_number, environment_number, environment)
     label = {"web": "Web", "ios": "iOS", "android": "Android"}[platform]
     steps, credentials = _login_setup(setup, pool, reference, label)
     if reference is None:
