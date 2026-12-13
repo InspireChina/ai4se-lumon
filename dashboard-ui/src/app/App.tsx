@@ -1,23 +1,7 @@
-import {
-  AlertTriangle,
-  Bot,
-  ChevronLeft,
-  ChevronRight,
-  CheckCircle2,
-  FolderGit2,
-  FlaskConical,
-  GitBranch,
-  LayoutDashboard,
-  Library,
-  LoaderCircle,
-  Puzzle,
-  Rocket,
-  ScanSearch,
-  Settings,
-  X,
-} from "lucide-react";
+import { AlertTriangle, ChevronLeft, CheckCircle2, LoaderCircle, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, dashboardApi } from "./api";
+import { DashboardHeader } from "./DashboardHeader";
 import { readNavigation, writeNavigation } from "./navigation";
 import { AgentSettingsPage } from "../features/agent/AgentSettingsPage";
 import { ChatHistoryPage } from "../features/agent/ChatHistoryPage";
@@ -27,14 +11,14 @@ import { AutoTestPage } from "../features/autoTest/AutoTestPage";
 import { CapabilitiesPage } from "../features/capabilities/CapabilitiesPage";
 import { SkillsPage } from "../features/skills/SkillsPage";
 import { FlowsPage } from "../features/flows/FlowsPage";
-import { useAccent, Appearance } from "../features/settings/Appearance";
+import { useAccent } from "../features/settings/Appearance";
 import { WorkspaceSettingsPanels, type SettingsSection } from "../features/settings/WorkspaceSettingsPanels";
 import { WorkspaceOnboarding } from "../features/workspaces/WorkspaceOnboarding";
 import { WorkspaceOverview } from "../features/workspaces/WorkspaceOverview";
 import { RepositoriesPage } from "../features/workspaces/RepositoriesPage";
-import { WorkspacePicker } from "../features/workspaces/WorkspacePicker";
 import { resolveWorkspaceSelection } from "../features/workspaces/workspaceSelection";
-import { LanguagePicker, useI18n, type Translator } from "../shared/i18n";
+import { DashboardIcon } from "../shared/DashboardIcon";
+import { useI18n, type Translator } from "../shared/i18n";
 import type {
   AgentSettings,
   AgentSettingsUpdate,
@@ -317,6 +301,15 @@ export function App(): React.JSX.Element {
     }
   }
 
+  function navigationButton(destination: View) {
+    const label = viewLabels[destination];
+    const active = view === destination;
+    return <button type="button" className={active ? "active" : ""} title={label} aria-label={label}
+      aria-current={active ? "page" : undefined} onClick={() => changeView(destination)}>
+      <DashboardIcon name={destination} size={17} /><span>{label}</span>
+    </button>;
+  }
+
   if (loading) return <div className="loading-screen"><LoaderCircle className="spin" size={25} /><span>{t("app.loading")}</span></div>;
   if (workspaces.length === 0 || addingWorkspace) {
     return <><WorkspaceOnboarding onReady={(workspace, nextView) => void handleOnboardingReady(workspace, nextView)} onError={setError} onCancel={workspaces.length > 0 ? cancelAddingWorkspace : undefined} />{error && <Notice type="error" message={error} closeLabel={t("app.close")} />}</>;
@@ -336,18 +329,18 @@ export function App(): React.JSX.Element {
         </div>
         <nav ref={navigation} className="side-nav" aria-label={t("app.dashboardSections")}>
           <p className="nav-group-label">{t("app.workspaceGroup")}</p>
-          <button className={view === "overview" ? "active" : ""} title={viewLabels.overview} aria-label={viewLabels.overview} aria-current={view === "overview" ? "page" : undefined} type="button" onClick={() => changeView("overview")}><LayoutDashboard size={17} /><span>{viewLabels.overview}</span></button>
-          <button className={view === "settings" ? "active" : ""} title={viewLabels.settings} aria-label={viewLabels.settings} aria-current={view === "settings" ? "page" : undefined} type="button" onClick={() => changeView("settings")}><Settings size={17} /><span>{viewLabels.settings}</span></button>
-          <button className={view === "repositories" ? "active" : ""} title={viewLabels.repositories} aria-label={viewLabels.repositories} aria-current={view === "repositories" ? "page" : undefined} type="button" onClick={() => changeView("repositories")}><FolderGit2 size={17} /><span>{viewLabels.repositories}</span></button>
-          <button className={view === "agent" ? "active" : ""} title={viewLabels.agent} aria-label={viewLabels.agent} aria-current={view === "agent" ? "page" : undefined} type="button" onClick={() => changeView("agent")}><Bot size={17} /><span>{viewLabels.agent}</span></button>
+          {navigationButton("overview")}
+          {navigationButton("settings")}
+          {navigationButton("repositories")}
+          {navigationButton("agent")}
           <p className="nav-group-label">{t("app.automationGroup")}</p>
-          <button className={view === "auto-delivery" ? "active" : ""} title={viewLabels["auto-delivery"]} aria-label={viewLabels["auto-delivery"]} aria-current={view === "auto-delivery" ? "page" : undefined} type="button" onClick={() => changeView("auto-delivery")}><Rocket size={17} /><span>{viewLabels["auto-delivery"]}</span></button>
-          <button className={view === "auto-scan" ? "active" : ""} title={viewLabels["auto-scan"]} aria-label={viewLabels["auto-scan"]} aria-current={view === "auto-scan" ? "page" : undefined} type="button" onClick={() => changeView("auto-scan")}><ScanSearch size={17} /><span>{viewLabels["auto-scan"]}</span></button>
-          <button className={view === "auto-test" ? "active" : ""} title={viewLabels["auto-test"]} aria-label={viewLabels["auto-test"]} aria-current={view === "auto-test" ? "page" : undefined} type="button" onClick={() => changeView("auto-test")}><FlaskConical size={17} /><span>{viewLabels["auto-test"]}</span></button>
+          {navigationButton("auto-delivery")}
+          {navigationButton("auto-scan")}
+          {navigationButton("auto-test")}
           <p className="nav-group-label">{t("app.libraryGroup")}</p>
-          <button className={view === "flows" ? "active" : ""} title={viewLabels.flows} aria-label={viewLabels.flows} aria-current={view === "flows" ? "page" : undefined} type="button" onClick={() => changeView("flows")}><GitBranch size={17} /><span>{viewLabels.flows}</span></button>
-          <button className={view === "capabilities" ? "active" : ""} title={viewLabels.capabilities} aria-label={viewLabels.capabilities} aria-current={view === "capabilities" ? "page" : undefined} type="button" onClick={() => changeView("capabilities")}><Puzzle size={17} /><span>{viewLabels.capabilities}</span></button>
-          <button className={view === "skills" ? "active" : ""} title={viewLabels.skills} aria-label={viewLabels.skills} aria-current={view === "skills" ? "page" : undefined} type="button" onClick={() => changeView("skills")}><Library size={17} /><span>{viewLabels.skills}</span></button>
+          {navigationButton("flows")}
+          {navigationButton("capabilities")}
+          {navigationButton("skills")}
         </nav>
         <div className="sidebar-footer">
           <img className="company-logo" src="/inspire-group-logo-white.png" alt={t("app.companyLogoAlt")} />
@@ -365,15 +358,8 @@ export function App(): React.JSX.Element {
       ><ChevronLeft size={15} aria-hidden="true" /></button>
 
       <div className="main-shell">
-        <header className="topbar">
-          <div className="topbar-page"><span>{t("app.workspaceConsole")}</span><ChevronRight size={14} aria-hidden="true" /><strong>{viewLabels[view]}</strong></div>
-          <div className="topbar-actions">
-            <LanguagePicker />
-            <div className="topbar-context">
-              <WorkspacePicker workspaces={workspaces} selectedId={selectedId} onChange={changeWorkspace} onAdd={startAddingWorkspace} />
-            </div>
-          </div>
-        </header>
+        <DashboardHeader page={viewLabels[view]} appearance={appearance} workspaces={workspaces}
+          selectedId={selectedId} onChange={changeWorkspace} onAdd={startAddingWorkspace} />
         {error && <Notice type="error" message={error} onClose={() => setError(null)} closeLabel={t("app.close")} />}
         <main className="content-area">
           {selectedId && view === "overview" && overview?.workspace_id === selectedId && <WorkspaceOverview key={selectedId} overview={overview} settings={settings} agentSettings={agentSettings} onNavigate={changeView} onOpenWorkflow={openWorkflow} onRefresh={() => void refreshCurrent()} refreshing={refreshing} />}
@@ -382,8 +368,7 @@ export function App(): React.JSX.Element {
           {selectedId && view === "settings" && settings?.workspace_id === selectedId && <div className="page-stack settings-home">
             <WorkspaceSettingsPanels key={`workspace-settings-${selectedId}`} settings={settings} onSave={saveSettings} onSaveAutoTest={saveAutoTestSettings}
               onTest={testSettings} onDirtyChange={setSettingsDirty} onError={setError}
-              section={settingsSection} onSelect={setSettingsSection} agentDirty={agentSettingsDirty}
-              appearance={<Appearance {...appearance} />}>
+              section={settingsSection} onSelect={setSettingsSection} agentDirty={agentSettingsDirty}>
               {agentSettings && <AgentSettingsPage key={selectedId} workspaceId={selectedId ?? undefined} settings={agentSettings} workspaces={workspaces} onSave={saveAgentSettings} onDirtyChange={setAgentSettingsDirty} />}
             </WorkspaceSettingsPanels>
           </div>}

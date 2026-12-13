@@ -140,7 +140,7 @@
 }
 .auto-test-case-index .auto-test-case-status { margin-top: 2px; }
 .auto-test-case-index small { display: block; color: var(--muted); font-size: 12px; margin-bottom: 2px; }
-.auto-test-case-index button[aria-current] { background: var(--accent-soft); color: var(--accent); font-weight: 500; }
+.auto-test-case-index button[aria-current] { background: var(--accent-soft); color: var(--accent-ink); font-weight: 500; }
 .auto-test-case-index button[aria-current] small { color: inherit; }
 .auto-test-case-index button:focus-visible { outline-offset: -3px; }
 .auto-test-case-criteria { border-top: 1px solid var(--line-soft); padding-top: 18px; }

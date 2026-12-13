@@ -1,5 +1,6 @@
-import { LoaderCircle, Save, ScanSearch } from "lucide-react";
+import { LoaderCircle, Save } from "lucide-react";
 import { useEffect, useState } from "react";
+import { IconTile } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import type { SettingsUpdate, WorkspaceSettings } from "../../shared/types";
 import { FieldLabelWithHelp, HelpTooltip } from "../shared/HelpTooltip";
@@ -52,7 +53,7 @@ export function AutoScanSettingsPanel({ settings, onSave, onDirtyChange }: {
   return <section className="panel settings-panel auto-scan-settings-panel">
     <div className="panel-heading">
       <div className="settings-title">
-        <span className="workspace-glyph glyph-amber"><ScanSearch size={18} /></span>
+        <IconTile name="auto-scan" />
         <div className="field-label-heading">
           <h2>{t("settings.autoScan")}</h2>
           <HelpTooltip helpId="auto-scan-overview-help" label={t("settings.autoScan")} help={t("settings.autoScanDescription")} />

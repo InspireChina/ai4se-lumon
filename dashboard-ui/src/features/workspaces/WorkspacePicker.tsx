@@ -1,8 +1,8 @@
-import { ChevronDown, CircleAlert } from "lucide-react";
+import { Check, CircleAlert, Plus } from "lucide-react";
 import { useI18n } from "../../shared/i18n";
 import type { WorkspaceListItem } from "../../shared/types";
 
-interface WorkspacePickerProps {
+export interface WorkspacePickerProps {
   workspaces: WorkspaceListItem[];
   selectedId: string | null;
   onChange: (workspaceId: string) => void;
@@ -17,28 +17,22 @@ export function WorkspacePicker({
 }: WorkspacePickerProps): React.JSX.Element {
   const { t } = useI18n();
 
-  return (
-    <label className="workspace-picker">
-      <span className="sr-only">{t("picker.currentWorkspace")}</span>
-      <select
-        aria-label={t("picker.currentWorkspace")}
-        value={selectedId ?? ""}
-        onChange={(event) => {
-          if (event.target.value === "__add_workspace__") onAdd();
-          else onChange(event.target.value);
-        }}
-      >
-        {workspaces.map((workspace) => (
-          <option key={workspace.workspace_id} value={workspace.workspace_id}>
-            {workspace.name}
-            {workspace.health === "ready" ? "" : ` · ${t("picker.needsCheck")}`}
-          </option>
-        ))}
-        <option value="__add_workspace__">＋ {t("picker.addWorkspace")}</option>
-      </select>
-      <ChevronDown size={16} aria-hidden="true" />
-    </label>
-  );
+  return <div className="workspace-picker" role="none">
+    {workspaces.map(({ workspace_id, name, health }) => (
+      <button key={workspace_id} type="button" role="menuitemradio" tabIndex={-1} value={workspace_id}
+        aria-checked={workspace_id === selectedId} onClick={() => {
+          if (workspace_id !== selectedId) onChange(workspace_id);
+        }}>
+        <span className="workspace-initial" aria-hidden="true">{Array.from(name.trim())[0]}</span>
+        <span>{name}{health !== "ready" && <small>{t("picker.needsCheck")}</small>}</span>
+        {workspace_id === selectedId && <Check size={16} aria-hidden="true" />}
+      </button>
+    ))}
+    <div role="separator" />
+    <button type="button" role="menuitem" tabIndex={-1} onClick={onAdd}>
+      <Plus size={17} aria-hidden="true" />{t("picker.addWorkspace")}
+    </button>
+  </div>;
 }
 
 export function WorkspaceHealthLabel({

@@ -68,6 +68,8 @@ it("lists usernames and saves several accounts with notes while preserving other
     ]} repositories={["admin","mobile"]} onSave={onSave} onDirtyChange={vi.fn()}/></I18nProvider>));
     const cards = node.querySelectorAll("article");
     expect(cards).toHaveLength(2);
+    expect(cards[0].querySelector(".at-card-identity .lucide-monitor")).not.toBeNull();
+    expect(cards[1].querySelector(".at-card-identity .lucide-ios")).not.toBeNull();
     expect(cards[0].querySelector(".at-card-target")?.textContent).toBe("https://qa.example.test:3333");
     expect(cards[1].querySelector("textarea")?.value).toBe("xcodebuild");
     expect(cards[1].textContent).not.toContain("build/App.app");
@@ -122,6 +124,7 @@ it("lists usernames and saves several accounts with notes while preserving other
 
     await act(async () => button(cards[0], "Manage accounts · Portal").click());
     expect(dialog().querySelector("h2")?.textContent).toBe("Login accounts");
+    expect(dialog().querySelector(".at-dialog-heading .lucide-key-round")).not.toBeNull();
     expect(dialog().querySelector("h2")).toBe(document.activeElement);
     expect(dialog().textContent).not.toMatch(/Application name|Startup command/);
     expect(dialog().querySelectorAll("select")).toHaveLength(1);
@@ -181,6 +184,7 @@ it.each([
     const dialog = node.querySelector("dialog")!;
     await act(async () => edit(dialog.querySelector('input[type="url"]')!, "http://localhost:3000"));
     await act(async () => select(dialog.querySelector("select")!, platform));
+    expect(dialog.querySelector(`.at-dialog-heading .lucide-${platform}`)).not.toBeNull();
     expect(Array.from(dialog.querySelectorAll("label > span"), span => span.textContent))
       .toEqual(["Platform", "Workspace repository", "Build command"]);
     expect(dialog.querySelector("input, .at-setup")).toBeNull();

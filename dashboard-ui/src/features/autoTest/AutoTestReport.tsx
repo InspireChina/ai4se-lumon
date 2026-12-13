@@ -1,9 +1,10 @@
 import {
   ChevronDown, ChevronRight, CircleAlert, CircleX, Download,
-  FileSpreadsheet, GitBranch, Image, ListFilter, Terminal, Video,
+  FileSpreadsheet, Image, ListFilter, Terminal, Video,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { dashboardApi } from "../../app/api";
+import { DashboardIcon } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import type { AutoTestCaseDetail, AutoTestRun, AutoTestRunDetail } from "../../shared/types";
 import { testTargetLabel } from "../settings/platformLabels";
@@ -126,7 +127,7 @@ export function AutoTestReport({ run, workspaceId, copy, date, duration, pending
           <summary>{copy.provenance}<ChevronDown size={16} aria-hidden="true" /></summary>
           {detail.model_name && <p>{copy.model} · {detail.model_name}</p>}
           {detail.revisions.map(revision => <p key={revision.repository}>
-            <GitBranch size={13} aria-hidden="true" />{revision.repository}@{revision.branch} ({revision.sha.slice(0, 8)})
+            <DashboardIcon name="branch" size={13} />{revision.repository}@{revision.branch} ({revision.sha.slice(0, 8)})
           </p>)}
           {Object.entries(detail.builds).map(([platform, build]) => <p key={platform}>{platform} · {build}</p>)}
         </details>}

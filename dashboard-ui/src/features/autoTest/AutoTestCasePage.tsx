@@ -1,8 +1,9 @@
 import {
   ArrowLeft, ArrowUpRight, Ban, ChevronLeft, ChevronRight, CircleCheck, CircleDashed, CircleX,
-  Eye, Monitor, Route, Smartphone,
+  Eye, Route,
 } from "lucide-react";
 import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { DashboardIcon } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import type { AutoTestCaseDetail, AutoTestRunDetail } from "../../shared/types";
 import { platformNames, testTargetLabel } from "../settings/platformLabels";
@@ -35,7 +36,6 @@ export function AutoTestCasePage({ item, cases, detail, copy, onSelectCase, chil
   const selectedRow = useRef<HTMLButtonElement>(null);
   const index = cases.indexOf(item);
   const targets = caseTargets(item);
-  const Device = item.primary_platform === "web" ? Monitor : Smartphone;
 
   useLayoutEffect(() => {
     title.current?.focus({ preventScroll: true });
@@ -77,7 +77,7 @@ export function AutoTestCasePage({ item, cases, detail, copy, onSelectCase, chil
       <h1 ref={title} id="auto-test-case-title" tabIndex={-1}>{item.title}</h1>
       <div className="auto-test-case-facts">
         <CaseStatus status={item.status} copy={copy} />
-        <span><Device size={15} aria-hidden="true" />{targets.join(", ")}</span>
+        <span><DashboardIcon name={item.primary_platform} size={15} />{targets.join(", ")}</span>
         {item.path && <span><Route size={15} aria-hidden="true" />{item.path}</span>}
       </div>
     </header>

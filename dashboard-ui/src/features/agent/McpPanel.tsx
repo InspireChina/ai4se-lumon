@@ -1,6 +1,7 @@
-import { Plug, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { Plus, RefreshCw, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { dashboardApi } from "../../app/api";
+import { IconTile } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import type { McpDiscovery, McpInventory, McpServer } from "../../shared/types";
 import { HelpTooltip } from "../shared/HelpTooltip";
@@ -95,7 +96,7 @@ export function McpPanel({ workspaceId }: { workspaceId: string }): React.JSX.El
   }
   return <section id="mcp-manager" className="panel mcp-panel" aria-labelledby="mcp-title-manage" aria-busy={loading || busy !== null}>
     <div className="panel-heading">
-      <div className="field-label-heading"><Plug size={18} aria-hidden="true" /><h2 id="mcp-title-manage">{t("mcp.title")}</h2>
+      <div className="field-label-heading"><IconTile name="mcp" /><h2 id="mcp-title-manage">{t("mcp.title")}</h2>
         <HelpTooltip helpId="mcp-help" label={t("mcp.title")} help={t("mcp.help")} />
       </div>
       <div className="mcp-heading-actions">

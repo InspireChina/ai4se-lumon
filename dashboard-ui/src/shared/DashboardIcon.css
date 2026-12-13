@@ -1,0 +1,32 @@
+.icon-tile {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: var(--tile-size, 36px);
+  height: var(--tile-size, 36px);
+  vertical-align: middle;
+  border-radius: 26%;
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 3px #ffffff75, inset 0 0 0 .7px #fff9, 0 1px 3px #2027390c;
+}
+
+.icon-tile > svg {
+  width: 50.5%;
+  height: 50.5%;
+  stroke-width: 1.6;
+  fill: currentColor;
+  fill-opacity: .16;
+}
+
+.icon-tile:is([data-icon="overview"], [data-icon="settings"], [data-icon="branch"]) { color: #53698a; background: #eaf0f9; }
+.icon-tile:is([data-icon="repositories"], [data-icon="auto-delivery"], [data-icon="web"], [data-icon="docker"]) { color: #427ba6; background: #e1f0fb; }
+.icon-tile:is([data-icon="auto-scan"], [data-icon="mcp"]) { color: #347f79; background: #e2f3f1; }
+.icon-tile:is([data-icon="flows"], [data-icon="langfuse"]) { color: #a05f8e; background: #f7e9f2; }
+.icon-tile:is([data-icon="skills"], [data-icon="accounts"]) { color: #956415; background: #fdf1d7; }
+.icon-tile[data-icon="agent"] { color: #7755a8; background: #efe9f9; }
+.icon-tile[data-icon="capabilities"] { color: #3f846d; background: #e4f3ec; }
+.icon-tile[data-icon="jira"] { color: #296ac4; background: #e4f0ff; }
+.icon-tile[data-icon="feishu"] { color: #227e9b; background: #dff3f9; }
+.icon-tile[data-icon="ios"] { color: #6c4d9d; background: #ede4fa; }
+.icon-tile[data-icon="android"] { color: #398363; background: #e1f4ea; }

@@ -1,10 +1,11 @@
 import {
   ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronRight, Clock3,
-  FlaskConical, Hash, History, ListFilter, LoaderCircle, Play, RotateCw, Settings, Square, Stethoscope,
-  RotateCcw, Workflow, X,
+  Hash, History, ListFilter, LoaderCircle, Play, RotateCw, Square, Stethoscope,
+  RotateCcw, X,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, dashboardApi } from "../../app/api";
+import { DashboardIcon, IconTile } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import { describeSchedule } from "../../shared/schedule";
 import type { AutoTestHistory, AutoTestPreflight, AutoTestRun, AutoTestSettings } from "../../shared/types";
@@ -227,10 +228,10 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
         </div>
         <div className="auto-test-toolbar">
           <button className="button button-secondary" type="button" onClick={onSettings}>
-            <Settings size={15} aria-hidden="true" />{copy.settings}
+            <DashboardIcon name="settings" size={15} />{copy.settings}
           </button>
           <button className="button button-secondary" type="button" onClick={() => setWorkflowOpen(true)}>
-            <Workflow size={15} aria-hidden="true" />{copy.workflow}
+            <DashboardIcon name="flows" size={15} />{copy.workflow}
           </button>
           <button ref={preflightButton} className="button button-secondary" type="button" disabled={preflightPending}
             aria-busy={preflightPending} aria-label={preflightPending ? copy.checkingEnvironment : undefined}
@@ -306,7 +307,7 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
           <RunTable runs={visibleRuns} allRuns={runs} copy={copy} date={date} now={now} onOpen={openIssue} />
         ) : (
           <div className="auto-test-empty" role="status">
-            <span className="auto-test-empty-icon"><FlaskConical size={22} aria-hidden="true" /></span>
+            <IconTile name="auto-test" className="auto-test-empty-icon" />
             <h3>{history ? emptyHeading : copy.loading}</h3>
             {history && !runs.length && <p>{configured === false ? copy.configure : copy.next}</p>}
           </div>
@@ -453,7 +454,7 @@ function IssueDetail({ run, attempts, workspaceId, copy, date, now, pending, bus
           </h1>
           <div className="auto-test-toolbar">
             {run.status === "blocked" && <button type="button" className="button button-secondary" onClick={onSettings}>
-              <Settings size={15} aria-hidden="true" />{copy.settings}
+              <DashboardIcon name="settings" size={15} />{copy.settings}
             </button>}
             {run.status !== "running" && <button type="button" className="button button-secondary"
               disabled={pending || busy || !onReset} onClick={onReset}>

@@ -1,4 +1,4 @@
-import { Settings } from "lucide-react";
+import { DashboardIcon } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import { DeliveryHistoryPanel } from "./DeliveryHistoryPanel";
 
@@ -12,7 +12,7 @@ export function AutoDeliveryPage({ workspaceId, onError, onSettings }: {
     <div className="automation-heading">
       <div className="page-heading"><h1>{t("autoDelivery.title")}</h1></div>
       {onSettings && <button className="button button-secondary" type="button" onClick={onSettings}>
-        <Settings size={16} />{t("app.settings")}
+        <DashboardIcon name="settings" size={16} />{t("app.settings")}
       </button>}
     </div>
     <DeliveryHistoryPanel key={workspaceId} workspaceId={workspaceId} onError={onError} />

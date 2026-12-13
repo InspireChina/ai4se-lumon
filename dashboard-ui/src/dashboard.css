@@ -25,7 +25,7 @@
 }
 .section-tabs button:focus-visible { outline-offset: -2px; }
 .section-tabs button:hover { color: var(--ink); }
-.section-tabs [aria-selected=true] { color: var(--accent); border-color: currentColor; }
+.section-tabs [aria-selected=true] { color: var(--accent-ink); border-color: var(--accent); }
 .section-count {
   border-radius: 6px;
   padding: 2px 6px;
@@ -45,43 +45,11 @@
 .settings-home .section-tabs { margin-top: 4px; }
 .settings-home .settings-panel .panel-heading { padding: 17px 22px; }
 .settings-home .settings-panel .panel-heading h2 { font-size: 16px; }
-.appearance-panel { padding: 20px 22px 23px; }
-.appearance-panel h2 { display: flex; align-items: center; gap: 9px; margin: 0 0 17px; font-size: 16px; }
-.appearance-panel h2 svg { color: var(--accent); }
-.color-options { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; }
-.color-option {
-  display: flex;
-  align-items: center;
-  gap: 11px;
-  position: relative;
-  padding: 13px 15px;
-  background: white;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  font-size: 14px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 140ms ease-out, border-color 140ms ease-out;
-}
-.color-option input { position: absolute; opacity: 0; width: 1px; height: 1px; }
-.color-option span {
-  color: white;
-  display: grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  flex: none;
-  border-radius: 50%;
-}
-.color-option:hover { background: var(--surface); border-color: var(--accent-line); }
-.color-option:has(:checked) { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
-.color-option:has(:focus-visible) { outline: 3px solid var(--focus-ring); outline-offset: 2px; }
 .integration-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
 .integration-grid .settings-panel { display: flex; flex-direction: column; }
 .integration-grid .jira-settings-form { display: flex; flex-direction: column; flex: 1; }
 .integration-grid .settings-actions { margin-top: auto; flex-wrap: wrap; }
 .integration-grid .field-label-heading, .integration-grid .jira-settings-fields .field-label { min-height: 18px; }
-.settings-home .settings-title .workspace-glyph { color: var(--accent); background: var(--accent-soft); }
 .settings-home .agent-settings-body .form-grid { row-gap: 0; }
 .settings-home .auto-delivery-fields .form-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
 .auto-delivery-fields .form-grid > div { grid-column: span 3; }
@@ -95,13 +63,9 @@
 }
 
 @media (max-width: 1180px) {
-  .color-options { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .integration-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @container settings (max-width: 560px) {
-  .color-options { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-  .color-option { gap: 8px; padding: 11px; font-size: 13px; }
-  .appearance-panel { padding: 16px; }
   .settings-home .page-heading { flex-direction: row; }
   .settings-home .settings-panel .panel-heading { padding: 14px 16px; gap: 10px; }
   .settings-home .section-tabs { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 2px; }
@@ -155,14 +119,14 @@
 .automation-page .delivery-stages .is-running::before { content: none; }
 .automation-page .delivery-stage-marker { width: 25px; height: 25px; background: #e8ecf3; }
 .automation-page .is-complete .delivery-stage-marker { background: #ddf3e8; color: #18704b; }
-.automation-page .is-active .delivery-stage-marker { background: var(--accent); color: white; box-shadow: 0 0 0 4px var(--accent-soft); }
-.automation-page .is-active { color: var(--accent); }
+.automation-page .is-active .delivery-stage-marker { background: var(--accent); color: var(--on-accent); box-shadow: 0 0 0 4px var(--accent-soft); }
+.automation-page .is-active { color: var(--accent-ink); }
 .automation-page .is-failed { color: #a43d36; }
 .automation-page .is-failed .delivery-stage-marker { background: #a43d36; box-shadow: none; }
 .automation-page .delivery-rework, .automation-page .scan-failure-details { margin-top: 16px; }
 .automation-page .delivery-activity-details { margin-top: 18px; padding-top: 15px; }
 .automation-page .delivery-activity-details > summary { font-size: 13px; color: var(--ink); font-weight: 500; }
-.automation-page .status-live { background: var(--accent-soft); color: var(--accent); }
+.automation-page .status-live { background: var(--accent-soft); color: var(--accent-ink); }
 .automation-page .section-tabs { margin: 5px 0 -6px; }
 .automation-page .scan-history-table { min-width: 0; }
 .automation-page .scan-history-table :is(th, td) { padding: 14px 20px; }
@@ -184,7 +148,7 @@
 .automation-page .delivery-inspection .delivery-activity-list { margin: 0; }
 .automation-page .delivery-inspection .delivery-rework { margin: 0 0 14px; }
 .finding-total { align-self: center; margin-left: auto; font-size: 12px; }
-.scan-finding-meta code { color: var(--accent); }
+.scan-finding-meta code { color: var(--accent-ink); }
 .scan-finding summary { width: fit-content; font-weight: 500; }
 .scan-finding summary:hover { text-decoration: underline; }
 

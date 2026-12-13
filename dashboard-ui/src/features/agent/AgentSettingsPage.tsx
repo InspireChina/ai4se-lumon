@@ -1,8 +1,9 @@
-import { Activity, Bot, LoaderCircle, Save } from "lucide-react";
+import { LoaderCircle, Save } from "lucide-react";
 import { useEffect, useState } from "react";
 import { dashboardApi } from "../../app/api";
 import { SetupChecklist } from "../workspaces/SetupChecklist";
 import "../workspaces/WorkspaceOnboarding.css";
+import { IconTile } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import type {
   AgentReasoningEffort,
@@ -141,7 +142,7 @@ export function AgentSettingsPage({
       <section className="panel agent-settings-panel" aria-labelledby="agent-runtime-title" aria-busy={saving === "agent"}>
         <div className="panel-heading">
           <div className="settings-title">
-            <span className="workspace-glyph glyph-violet"><Bot size={18} /></span>
+            <IconTile name="agent" />
             <div className="field-label-heading">
               <h2 id="agent-runtime-title">{t("agent.title")}</h2>
               <HelpTooltip helpId="agent-apply-help" label={t("agent.title")} help={t("agent.applyHelp")} />
@@ -238,7 +239,7 @@ export function AgentSettingsPage({
       <section className="panel agent-settings-panel" aria-labelledby="agent-langfuse-title" aria-busy={saving === "langfuse"}>
         <div className="panel-heading">
           <div className="settings-title">
-            <span className="workspace-glyph glyph-violet"><Activity size={18} /></span>
+            <IconTile name="langfuse" />
             <div className="field-label-heading">
               <h2 id="agent-langfuse-title">{t("agent.langfuse")}</h2>
               <HelpTooltip helpId="agent-langfuse-help" label={t("agent.langfuse")} help={t("agent.langfuseDescription")} />

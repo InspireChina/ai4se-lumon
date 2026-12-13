@@ -64,7 +64,15 @@ async function mount() {
   async function edit(selector: string, value: string) {
     await act(async () => { const input = container.querySelector<HTMLInputElement>(selector)!; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value); input.dispatchEvent(new Event("input", { bubbles: true })); });
   }
-  return { container, root, button, select, edit, add: () => select(".workspace-picker select", "__add_workspace__"), close: () => act(async () => root.unmount()) };
+  async function openPicker() {
+    await act(async () => container.querySelector<HTMLButtonElement>(".topbar-workspace button")!.click());
+    return container.querySelector<HTMLElement>(".workspace-picker")!;
+  }
+  async function add() {
+    const picker = await openPicker();
+    await act(async () => picker.querySelector<HTMLButtonElement>('[role="menuitem"]')!.click());
+  }
+  return { container, root, button, select, edit, openPicker, add, close: () => act(async () => root.unmount()) };
 }
 
 it.each([
@@ -73,13 +81,15 @@ it.each([
   localStorage.setItem("lumon.locale", locale);
   const ui = await mount();
   try {
-    expect(ui.container.querySelector(".workspace-picker select")!.lastElementChild?.textContent).toBe(`＋ ${title}`);
-    await ui.add();
+    const picker = await ui.openPicker();
+    const add = picker.querySelector<HTMLButtonElement>('[role="menuitem"]')!;
+    expect(add.textContent).toBe(title);
+    await act(async () => add.click());
     expect(ui.container.querySelector("h1")?.textContent).toBe(title);
     expect(window.location.search).toContain("workspace=existing");
     await act(async () => ui.button(cancel).click());
     expect(ui.container.querySelector("h1")?.textContent).toBe(existing.name);
-    expect(ui.container.querySelector<HTMLSelectElement>(".workspace-picker select")!.value).toBe(existing.workspace_id);
+    expect(ui.container.querySelector(".topbar-page span")?.textContent).toBe(existing.name);
     expect(dashboardApi.initializeWorkspace).not.toHaveBeenCalled();
     expect(dashboardApi.registerWorkspace).not.toHaveBeenCalled();
   } finally { await ui.close(); }
@@ -107,9 +117,11 @@ it.each(["initialize", "register"])("adds a workspace through %s and selects it 
     await act(async () => ui.button("Open overview").click());
     expect(ui.container.querySelector("h1")?.textContent).toBe(added.name);
     expect(window.location.search).toContain("workspace=new");
-    const picker = ui.container.querySelector<HTMLSelectElement>(".workspace-picker select")!;
-    expect(picker.value).toBe(added.workspace_id);
-    expect([...picker.options].map((item) => item.value)).toEqual([existing.workspace_id, added.workspace_id, "__add_workspace__"]);
+    const picker = await ui.openPicker();
+    expect(picker.querySelector<HTMLButtonElement>('[aria-checked="true"]')?.value).toBe(added.workspace_id);
+    const options = picker.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]');
+    expect([...options].map(item => item.value)).toEqual([existing.workspace_id, added.workspace_id]);
+    expect(picker.lastElementChild?.getAttribute("role")).toBe("menuitem");
   } finally { await ui.close(); }
 });
 
@@ -122,7 +134,7 @@ it("protects an unsaved draft before opening onboarding and returns to the origi
     await ui.add();
     expect(confirm).toHaveBeenCalledOnce();
     expect(ui.container.querySelector<HTMLInputElement>('[aria-label="Workflow draft"]')!.value).toBe("unsaved work");
-    expect(ui.container.querySelector<HTMLSelectElement>(".workspace-picker select")!.value).toBe(existing.workspace_id);
+    expect(ui.container.querySelector(".topbar-page span")?.textContent).toBe(existing.name);
     confirm.mockReturnValue(true);
     await ui.add();
     await act(async () => ui.button("Cancel").click());

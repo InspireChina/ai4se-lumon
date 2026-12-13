@@ -1,5 +1,6 @@
-import { KeyRound, Monitor, Plus, Smartphone, Trash2, X } from "lucide-react";
+import { Plus, Trash2, X } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
+import { IconTile } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import type { TestLoginProfile, TestSetupStep, TestPlatformEnvironment as Environment, TestPlatformProfile as Profile } from "../../shared/types";
 import { platformNames, type PlatformLabels } from "./platformLabels";
@@ -167,7 +168,6 @@ export function PlatformEditor({ initial, mode, labels: l, names, repositories, 
   const showPlatform = mode === "add" || initial.platform === "web";
   const accountsTitle = isMobile ? l.testAccounts : l.loginAccounts;
   const title = accountsOnly ? accountsTitle : mode === "add" ? l.add : l.edit;
-  const Icon = accountsOnly ? KeyRound : isMobile ? Smartphone : Monitor;
 
   useEffect(() => {
     const element = dialog.current;
@@ -237,7 +237,7 @@ export function PlatformEditor({ initial, mode, labels: l, names, repositories, 
     onCancel={event => { event.preventDefault(); if (!saving) onCancel(); }}>
     <form onSubmit={event => { event.preventDefault(); if (!saving) save(); }}>
       <header className="at-dialog-heading">
-        <span className={`workspace-glyph ${accountsOnly ? "glyph-amber" : isMobile ? "glyph-violet" : "glyph-blue"}`}><Icon size={18} aria-hidden="true" /></span>
+        <IconTile name={accountsOnly ? "accounts" : profile.platform} />
         <div>
           <h2 ref={titleHeading} id={titleId} tabIndex={accountsOnly ? -1 : undefined}>{title}</h2>
           {mode !== "add" && <p id={descriptionId}>{initial.name}</p>}

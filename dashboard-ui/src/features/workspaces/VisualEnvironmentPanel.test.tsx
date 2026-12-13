@@ -31,6 +31,9 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("shows tool readiness without runtime
   try {
     await act(async () => root.render(<I18nProvider><VisualEnvironmentPanel workspaceId="one" refreshToken={refreshToken} /></I18nProvider>));
     expect(element.querySelectorAll(".visual-environment-item")).toHaveLength(4);
+    const icons = Array.from(element.querySelectorAll(".visual-environment-label > svg"));
+    expect(new Set(icons.map(icon => icon.innerHTML)).size).toBe(4);
+    expect(icons[1].classList.contains("lucide-android")).toBe(true);
     expect(Array.from(element.querySelectorAll(".visual-environment-status"), (item) => item.textContent)).toEqual([
       translate(locale, "environment.ready"), translate(locale, "environment.missing"),
       translate(locale, "environment.ready"), translate(locale, "environment.error"),

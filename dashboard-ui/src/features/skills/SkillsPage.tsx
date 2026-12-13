@@ -1,6 +1,7 @@
 import { RefreshCw, Search } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { dashboardApi } from "../../app/api";
+import { IconTile } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import type { SkillInventory } from "../../shared/types";
 import { HelpTooltip } from "../shared/HelpTooltip";
@@ -63,7 +64,7 @@ export function SkillsPage({ workspaceId }: { workspaceId: string }): React.JSX.
     <div className="page-heading"><h1>{t("app.skills")}</h1></div>
     <section className="panel skills-panel" aria-busy={loading || busy}>
       <div className="panel-heading skills-heading">
-        <div className="field-label-heading"><h2>{t("app.skills")}</h2>
+        <div className="field-label-heading"><IconTile name="skills" /><h2>{t("app.skills")}</h2>
           <HelpTooltip helpId="skills-help" label={t("app.skills")} help={t("skills.help")} />
         </div>
         <button type="button" className="button button-secondary" disabled={loading || busy} onClick={() => void refresh()}><RefreshCw size={15} />{t("skills.refresh")}</button>

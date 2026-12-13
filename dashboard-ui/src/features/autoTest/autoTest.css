@@ -431,16 +431,7 @@
 }
 
 .auto-test-empty { text-align: center; padding: 56px 20px; }
-.auto-test-empty-icon {
-  display: inline-grid;
-  place-items: center;
-  width: 38px;
-  height: 38px;
-  margin-bottom: 10px;
-  background: var(--accent-soft);
-  color: var(--copper);
-  border-radius: 9px;
-}
+.auto-test-empty-icon { --tile-size: 38px; margin-bottom: 10px; }
 .auto-test-empty h3 { margin: 0; font-size: 17px; }
 .auto-test-empty p { margin: 8px 0 0; font-size: 13px; color: var(--muted); }
 

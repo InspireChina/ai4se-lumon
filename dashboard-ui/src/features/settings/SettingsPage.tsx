@@ -1,7 +1,8 @@
-import { Bell, LoaderCircle, Save, Send } from "lucide-react";
+import { LoaderCircle, Save, Send } from "lucide-react";
 import { useEffect, useState } from "react";
 import { FieldLabelWithHelp } from "../shared/HelpTooltip";
 import { buildSettingsUpdate } from "./settingsForm";
+import { IconTile } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import type { SettingsUpdate, WorkspaceSettings } from "../../shared/types";
 
@@ -77,7 +78,7 @@ export function SettingsPage({
     <section className="panel settings-panel feishu-panel">
       <div className="panel-heading">
         <div className="settings-title">
-          <span className="workspace-glyph glyph-blue"><Bell size={18} /></span>
+          <IconTile name="feishu" />
           <h2>{t("settings.feishu")}</h2>
         </div>
         <div className="settings-heading-actions">

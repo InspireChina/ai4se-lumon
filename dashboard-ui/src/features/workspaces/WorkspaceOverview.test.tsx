@@ -56,6 +56,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("shows saved workflow schedules and o
       ] }}
       settings={null} onRefresh={() => {}} refreshing={false} onNavigate={vi.fn()} onOpenWorkflow={onOpenWorkflow}
     /></I18nProvider>));
+    expect(container.querySelector(".workspace-map + .usage-panel + .visual-environment")).not.toBeNull();
     const rows = container.querySelectorAll<HTMLButtonElement>(".automation-summary");
     expect(container.querySelector(".workspace-details")).toBeNull();
     expect(container.querySelector(".workspace-context dl")).toBeNull();

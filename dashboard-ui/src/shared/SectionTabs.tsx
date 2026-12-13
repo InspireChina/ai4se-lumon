@@ -36,7 +36,7 @@ export function SectionTabs<T extends string>({ label, items, selected, onChange
             onChange(items[next].id);
             document.getElementById(prefix + "-tab-" + items[next].id)?.focus();
           }}>
-          {Icon && <Icon size={16} />}{label}
+          {Icon && <Icon size={16} aria-hidden="true" />}{label}
           {count !== undefined && <span className="section-count">{count}</span>}
           {dirty && <span className="section-changed" />}
         </button>

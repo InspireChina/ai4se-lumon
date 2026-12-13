@@ -1,7 +1,8 @@
 import { SectionTabs } from "../../shared/SectionTabs";
-import { FileText, History, ListChecks, LoaderCircle, Play, Settings } from "lucide-react";
+import { FileText, History, ListChecks, LoaderCircle, Play } from "lucide-react";
 import { useEffect, useState } from "react";
 import { ApiError, dashboardApi } from "../../app/api";
+import { DashboardIcon } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import type { ScanRun } from "../../shared/types";
 import { ScanFindingsPanel } from "./ScanFindingsPanel";
@@ -149,7 +150,7 @@ export function AutoScanPage({
         <div className="page-heading"><h1>{t("autoScan.title")}</h1></div>
         <div className="panel-actions">
           {onSettings && <button className="button button-secondary" type="button" onClick={onSettings}>
-            <Settings size={16} />{t("app.settings")}
+            <DashboardIcon name="settings" size={16} />{t("app.settings")}
           </button>}
           <button className="button button-primary scan-start" type="button" onClick={() => void startScan()} disabled={starting || hasRunningScan}>
             {starting ? <LoaderCircle size={15} className="spin" /> : <Play size={15} />}{t("autoScan.start")}

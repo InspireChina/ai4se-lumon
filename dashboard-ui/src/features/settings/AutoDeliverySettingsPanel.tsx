@@ -1,6 +1,7 @@
-import { LoaderCircle, Rocket, Save } from "lucide-react";
+import { LoaderCircle, Save } from "lucide-react";
 import { useEffect, useState } from "react";
 import { FieldLabelWithHelp } from "../shared/HelpTooltip";
+import { IconTile } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import type { DeliveryPublishMode, SettingsUpdate, WorkspaceSettings } from "../../shared/types";
 
@@ -79,7 +80,7 @@ export function AutoDeliverySettingsPanel({
     <section className="panel settings-panel auto-delivery-settings-panel">
       <div className="panel-heading">
         <div className="settings-title">
-          <span className="workspace-glyph glyph-rose"><Rocket size={18} /></span>
+          <IconTile name="auto-delivery" />
           <h2>{t("settings.autoDelivery")}</h2>
         </div>
         <div className="settings-heading-actions">

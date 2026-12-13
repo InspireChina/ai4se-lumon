@@ -195,7 +195,7 @@
 }
 .auto-test-tabs button:hover { color: var(--ink); }
 .auto-test-tabs button[aria-selected=true] { border-color: var(--accent); color: var(--ink); }
-.auto-test-tabs button[aria-selected=true] .auto-test-count { color: var(--accent); background: var(--accent-soft); }
+.auto-test-tabs button[aria-selected=true] .auto-test-count { color: var(--accent-ink); background: var(--accent-soft); }
 .auto-test-case {
   width: 100%;
   text-align: start;

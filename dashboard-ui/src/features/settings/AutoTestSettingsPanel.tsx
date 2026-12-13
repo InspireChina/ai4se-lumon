@@ -1,6 +1,7 @@
-import { ChevronDown, FlaskConical, LoaderCircle, Save } from "lucide-react";
+import { ChevronDown, LoaderCircle, Save } from "lucide-react";
 import { useEffect, useState } from "react";
 import { ApiError, dashboardApi } from "../../app/api";
+import { IconTile } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import { describeSchedule } from "../../shared/schedule";
 import type { AutoTestSettings, JiraColumn, JiraSettings } from "../../shared/types";
@@ -102,7 +103,7 @@ export function AutoTestSettingsPanel({ workspaceId, jira, settings, onDirtyChan
       aria-labelledby="auto-test-settings-title" tabIndex={-1}>
       <div className="panel-heading">
         <div className="settings-title">
-          <span className="workspace-glyph glyph-amber"><FlaskConical size={18} aria-hidden="true" /></span>
+          <IconTile name="auto-test" />
           <h2 id="auto-test-settings-title">{t("app.autoTest")}</h2>
         </div>
         {settings && (

@@ -1,6 +1,6 @@
 .scan-finding-filters { display: flex; flex-wrap: wrap; gap: 8px; padding: 14px 20px; border-bottom: 1px solid var(--line-soft); }
 .scan-finding-filters button { display: inline-flex; align-items: center; gap: 8px; border: 1px solid var(--line); border-radius: 6px; padding: 7px 12px; background: #fff; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }
-.scan-finding-filters button[aria-pressed="true"] { border-color: var(--accent-line); color: var(--accent); background: var(--accent-soft); font-weight: 500; }
+.scan-finding-filters button[aria-pressed="true"] { border-color: var(--accent-line); color: var(--accent-ink); background: var(--accent-soft); font-weight: 500; }
 .scan-finding-filters span { font-variant-numeric: tabular-nums; }
 .scan-finding { padding: 18px 20px; border-bottom: 1px solid var(--line-soft); overflow-wrap: anywhere; }
 .scan-finding:last-child { border-bottom: 0; }

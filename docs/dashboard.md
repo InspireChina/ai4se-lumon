@@ -244,8 +244,10 @@ rules to presets.
 
 ### Overview system map
 
-The Overview map places the named Workspace at the center, with Capabilities on
-the left, Workflows on the right, and Agent, Auto Scan and Auto Delivery below.
+Overview shows the Workspace map first, followed by Token usage and Visual
+environment. The map places the named Workspace at the center, with Capabilities
+on the left, Workflows on the right, and Agent, Auto Scan, Auto Delivery and
+Auto Test below. On narrow screens the connections run vertically.
 The hub shows the Workspace name and repository count. Filters highlight each
 group without hiding the others. Selecting a node opens its details, with an
 action to navigate to the related settings or workflow; selecting either catalog
@@ -656,7 +658,13 @@ The build writes static assets to
 build`, so the release Wheel is self-contained and does not require Node at
 runtime.
 
-## Interface language
+## Dashboard header
+
+Use the palette to choose from seven primary colors. Orange is the default.
+The browser remembers your selection across Workspaces. Use the Workspace
+menu to switch Workspaces or add one.
+
+### Interface language
 
 The Dashboard supports English, Simplified Chinese, and Traditional Chinese.
 Use the language selector in the top bar, or in the onboarding card before a

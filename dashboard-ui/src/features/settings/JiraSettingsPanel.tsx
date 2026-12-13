@@ -1,6 +1,7 @@
-import { LoaderCircle, Plug, Save, Ticket } from "lucide-react";
+import { LoaderCircle, Plug, Save } from "lucide-react";
 import { useEffect, useState } from "react";
 import { ApiError, dashboardApi } from "../../app/api";
+import { IconTile } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import type { JiraSettings, SettingsUpdate } from "../../shared/types";
 
@@ -56,7 +57,7 @@ export function JiraSettingsPanel({ workspaceId, settings, onSave, onDirtyChange
   return <section className="panel settings-panel jira-settings-panel" aria-labelledby="jira-settings-title">
     <div className="panel-heading">
       <div className="settings-title">
-        <span className="workspace-glyph glyph-blue"><Ticket size={18} aria-hidden="true" /></span>
+        <IconTile name="jira" />
         <h2 id="jira-settings-title">Jira</h2>
       </div>
       {dirty && <span className="unsaved-label">{t("settings.unsaved")}</span>}

@@ -6,6 +6,11 @@ import type { AgentSettings, AutoTestRun, AutoTestSettings, FlowDocument, TestPl
 import { ApiError, dashboardApi } from "./api";
 import { App } from "./App";
 
+async function switchWorkspace(container: HTMLElement, id: string) {
+  await act(async () => container.querySelector<HTMLButtonElement>(".topbar-workspace button")!.click());
+  await act(async () => container.querySelector<HTMLButtonElement>(`.workspace-picker button[value="${id}"]`)!.click());
+}
+
 const workspaces: WorkspaceListItem[] = ["workspace-one", "workspace-two"].map((workspace_id) => ({
   workspace_id, name: workspace_id, path: "/test", registered_at: "2026-09-30T04:00:00Z", health: "ready", detail: "",
 }));
@@ -143,6 +148,9 @@ it("merges history into Agent, moves global configuration to Settings and protec
     expect(container.querySelector("h1")?.textContent).toBe("Agent");
     expect(container.querySelector("#agent-model")).toBeNull();
     expect(container.querySelectorAll(".side-nav button")).toHaveLength(10);
+    expect(container.querySelectorAll('.side-nav button > svg[aria-hidden="true"]')).toHaveLength(10);
+    expect(navigation("Workflows").querySelector(".lucide-workflow-steps")).not.toBeNull();
+    expect(navigation("Skills").querySelector(".lucide-book-open-check")).not.toBeNull();
     expect(navigation("Auto Test")).not.toBeNull();
     expect(navigation("Skills")).not.toBeNull();
     expect(container.querySelector(".side-nav")?.textContent).not.toContain("Conversation history");
@@ -150,6 +158,15 @@ it("merges history into Agent, moves global configuration to Settings and protec
     await act(async () => navigation("Settings").click());
     expect(container.querySelectorAll("h1")).toHaveLength(1);
     expect(container.querySelector("#feishu-webhook-url")).not.toBeNull();
+    expect(container.querySelector(".jira-settings-panel .lucide-jira")).not.toBeNull();
+    expect(container.querySelector(".feishu-panel .lucide-feishu")).not.toBeNull();
+    for (const label of ["Auto Delivery", "Auto Scan", "Auto Test", "Agent"]) {
+      const tab = Array.from(container.querySelectorAll('[role="tab"]')).find(item => item.textContent === label);
+      const graphic = navigation(label).querySelector("svg")!.innerHTML;
+      expect(tab?.querySelector("svg")?.innerHTML).toBe(graphic);
+    }
+    expect(container.querySelector('.topbar [aria-label="Primary color"]')).not.toBeNull();
+    expect(container.querySelector(".settings-home")?.textContent).not.toContain("Primary color");
     expect(container.querySelector("#agent-model")).not.toBeNull();
     expect(container.querySelector("#langfuse-base-url")).not.toBeNull();
     expect(container.querySelector(".settings-panel .status-pill")).toBeNull();
@@ -169,11 +186,7 @@ it("merges history into Agent, moves global configuration to Settings and protec
     await act(async () => navigation("Agent").click());
     expect(confirm).toHaveBeenCalledTimes(1);
     expect(container.querySelector("h1")?.textContent).toBe("Settings");
-    await act(async () => {
-      const picker = container.querySelector<HTMLSelectElement>(".workspace-picker select")!;
-      picker.value = "workspace-two";
-      picker.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    await switchWorkspace(container, "workspace-two");
     expect(confirm).toHaveBeenCalledTimes(2);
     expect(window.location.search).toContain("workspace=workspace-one");
     await act(async () => container.querySelector<HTMLButtonElement>(".agent-settings-actions button")!.click());
@@ -526,11 +539,7 @@ it("opens a scheduled workflow, reloads its saved schedule on return, and isolat
     await act(async () => container.querySelector<HTMLButtonElement>('.side-nav button[aria-label="Overview"]')!.click());
     expect(overview).toHaveBeenCalledTimes(2);
     expect(container.querySelector(".workspace-automation")?.textContent).toContain("0 11 * * 1-5");
-    await act(async () => {
-      const picker = container.querySelector<HTMLSelectElement>(".workspace-picker select")!;
-      picker.value = "workspace-two";
-      picker.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    await switchWorkspace(container, "workspace-two");
     expect(container.querySelector(".workspace-automation")?.textContent).not.toContain("Auto Guard");
     await act(async () => container.querySelector<HTMLButtonElement>('.side-nav button[aria-label="Workflows"]')!.click());
     expect(container.querySelector("#flow-schedule-expression")).toBeNull();
@@ -568,8 +577,7 @@ it("saves repository toggles immediately and protects only pending saves when na
     await act(async () => container.querySelector<HTMLButtonElement>('.side-nav button[aria-label="Overview"]')!.click());
     expect(confirm).toHaveBeenCalledOnce();
     expect(window.location.search).toContain("view=repositories");
-    const picker = container.querySelector<HTMLSelectElement>(".workspace-picker select")!;
-    await act(async () => { picker.value = "workspace-two"; picker.dispatchEvent(new Event("change", { bubbles: true })); });
+    await switchWorkspace(container, "workspace-two");
     expect(confirm).toHaveBeenCalledTimes(2);
     expect(window.location.search).toContain("workspace-one");
     expect(container.querySelector<HTMLInputElement>('input[aria-label="app Auto Scan"]')!.checked).toBe(false);
@@ -610,11 +618,10 @@ it.each([false, true])("ignores an old repository refresh after switching worksp
     await act(async () => root.render(<I18nProvider><App /></I18nProvider>));
     await act(async () => container.querySelector<HTMLButtonElement>("#github-repositories-tab")!.click());
     await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Connect org/new-repo"]')!.click());
-    const picker = container.querySelector<HTMLSelectElement>(".workspace-picker select")!;
-    await act(async () => { picker.value = "workspace-two"; picker.dispatchEvent(new Event("change", { bubbles: true })); });
+    await switchWorkspace(container, "workspace-two");
     expect(container.querySelector("tbody")?.textContent).toContain("workspace-two-repo");
     if (returnToFirst) {
-      await act(async () => { picker.value = "workspace-one"; picker.dispatchEvent(new Event("change", { bubbles: true })); });
+      await switchWorkspace(container, "workspace-one");
       expect(container.querySelector("tbody")?.textContent).toContain("current-release");
     }
     await act(async () => finishRefresh(data("workspace-one", "old-release")));

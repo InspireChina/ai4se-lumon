@@ -56,6 +56,10 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("shows saved states and opens details
     expect(container.querySelector(".workspace-map-hub strong")?.textContent).toBe(overview.name);
     expect(container.querySelector(".workspace-map-hub small")?.textContent).toBe(`${overview.repositories.length} ${translate(locale, "overview.repositories")}`);
     expect(container.querySelector("h2")?.textContent).toBe(translate(locale, "map.title"));
+    expect(container.querySelector(".workspace-map-title .lucide-workspace-map")).not.toBeNull();
+    expect(container.querySelector(".workspace-map-hub .lucide-layers")).not.toBeNull();
+    expect(container.querySelector(".workspace-map-workflows .lucide-workflow-steps")).not.toBeNull();
+    expect(container.querySelector(".workspace-map .lucide-git-branch")).toBeNull();
     expect(container.querySelector(".workspace-map-count")?.textContent).toBe(translate(locale, "map.count", { enabled: 1, total: 3 }));
     const capabilityRows = container.querySelectorAll(".workspace-map-catalog li");
     expect(capabilityRows).toHaveLength(3);

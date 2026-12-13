@@ -1,6 +1,7 @@
-import { LoaderCircle, Monitor, Pencil, Plus, Save, Smartphone, Users } from "lucide-react";
+import { LoaderCircle, Pencil, Plus, Save } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { ApiError } from "../../app/api";
+import { DashboardIcon, IconTile } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import type { TestPlatformProfile as Profile, TestPlatformEnvironment } from "../../shared/types";
 import { BuildCommandField, newEnvironment, PlatformEditor, type PlatformEditorMode } from "./PlatformEditor";
@@ -69,10 +70,9 @@ export function AutoTestPlatforms({ profiles, version, repositories, onSave, onD
       const environment = profile.environments[0];
       const isWeb = profile.platform === "web";
       const appUrl = isWeb ? environment.app_url : undefined;
-      const Icon = isWeb ? Monitor : Smartphone;
       return <article key={index} className="at-card">
         <header className="at-card-identity">
-          <span className={`workspace-glyph ${isWeb ? "glyph-blue" : "glyph-violet"}`}><Icon size={18} aria-hidden="true" /></span>
+          <IconTile name={profile.platform} />
           <div className="at-card-name">
             <h4>{profile.name}</h4>
             <p>{platformNames[profile.platform]}{(isWeb || profile.name !== profile.repository) && ` · ${profile.repository}`}</p>
@@ -104,7 +104,7 @@ export function AutoTestPlatforms({ profiles, version, repositories, onSave, onD
           <div className="at-account-list-row">
             <button className="button button-secondary at-manage" type="button" disabled={saving}
               aria-label={`${l.manage} · ${profile.name}`} onClick={() => edit(index, "accounts")}>
-              <Users size={15} aria-hidden="true" />{l.manage}
+              <DashboardIcon name="accounts" size={15} />{l.manage}
             </button>
             {isWeb && environment.accounts.length > 0 && (
               <ul className="at-account-list" aria-label={`${profile.name} · ${l.loginAccounts}`}>

@@ -1,6 +1,7 @@
-import { Check, GitBranch, LoaderCircle, Plus, RefreshCw, Search } from "lucide-react";
+import { Check, LoaderCircle, Plus, RefreshCw, Search } from "lucide-react";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { dashboardApi } from "../../app/api";
+import { DashboardIcon } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import type { RemoteRepository, WorkspaceOverview } from "../../shared/types";
 import "./RepositoriesPage.css";
@@ -204,7 +205,7 @@ export function RepositoriesPage({ overview, onRefresh, onDirtyChange, onNotice 
               const connected = existing?.mcp_server === item.mcp_server && existing?.remote_name === item.full_name;
               return <tr key={item.clone_url}>
                 <td><strong>{item.full_name}</strong></td>
-                <td>{existing ? <code className="repository-branch"><GitBranch size={13} />{targetBranches[existing.name] ?? existing.branch}</code> : <input className="text-input repository-branch-input" value={item.branch} aria-label={`${item.full_name} ${t("onboarding.repoBranch")}`} disabled={busy} onChange={(event) => setResults((current) => current.map((entry) => entry.clone_url === item.clone_url ? { ...entry, branch: event.target.value } : entry))} />}</td>
+                <td>{existing ? <code className="repository-branch"><DashboardIcon name="branch" size={13} />{targetBranches[existing.name] ?? existing.branch}</code> : <input className="text-input repository-branch-input" value={item.branch} aria-label={`${item.full_name} ${t("onboarding.repoBranch")}`} disabled={busy} onChange={(event) => setResults((current) => current.map((entry) => entry.clone_url === item.clone_url ? { ...entry, branch: event.target.value } : entry))} />}</td>
                 <td className="repository-connect-cell">{connected ? <span className="repository-connected"><Check size={14} />{t("repository.connected")}</span> : <button className="button button-secondary" type="button" aria-label={`${t("repository.connect")} ${item.full_name}`} disabled={busy || !item.branch.trim() || !scopeVersion} onClick={() => void connect(item)}>{connecting === item.clone_url ? <LoaderCircle size={14} className="spin" /> : <Plus size={14} />}{t("repository.connect")}</button>}</td>
               </tr>;
             })}</tbody>

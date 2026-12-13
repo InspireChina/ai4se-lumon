@@ -34,6 +34,7 @@ it("preserves the filter across tabs and only navigates between matching test ca
       { ...example, case_id: "TC-2", title: "Resubmit", status: "failed", detail: "Duplicate submission",
         observations: [{ platform: "ios", expected: "Reject duplicate", actual: "Saved twice", matched: false }] },
       { ...example, case_id: "TC-3", title: "Refresh", status: "failed", ac_refs: ["AC-2"],
+        primary_platform: "android", platforms: ["android"], targets: [["android", "Survey"]],
         capability_checks: ["Check the submission count"] },
     ],
     criteria: [
@@ -78,6 +79,7 @@ it("preserves the filter across tabs and only navigates between matching test ca
     const next = () => mount.querySelector<HTMLButtonElement>('button[aria-label="Next case"]')!;
     expect(document.activeElement).toBe(title());
     expect(title().textContent).toBe("Resubmit");
+    expect(mount.querySelector(".auto-test-case-facts .lucide-ios")).not.toBeNull();
     expect(previous().disabled).toBe(true);
     expect(mount.querySelectorAll(".auto-test-case-index button")).toHaveLength(2);
     expect(mount.querySelector(".auto-test-case-criteria")?.textContent).toContain("Check duplicates");
@@ -88,6 +90,7 @@ it("preserves the filter across tabs and only navigates between matching test ca
     expect(mount.querySelector(".auto-test-observations")?.textContent).toContain("Not matched");
     await act(async () => next().click());
     expect(title().textContent).toBe("Refresh");
+    expect(mount.querySelector(".auto-test-case-facts .lucide-android")).not.toBeNull();
     expect(next().disabled).toBe(true);
     expect(mount.querySelector(".auto-test-case-index [aria-current]")?.textContent).toContain("TC-3");
     expect(mount.querySelector(".auto-test-case-criteria")?.textContent).not.toContain("AC-1");

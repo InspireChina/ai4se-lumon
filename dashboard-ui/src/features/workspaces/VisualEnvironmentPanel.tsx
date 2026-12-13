@@ -1,6 +1,7 @@
-import { Container, Monitor, RefreshCw, Smartphone } from "lucide-react";
+import { RefreshCw } from "lucide-react";
 import { useEffect, useState } from "react";
 import { dashboardApi } from "../../app/api";
+import { DashboardIcon } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import type { VisualEnvironmentSnapshot } from "../../shared/types";
 import { HelpTooltip } from "../shared/HelpTooltip";
@@ -50,10 +51,9 @@ export function VisualEnvironmentPanel({ workspaceId, refreshToken }: {
     {snapshot && (
       <div className="visual-environment-grid">
         {snapshot.environments.map((item) => {
-          const Icon = item.platform === "docker" ? Container : item.platform === "web" ? Monitor : Smartphone;
           const help = item.checks.map((check) => `${checkNames[check.name] ?? check.name}: ${t(`environment.${check.status}`)}`).join("\n");
           return <div className="visual-environment-item" key={item.platform}>
-            <div className="visual-environment-label"><Icon size={18} aria-hidden="true" />
+            <div className="visual-environment-label"><DashboardIcon name={item.platform} />
               <strong>{platformNames[item.platform]}</strong>
               <HelpTooltip helpId={`environment-${item.platform}-help`} label={platformNames[item.platform]} help={help} />
             </div>
