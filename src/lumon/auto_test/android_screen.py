@@ -59,6 +59,7 @@ class AndroidRecording:
     started: float = field(default_factory=time.monotonic)
     size: tuple[int, int] | None = None
     observations: int = 0
+    interacted: bool = False
 
     @property
     def visual_evidence(self) -> bool:
@@ -111,6 +112,8 @@ class AndroidRecording:
             raise PreflightError("Invalid Android screen action.") from None
         await self.require_target()
         device = self.build.device
+        if not isinstance(action, (ScreenshotAction, WaitAction)):
+            self.interacted = True
         if isinstance(action, Tap):
             await device.run("shell", "input", "tap", *self._point(action))
         elif isinstance(action, DragAction):
@@ -165,6 +168,13 @@ async def android_recording(
     if not recording.visual_evidence:
         yield recording
         return
+    async with android_video(build, path):
+        yield recording
+
+
+@asynccontextmanager
+async def android_video(build: AndroidBuild, path: Path) -> AsyncGenerator[None]:
+    device = build.device
     # The emulator writes WebM on the host. Device screenrecord can hang on SIGINT.
     started = await device.run(
         "emu",
@@ -181,7 +191,7 @@ async def android_recording(
     if started.strip() != b"OK":
         raise PreflightError("Could not start Android emulator recording.")
     try:
-        yield recording
+        yield
     finally:
         stopped = await device.run("emu", "screenrecord", "stop")
         if stopped.strip() != b"OK":

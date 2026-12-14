@@ -34,6 +34,7 @@ const testSettings: AutoTestSettings = {
 };
 
 const jiraColumns = [
+  { label: "Done", status: "Done", aliases: [] },
   { label: "Block", status: "Block (migrated)", aliases: ["Block"] },
   { label: "In QA", status: "IN QA", aliases: [] },
   { label: "Verification", status: "Verifying", aliases: [] },
@@ -410,8 +411,9 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     expect(Array.from(container.querySelectorAll<HTMLInputElement>("#auto-test-settings #auto-test-schedule-form input"),
       (input) => input.name)).toEqual(["schedule_expression"]);
     const statusFields = container.querySelectorAll<HTMLSelectElement>("#auto-test-schedule-form select");
-    expect(Array.from(statusFields, select => select.name)).toEqual(["qa_status", "blocked_status"]);
-    expect(Array.from(statusFields[0].options, item => item.text)).toEqual(["Block", "In QA", "Verification", "Waiting"]);
+    expect(Array.from(statusFields, select => select.name)).toEqual(["qa_status", "blocked_status", "done_status"]);
+    expect(Array.from(statusFields[0].options, item => item.text)).toEqual(["Done", "Block", "In QA", "Verification", "Waiting"]);
+    expect(statusFields[2].value).toBe("Done");
     expect(statusFields[0].value).toBe("IN QA");
     expect(statusFields[1].value).toBe("Block (migrated)");
     expect(statusFields[1].selectedOptions[0].text).toBe("Block");
@@ -482,7 +484,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     expect(saveTest).toHaveBeenLastCalledWith("workspace-one", {
       enabled: false, schedule_expression: testSettings.schedule_expression,
       trigger_jql: 'status = "Ready for Test"',
-      qa_status: "Verifying", blocked_status: "Waiting on QA",
+      qa_status: "Verifying", blocked_status: "Waiting on QA", done_status: "Done",
     });
     expect(savedTestSettings.jira_project).toBe("QA");
     expect(field(launchField).value).toBe("yarn start:dev");

@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from lumon.auto_test.config import (
     DEFAULT_BLOCKED_STATUS,
+    DEFAULT_DONE_STATUS,
     DEFAULT_QA_STATUS,
     JiraStatusName,
     jira_status_matches,
@@ -138,7 +139,7 @@ def _options(columns: list[_Column], project: _Statuses) -> tuple[JiraColumn, ..
             label = f"{label} · {status}"
         aliases = tuple(
             old
-            for old in (DEFAULT_QA_STATUS, DEFAULT_BLOCKED_STATUS)
+            for old in (DEFAULT_QA_STATUS, DEFAULT_BLOCKED_STATUS, DEFAULT_DONE_STATUS)
             if old not in labels and jira_status_matches(status, old)
         )
         options.append(JiraColumn(label=label, status=status, aliases=aliases))

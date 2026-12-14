@@ -314,7 +314,7 @@ def test_fixture_ownership_and_cleanup(
 
 @pytest.mark.parametrize(
     ("read_only", "source", "expected"),
-    [(True, "created", "passed"), (False, "created", "review"), (True, "mock", "review")],
+    [(True, "created", "passed"), (False, "created", "blocked"), (True, "mock", "review")],
 )
 def test_android_startup_recovery_keeps_the_same_prepared_data(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_only: bool, source: str, expected: str
@@ -1398,3 +1398,8 @@ def test_unavailable_follow_up_retains_gap_and_original_receipt(
     assert attempt.await_count == len(run.results) == expected
     assert all(result.status == "passed" for result in run.results)
     assert run.plan and run.plan.gaps == ("AC-1 missing path",)
+    log = RunStore(tmp_path).log(run.run_id).read()
+    if invalid == "duplicate":
+        assert "Follow-up duplicates an existing case." in log
+    if invalid == "invalid":
+        assert "Follow-up planning failed" in log and "json_invalid" in log

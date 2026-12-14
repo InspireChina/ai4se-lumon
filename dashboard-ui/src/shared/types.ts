@@ -63,6 +63,7 @@ export interface AutoTestSettings {
   trigger_jql: string;
   qa_status: string;
   blocked_status: string;
+  done_status?: string;
 }
 
 export interface AutoTestWorkflow {

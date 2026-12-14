@@ -298,6 +298,7 @@ class JiraReceipt(Record):
     attachments: dict[str, str] = Field(default_factory=dict)
     uncertain_writes: tuple[str, ...] = ()
     block_confirmed: bool = False
+    done_confirmed: bool = False
     detail: str = ""
 
 
@@ -339,6 +340,31 @@ class TestRun(Record):
     @property
     def has_blockers(self) -> bool:
         return self.status == "blocked" or any(case.status == "blocked" for case in self.results)
+
+    @property
+    def needs_block_transition(self) -> bool:
+        if self.has_blockers:
+            return True
+        if any(case.status == "failed" and case.simulated is False for case in self.results):
+            return True
+        # UI previews alone cannot verify the real entry path.
+        return bool(self.results) and all(case.simulated is True for case in self.results)
+
+    @property
+    def acceptance_passed(self) -> bool:
+        plan = self.plan
+        if self.status != "completed" or not plan or not plan.criteria or not plan.cases:
+            return False
+        if plan.gaps or plan.questions or len(plan.cases) != len(self.results):
+            return False
+        covered: set[str] = set()
+        for number, (case, outcome) in enumerate(zip(plan.cases, self.results, strict=True), 1):
+            if outcome.case_id != f"TC-{number:03d}" or outcome.question:
+                return False
+            if outcome.status != "passed" or outcome.simulated is not False:
+                return False
+            covered.update(case.ac_refs)
+        return all(not criterion.gap and criterion.id in covered for criterion in plan.criteria)
 
     @property
     def awaiting_legacy_clarification(self) -> bool:

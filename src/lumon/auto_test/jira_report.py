@@ -96,7 +96,9 @@ def _verdict(run: TestRun, labels: _Labels) -> str:
         return labels.verdicts[0]
     if "failed" in statuses:
         return labels.verdicts[1]
-    if statuses != {"passed"} or any(item.simulated for item in run.results):
+    if run.needs_block_transition:
+        return labels.verdicts[0]
+    if not run.acceptance_passed:
         return labels.verdicts[2]
     return labels.verdicts[3]
 

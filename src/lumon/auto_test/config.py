@@ -33,6 +33,7 @@ JiraStatusName = Annotated[
 ]
 DEFAULT_QA_STATUS = "IN QA"
 DEFAULT_BLOCKED_STATUS = "Block"
+DEFAULT_DONE_STATUS = "Done"
 AUTO_TEST_TIMEOUT_SECONDS = 120 * 60
 PLATFORM_CREDENTIALS_STORAGE = object()
 
@@ -303,6 +304,7 @@ class AutoTestControls(AutoTestPlatformSettings):
     trigger_jql: str = Field(default="", max_length=8000)
     qa_status: JiraStatusName = DEFAULT_QA_STATUS
     blocked_status: JiraStatusName = DEFAULT_BLOCKED_STATUS
+    done_status: JiraStatusName = DEFAULT_DONE_STATUS
 
 
 class AutoTestSettings(AutoTestControls):
@@ -345,7 +347,11 @@ def jira_status_matches(value: object, target: str) -> bool:
         return False
     name = " ".join(value.split()).casefold()
     expected = " ".join(target.split()).casefold()
-    if expected in {DEFAULT_QA_STATUS.casefold(), DEFAULT_BLOCKED_STATUS.casefold()}:
+    if expected in {
+        DEFAULT_QA_STATUS.casefold(),
+        DEFAULT_BLOCKED_STATUS.casefold(),
+        DEFAULT_DONE_STATUS.casefold(),
+    }:
         name = name.removesuffix(" (migrated)")
     return name == expected
 

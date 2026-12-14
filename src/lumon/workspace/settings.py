@@ -770,10 +770,11 @@ def validate_auto_test_settings(settings: AutoTestSettings) -> None:
     validate_schedule_expression(settings.schedule_expression, label="Auto Test")
     if _UNSUPPORTED_PROMPT_CHARACTERS.search(settings.trigger_jql):
         raise InvalidInputError("Auto Test JQL contains unsupported control characters.")
-    if jira_status_matches(settings.qa_status, settings.blocked_status) or jira_status_matches(
-        settings.blocked_status, settings.qa_status
-    ):
-        raise InvalidInputError("Use different Jira statuses for In QA and Blocked.")
+    statuses = (settings.qa_status, settings.blocked_status, settings.done_status)
+    for index, status in enumerate(statuses):
+        for other in statuses[:index]:
+            if jira_status_matches(status, other) or jira_status_matches(other, status):
+                raise InvalidInputError("Use different Jira statuses for In QA, Blocked and Done.")
     if settings.enabled and (
         not settings.jira_site or not settings.jira_project or not settings.trigger_jql
     ):

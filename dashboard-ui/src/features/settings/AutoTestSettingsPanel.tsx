@@ -8,8 +8,13 @@ import type { AutoTestSettings, JiraColumn } from "../../shared/types";
 import type { JiraColumns } from "./jiraColumns";
 import { platformLabels } from "./platformLabels";
 
-type TestControls = Pick<AutoTestSettings,
-  "enabled" | "schedule_expression" | "trigger_jql" | "qa_status" | "blocked_status">;
+const statusLabels = {
+  qa_status: "settings.autoTestQaStatus",
+  blocked_status: "settings.autoTestBlockedStatus",
+  done_status: "settings.autoTestDoneStatus",
+} as const;
+type TestControls = Required<Pick<AutoTestSettings,
+  "enabled" | "schedule_expression" | "trigger_jql" | keyof typeof statusLabels>>;
 
 function resolveColumn(columns: JiraColumn[] | null | undefined, saved: string): string {
   const normalized = saved.trim().replace(/\s+/g, " ").toLowerCase();
@@ -26,30 +31,31 @@ export function AutoTestSettingsPanel({ board, settings, onDirtyChange, onSave }
 }): React.JSX.Element {
   const { t, locale } = useI18n();
   const labels = platformLabels[locale];
-  const { enabled = false, schedule_expression = "", trigger_jql = "", qa_status = "", blocked_status = "" } = settings ?? {};
-  const [draft, setDraft] = useState<TestControls>({ enabled, schedule_expression, trigger_jql, qa_status, blocked_status });
+  const { enabled = false, schedule_expression = "", trigger_jql = "", qa_status = "", blocked_status = "", done_status = "Done" } = settings ?? {};
+  const [draft, setDraft] = useState<TestControls>({ enabled, schedule_expression, trigger_jql, qa_status, blocked_status, done_status });
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string>();
   const controlsDirty = draft.enabled !== enabled || draft.schedule_expression !== schedule_expression
-    || draft.trigger_jql !== trigger_jql || draft.qa_status !== qa_status || draft.blocked_status !== blocked_status;
+    || draft.trigger_jql !== trigger_jql || draft.qa_status !== qa_status || draft.blocked_status !== blocked_status || draft.done_status !== done_status;
   const scheduleHint = describeSchedule(draft.schedule_expression, t);
   const { configured, columns, retry } = board;
-  const qa = resolveColumn(columns, draft.qa_status);
-  const blocked = resolveColumn(columns, draft.blocked_status);
-  const needsColumns = draft.qa_status !== qa_status || draft.blocked_status !== blocked_status
+  const fields = Object.keys(statusLabels) as (keyof typeof statusLabels)[];
+  const selectedStatuses = fields.map(field => resolveColumn(columns, draft[field]));
+  const missing = selectedStatuses.includes("");
+  const duplicate = !missing && new Set(selectedStatuses).size !== fields.length;
+  const needsColumns = draft.qa_status !== qa_status || draft.blocked_status !== blocked_status || draft.done_status !== done_status
     || (draft.enabled && !enabled);
-  const canSave = !saving && controlsDirty && (!needsColumns || Boolean(qa && blocked && qa !== blocked));
+  const canSave = !saving && controlsDirty && (!needsColumns || (!missing && !duplicate));
   const loading = configured && columns === undefined;
-  const duplicate = Boolean(qa && qa === blocked);
   let columnNotice = "";
   if (columns === null) columnNotice = labels.columnsFailed;
   else if (columns?.length === 0) columnNotice = labels.noColumns;
-  else if (columns && (!qa || !blocked)) columnNotice = labels.missingColumn;
+  else if (columns && missing) columnNotice = labels.missingColumn;
   else if (duplicate) columnNotice = labels.distinctColumns;
 
   useEffect(() => {
-    setDraft({ enabled, schedule_expression, trigger_jql, qa_status, blocked_status });
-  }, [enabled, schedule_expression, trigger_jql, qa_status, blocked_status]);
+    setDraft({ enabled, schedule_expression, trigger_jql, qa_status, blocked_status, done_status });
+  }, [enabled, schedule_expression, trigger_jql, qa_status, blocked_status, done_status]);
 
   useEffect(() => { onDirtyChange(controlsDirty); }, [controlsDirty, onDirtyChange]);
 
@@ -104,15 +110,14 @@ export function AutoTestSettingsPanel({ board, settings, onDirtyChange, onSave }
                   aria-labelledby="auto-test-schedule-label" aria-describedby={scheduleHint ? "auto-test-schedule-hint" : undefined}
                   onChange={(event) => edit("schedule_expression", event.target.value)} />
               </label>
-              {(["qa_status", "blocked_status"] as const).map(field => {
-                const isQa = field === "qa_status";
-                const selected = isQa ? qa : blocked;
+              {fields.map((field, index) => {
+                const selected = selectedStatuses[index];
                 const saved = draft[field];
                 let placeholder = saved || labels.chooseColumn;
                 if (!configured) placeholder = labels.connectJira;
                 else if (loading) placeholder = labels.loadingColumns;
                 return <label key={field}>
-                  <span className="field-label">{t(isQa ? "settings.autoTestQaStatus" : "settings.autoTestBlockedStatus")}</span>
+                  <span className="field-label">{t(statusLabels[field])}</span>
                   <span className="at-jira-column">
                     <select name={field} className="text-input" value={selected} disabled={!columns?.length}
                       aria-busy={loading} aria-describedby={columnNotice ? "at-jira-notice" : undefined}
@@ -141,7 +146,7 @@ export function AutoTestSettingsPanel({ board, settings, onDirtyChange, onSave }
               {saveError ? <span className="at-save-error" role="alert">{saveError}</span>
                 : <span className="unsaved-label">{t("settings.unsaved")}</span>}
               <button type="button" className="button button-secondary" disabled={saving}
-                onClick={() => setDraft({ enabled, schedule_expression, trigger_jql, qa_status, blocked_status })}>
+                onClick={() => setDraft({ enabled, schedule_expression, trigger_jql, qa_status, blocked_status, done_status })}>
                 {labels.revert}
               </button>
               <button type="submit" className="button button-primary" disabled={!canSave}>

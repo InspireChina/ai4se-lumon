@@ -225,6 +225,7 @@ def add_auto_test_routes(
             trigger_jql=settings.trigger_jql,
             qa_status=settings.qa_status,
             blocked_status=settings.blocked_status,
+            done_status=settings.done_status,
             platforms=profiles,
         )
 
@@ -311,11 +312,12 @@ def add_auto_test_routes(
         check_columns = (
             effective.qa_status != current.auto_test.qa_status
             or effective.blocked_status != current.auto_test.blocked_status
+            or effective.done_status != current.auto_test.done_status
             or (effective.enabled and not current.auto_test.enabled)
         )
         if check_columns:
             options = await jira_columns(effective.jira_site, effective.jira_project)
-            for field in ("qa_status", "blocked_status"):
+            for field in ("qa_status", "blocked_status", "done_status"):
                 target = getattr(effective, field)
                 unchanged = target == getattr(current.auto_test, field)
                 if not any(

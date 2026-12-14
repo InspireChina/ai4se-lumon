@@ -89,7 +89,13 @@ from lumon.auto_test.preflight import inspect_preflight
 from lumon.auto_test.preparation import DataSession, PreparedCase, RejectedData
 from lumon.auto_test.probes import backend_probes
 from lumon.auto_test.process import command
-from lumon.auto_test.runtime import SIMULATOR_NAME, IosRecording, Recording, TestRuntime
+from lumon.auto_test.runtime import (
+    SIMULATOR_NAME,
+    IosRecording,
+    Recording,
+    TestRuntime,
+    capture_stalled_launch,
+)
 from lumon.auto_test.sources import Sources
 from lumon.auto_test.store import RunStore, test_worker_lock
 from lumon.auto_test.story import CoverageReview, StoryAgent, story_session
@@ -343,7 +349,10 @@ class AutoTestService:
             run.status == "completed" and (not pilot or run.has_blockers)
         ):
             await JiraPublisher(gateway, store).publish(
-                run, qa_status=settings.qa_status, blocked_status=settings.blocked_status
+                run,
+                qa_status=settings.qa_status,
+                blocked_status=settings.blocked_status,
+                done_status=settings.done_status,
             )
         return store.save_poll(PollResult(status="ran", run_id=run.run_id))
 
@@ -359,7 +368,10 @@ class AutoTestService:
             run = store.load(run_id)
             _require_run_scope(run, workspace_id, settings)
             return await JiraPublisher(self.jira(run.jira_site), store).publish(
-                run, qa_status=settings.qa_status, blocked_status=settings.blocked_status
+                run,
+                qa_status=settings.qa_status,
+                blocked_status=settings.blocked_status,
+                done_status=settings.done_status,
             )
 
     def reset_card(self, workspace_id: UUID, run_id: UUID, attempt_ids: tuple[UUID, ...]) -> None:
@@ -596,7 +608,7 @@ async def _review_story(
             return
         start = len(progress.run.results)
         if not remaining or not await _append_follow_up(builds, agent, review.follow_up):
-            gaps = tuple(dict.fromkeys((*review.gaps, review.follow_up)))[:180]
+            gaps = tuple(dict.fromkeys((*review.gaps, report_text(review.follow_up))))[:180]
             progress.update(plan=plan.model_copy(update={"gaps": gaps}), summary=review.summary)
             return
         remaining -= 1
@@ -608,18 +620,35 @@ async def _append_follow_up(builds: _CaseBuilds, agent: StoryAgent, goal: str) -
     original = builds.planned.plan
     receipt = progress.run.plan
     assert receipt is not None
+    stage = "planning"
     try:
         case = await agent.plan_follow_up(progress.run, goal)
         if case is None:
+            progress.log.append("Follow-up planning returned no case. Gap retained.\n")
             return False
+        stage = "validation"
         single = receipt.model_copy(update={"cases": (case,), "gaps": ()})
         sanitized = redact_plan(single, runtime.redactor)
         case = sanitized.cases[0]
         await validate_follow_up(
             case, original, runtime.sources, runtime.settings, runtime.redactor
         )
-    except (LumonError, TimeoutError, ValidationError, OSError):
-        progress.log.append("Follow-up unavailable or outside the approved plan. Gap retained.\n")
+    except (LumonError, TimeoutError, ValidationError, OSError) as exc:
+        if isinstance(exc, ValidationError):
+            issue = exc.errors(include_input=False, include_context=False)[0]
+            field = ".".join(
+                str(part)
+                for part in issue["loc"]
+                if isinstance(part, int) or part in Case.model_fields
+            )
+            detail = f"{field or 'case'} ({issue['type']})"
+        elif isinstance(exc, OSError) and not isinstance(exc, TimeoutError):
+            detail = type(exc).__name__
+        else:
+            detail = diagnostic_detail("Rejected", exc, runtime.redactor)
+        progress.log.append(
+            f"Follow-up {stage} failed. {report_text(detail)[:500]}. Gap retained.\n"
+        )
         return False
 
     # Append to the live plan and the redacted receipt separately. Earlier cases may
@@ -801,13 +830,17 @@ class _CaseBuilds:
 
     async def _build(self, selected: PlatformTarget) -> None:
         platform, target = selected
+        async with asyncio.timeout(2400):
+            choice, _ = _planned_target(self.runtime.settings, self.planned, platform, target)
+            identity = await self.runtime.build(platform, choice=choice, target_name=target)
+        self.record_build(selected, identity)
+
+    def record_build(self, selected: PlatformTarget, identity: str) -> None:
+        platform, target = selected
         targets = tuple(
             dict.fromkeys(item for case in self.planned.plan.cases for item in case.targets())
         )
         counts = Counter(item[0] for item in targets)
-        async with asyncio.timeout(2400):
-            choice, _ = _planned_target(self.runtime.settings, self.planned, platform, target)
-            identity = await self.runtime.build(platform, choice=choice, target_name=target)
         key = platform
         if counts[platform] > 1 and target is not None:
             key = (
@@ -947,6 +980,10 @@ async def _test_case(
                         progress.log.append(f"{case_id} · Startup stalled. Restart app once.\n")
                         progress.step(None)
                         attempt = 2
+                        if current[0].platform == "ios":
+                            target = current[0].target
+                            if identity := await runtime.retry_ios_runtime(target):
+                                builds.record_build(("ios", target), identity)
                         current = await exercise(attempt, artifacts, progress.step, prepared.mock)
                 except _WrongData as exc:
                     if (
@@ -963,6 +1000,9 @@ async def _test_case(
                     progress.step(None)
                     continue
                 observations.extend(current)
+                if not prepared.simulated and any(item.startup_stalled for item in current):
+                    status, detail = "blocked", "App startup stalled. " + _observed(current)
+                    break
                 if prepared.simulated:
                     status, detail = "review", "Simulated data · UI only. " + _observed(current)
                     break
@@ -1042,6 +1082,30 @@ class _AttemptFiles:
             self.recordings[target] = recording
             yield recording
 
+    async def capture_launch(
+        self,
+        target: PlatformTarget,
+        recording: IosRecording | AndroidRecording,
+        runtime: TestRuntime,
+    ) -> None:
+        screenshot = await _save_screenshot(
+            recording,
+            case_id=self.case_id,
+            target=target,
+            attempt=self.attempt,
+            stalled_launch=True,
+        )
+        if screenshot is None:
+            return
+        self.screenshots.append(screenshot)
+        try:
+            async with asyncio.timeout(15):
+                await capture_stalled_launch(recording)
+        except (LumonError, TimeoutError, OSError):
+            recording.path.unlink(missing_ok=True)
+            if runtime.log:
+                runtime.log.append("Startup video unavailable. Kept the screenshot.\n")
+
     async def screenshot(self, target: PlatformTarget) -> None:
         screenshot = await _save_screenshot(
             self.recordings[target], case_id=self.case_id, target=target, attempt=self.attempt
@@ -1086,11 +1150,16 @@ async def _attempt(
                 async with files.record(runtime, target, account) as recording:
                     assert isinstance(recording, (IosRecording, AndroidRecording))
                     try:
-                        observations.append(
-                            await _explore_mobile(
-                                runtime, codex, run, case, recording, target[1], attempt, web
-                            )
+                        observation = await _explore_mobile(
+                            runtime, codex, run, case, recording, target[1], attempt, web
                         )
+                        if observation.startup_stalled and not recording.visual_evidence:
+                            await files.capture_launch(target, recording, runtime)
+                            if recording.path.is_file():
+                                observation = observation.model_copy(
+                                    update={"recording": recording.path.name}
+                                )
+                        observations.append(observation)
                     finally:
                         await files.screenshot(target)
     finally:
@@ -1098,7 +1167,9 @@ async def _attempt(
         artifacts.extend(files.screenshots)
     count = sum(file.kind == "video" and file.attempt == attempt for file in artifacts)
     count += sum(
-        isinstance(recording, (IosRecording, AndroidRecording)) and not recording.visual_evidence
+        isinstance(recording, (IosRecording, AndroidRecording))
+        and not recording.visual_evidence
+        and not any(file.filename == recording.path.name for file in artifacts)
         for recording in files.recordings.values()
     )
     if count != len(case.targets()):
@@ -1254,6 +1325,10 @@ async def _explore_mobile(
             if platform == "android"
             else "Codex did not confirm a Simulator observation.",
         )
+    if outcome.status == "startup_stalled" and not _before_input(recording):
+        outcome = _MobileOutcome(
+            status="review", detail="Loading stalled after interaction. No replay."
+        )
     if outcome.status == "wrong_data":
         raise _WrongData(redact_diagnostic(outcome.detail, runtime.redactor))
     status: MobileStatus = "review" if outcome.status == "startup_stalled" else outcome.status
@@ -1272,6 +1347,12 @@ async def _explore_mobile(
         if recording.visual_evidence
         else None,
     )
+
+
+def _before_input(recording: IosRecording | AndroidRecording) -> bool:
+    if isinstance(recording, AndroidRecording):
+        return not recording.interacted
+    return not recording.login_started.is_set() and not (recording.login and recording.login.setup)
 
 
 def ios_device_tool(recording: IosRecording) -> AutoTestTool | None:
@@ -1302,6 +1383,7 @@ def ios_device_tool(recording: IosRecording) -> AutoTestTool | None:
             value = account.password.get_secret_value()
         else:
             value = account.username
+        recording.login_started.set()
         screen = await recording.scoped_screen()
         await screen.fill_focused_login(value)
         return {"type": "inputText", "text": "Input sent. Verify the focused field."}
@@ -1441,9 +1523,11 @@ async def _save_screenshot(
     case_id: str,
     target: PlatformTarget,
     attempt: int,
+    stalled_launch: bool = False,
 ) -> Artifact | None:
     if isinstance(recording, (IosRecording, AndroidRecording)) and not recording.visual_evidence:
-        return None
+        if not stalled_launch or not _before_input(recording):
+            return None
     path = recording.path.with_suffix(".png")
     try:
         async with asyncio.timeout(5):

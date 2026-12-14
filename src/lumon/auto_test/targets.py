@@ -297,7 +297,7 @@ def _qa_config_step(source: Path, filename: str) -> Command:
     return ("cp", f"./{variant.relative_to(source)}", f"./{stable.relative_to(source)}")
 
 
-async def available_iphone() -> tuple[str, str]:
+async def available_iphone(*, exclude_runtime: str | None = None) -> tuple[str, str]:
     raw = await command(
         ("xcrun", "simctl", "list", "devices", "available", "--json"),
         label="List iOS simulators",
@@ -311,7 +311,7 @@ async def available_iphone() -> tuple[str, str]:
     except (KeyError, TypeError, ValueError, ValidationError) as exc:
         raise PreflightError("Xcode did not return a valid simulator inventory.") from exc
     for runtime, entries in devices.items():
-        if not _RUNTIME.fullmatch(runtime):
+        if runtime == exclude_runtime or not _RUNTIME.fullmatch(runtime):
             continue
         for entry in entries:
             device = entry.deviceTypeIdentifier

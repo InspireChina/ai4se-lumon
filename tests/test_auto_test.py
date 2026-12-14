@@ -194,12 +194,13 @@ class FakeJira(Jira):
             case ("get", key, "--fields", "status"):
                 return {"data": [{"key": key, "status": {"name": self.status}}]}
             case ("transition", "--id", "QADEMO-7"):
-                transitions = [
+                transitions: list[dict[str, object]] = [
+                    {"id": "done", "toName": "Done", "requirements": []},
                     {
                         "id": "block",
                         "toName": self.blocked_target,
                         "requirements": self.block_requirements,
-                    }
+                    },
                 ]
                 if self.qa_transition_available:
                     transitions.append(
@@ -213,6 +214,10 @@ class FakeJira(Jira):
                 self.status = self.qa_target
                 if self.transition_failure == "unconfirmed":
                     raise JiraError("Jira did not confirm the IN QA transition.")
+                return {}
+            case ("transition", "--id", "QADEMO-7", "--transition-id", "done"):
+                self.transitions.append("done")
+                self.status = "Done"
                 return {}
             case ("transition", "--id", "QADEMO-7", "--transition-id", "block"):
                 self.transitions.append("block")
@@ -1025,7 +1030,7 @@ def test_web_and_ios_mesh_builds_and_records_the_selected_custom_app(
         (("startup_stalled",), False, "review", 1),
         (("startup_stalled", "passed"), True, "passed", 2),
         (("startup_stalled", "failed"), True, "review", 2),
-        (("startup_stalled", "startup_stalled"), True, "review", 2),
+        (("startup_stalled", "startup_stalled"), True, "blocked", 2),
         (("passed",), False, "review", 1),
         (("failed", "failed"), True, "failed", 2),
         (("failed", "passed"), True, "review", 2),
@@ -1040,7 +1045,8 @@ def test_ios_case_explores_the_scenario_and_reports_observed_results(
     attempts: int,
 ) -> None:
     registry, workspace_id, root, _, _ = workspace
-    service = _service(registry, workspace_id, FakeJira())
+    jira = FakeJira()
+    service = _service(registry, workspace_id, jira)
     secret = 'fixture"ios-sensitive'
     case = _case("Check draft status on iOS", "ios", checked=False)
     case = case.model_copy(
@@ -1106,8 +1112,12 @@ def test_ios_case_explores_the_scenario_and_reports_observed_results(
     monkeypatch.setattr(CodexTestRunner, "session", session)
     poll = asyncio.run(service.poll(workspace_id))
     assert poll.run_id is not None
-    result = service.store(workspace_id).load(poll.run_id).results[0]
+    receipt = service.store(workspace_id).load(poll.run_id)
+    result = receipt.results[0]
     assert result.status == status, result.detail
+    expected_transition = {"passed": ["done"], "blocked": ["block"], "failed": ["block"]}
+    assert jira.transitions == ["qa", *expected_transition.get(status, [])], receipt.jira
+    assert receipt.jira.done_confirmed == (status == "passed")
     assert len(prompts) == len(attempts_opened) == len(result.observations) == attempts
     assert all(prompt["ios_scenario"] == [step.action for step in case.steps] for prompt in prompts)
     assert all(prompt["acceptance_criteria"] == [_REQUIREMENT] for prompt in prompts)
@@ -1154,8 +1164,8 @@ def test_ios_build_command_overrides_legacy_build_and_detects_the_simulator_app(
 
     @asynccontextmanager
     async def simulator(device_type: str, runtime: str) -> AsyncGenerator[str]:
-        assert (device_type, runtime) == ("available-iphone", "available-runtime")
-        yield "fixture-udid"
+        assert device_type == "available-iphone"
+        yield f"device-{runtime}"
 
     monkeypatch.setattr("lumon.auto_test.runtime.command", run_tool)
     monkeypatch.setattr("lumon.auto_test.runtime._simulator", simulator)
@@ -1173,6 +1183,13 @@ def test_ios_build_command_overrides_legacy_build_and_detects_the_simulator_app(
             assert sha in identity and "com.example.fixture 1.2 (42)" in identity
             app = runtime.ios_builds[profile.name].app
             assert installs == [app] and app.name == "Dev.app"
+            alternate = AsyncMock(return_value=("available-iphone", "other-runtime"))
+            monkeypatch.setattr("lumon.auto_test.runtime.available_iphone", alternate)
+            retry = await runtime.retry_ios_runtime(profile.name)
+            alternate.assert_awaited_once_with(exclude_runtime="available-runtime")
+            assert retry and "other-runtime" in retry and installs == [app, app]
+            assert runtime.ios_builds[profile.name].udid == "device-other-runtime"
+            assert await runtime.retry_ios_runtime(profile.name) is None
 
     asyncio.run(run())
 
@@ -2269,7 +2286,7 @@ def test_retest_recovers_an_unconfirmed_in_qa_transition(
         assert retry.run_id is not None
         result = service.store(workspace_id).load(retry.run_id)
         assert result.status == "completed" and result.jira.qa_claim_status == "confirmed"
-        assert result.results[0].status == "passed" and jira.transitions == ["qa"]
+        assert result.results[0].status == "passed" and jira.transitions == ["qa", "done"]
         assert 'status = "IN QA"' in jira.queries[-1]
 
     asyncio.run(run())
@@ -5219,6 +5236,7 @@ def test_jira_status_settings_round_trip_and_reject_overlapping_targets(
     prefix = f"/api/workspaces/{workspace_id}/auto-test"
     path = prefix + "/settings"
     defaults = client.get(path).json()
+    assert defaults["done_status"] == "Done"
     assert (defaults["qa_status"], defaults["blocked_status"]) == ("IN QA", "Block")
     fetch = AsyncMock()
     monkeypatch.setattr("lumon.auto_test.jira_columns.run_twg_jira", fetch)
@@ -5239,6 +5257,7 @@ def test_jira_status_settings_round_trip_and_reject_overlapping_targets(
                     {"id": "1", "name": "Verifying"},
                     {"id": "3", "name": "Block (migrated)"},
                     {"id": "4", "name": "Unmapped"},
+                    {"id": "5", "name": "Done"},
                 ]
             }
         elif args[0] == "query":
@@ -5259,6 +5278,7 @@ def test_jira_status_settings_round_trip_and_reject_overlapping_targets(
                 else [
                     {"name": "In QA", "statuses": [{"id": "1"}]},
                     {"name": "Waiting", "statuses": [{"id": "2"}]},
+                    {"name": "Done", "statuses": [{"id": "5"}]},
                 ]
             )
             reply = {"id": board, "columnConfig": {"columns": columns}}
@@ -5271,9 +5291,16 @@ def test_jira_status_settings_round_trip_and_reject_overlapping_targets(
         {"label": "In QA", "status": "Verifying", "aliases": []},
         {"label": "Block", "status": "Block (migrated)", "aliases": ["Block"]},
         {"label": "Waiting", "status": "Waiting on QA", "aliases": []},
+        {"label": "Done", "status": "Done", "aliases": []},
     ]
     assert client.put(path, json={"qa_status": "In QA"}).status_code == 422
     assert client.put(path, json={"qa_status": "Verifying"}).status_code == 200
+    assert client.put(path, json={"done_status": "Block (migrated)"}).status_code == 422
+    assert client.put(path, json={"done_status": "Unmapped"}).status_code == 422
+    done = client.put(path, json={"done_status": "Waiting on QA"})
+    assert done.status_code == 200
+    assert done.json()["done_status"] == "Waiting on QA"
+    assert client.put(path, json={"done_status": "Done"}).status_code == 200
     saved = client.put(path, json={"qa_status": " Verifying ", "blocked_status": "Waiting on QA"})
     assert saved.status_code == 200
     assert client.get(path).json() == saved.json()
@@ -5923,7 +5950,12 @@ def test_android_rejects_incompatible_apk_or_foreign_emulator(
 
 @pytest.mark.parametrize(
     ("observed", "password", "expected"),
-    [(True, False, "passed"), (False, False, "review"), (True, True, "passed")],
+    [
+        (True, False, "passed"),
+        (False, False, "review"),
+        (True, True, "passed"),
+        (True, True, "blocked"),
+    ],
 )
 def test_android_case_requires_live_evidence_and_withholds_password_visuals(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
@@ -5974,8 +6006,14 @@ def test_android_case_requires_live_evidence_and_withholds_password_visuals(
         if observed:
             image = await tool.handle({"action": {"type": "screenshot"}})
             assert image["imageUrl"].startswith("data:image/png")
-        return json.dumps({"status": "passed", "detail": "Saved the draft."})
+        status = "startup_stalled" if expected == "blocked" else "passed"
+        return json.dumps({"status": status, "detail": "Observed the screen."})
 
+    async def clip(recording: AndroidRecording) -> None:
+        assert not recording.interacted
+        recording.path.write_bytes(b"fixture startup clip" * 15)
+
+    monkeypatch.setattr(auto_test, "capture_stalled_launch", clip)
     monkeypatch.setattr(Runtime, "record", record)
     monkeypatch.setattr(AndroidRecording, "capture_png", AsyncMock(return_value=_PNG))
     monkeypatch.setattr(AndroidRecording, "require_target", AsyncMock())
@@ -5985,8 +6023,11 @@ def test_android_case_requires_live_evidence_and_withholds_password_visuals(
     result = service.store(workspace_id).load(poll.run_id).results[0]
     assert result.status == expected, result.detail
     assert result.observations[0].platform == "android"
-    assert (result.observations[0].recording is None) == password
-    assert bool(result.artifacts) is not password
+    withheld = password and expected != "blocked"
+    assert (result.observations[0].recording is None) == withheld
+    assert bool(result.artifacts) is not withheld
+    if expected == "blocked":
+        assert {file.kind for file in result.artifacts} == {"screenshot", "video"}
 
 
 def test_android_preflight_checks_the_registered_repository_and_stable_sdk(

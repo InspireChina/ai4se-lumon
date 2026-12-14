@@ -12,6 +12,7 @@ const saved: AutoTestSettings = {
   trigger_jql: "project = TEST", qa_status: "IN QA", blocked_status: "Block",
 };
 const choices: JiraColumn[] = [
+  { label: "Done", status: "Done", aliases: [] },
   { label: "In QA", status: "IN QA", aliases: [] },
   { label: "Block", status: "Block (migrated)", aliases: ["Block"] },
 ];
@@ -61,9 +62,11 @@ it("keeps saved values on errors, retries, and lets two columns swap without a d
     await change(qa, "Block (migrated)");
     const submit = ui.mount.querySelector<HTMLButtonElement>("#auto-test-schedule-form button[type=submit]")!;
     expect(submit.disabled).toBe(true);
-    expect(ui.mount.textContent).toContain("Select two different");
+    expect(ui.mount.textContent).toContain("Select three different");
     await change(blocked, "IN QA");
     expect(submit.disabled).toBe(false);
+    await change(ui.controls()[2], "IN QA");
+    expect(submit.disabled).toBe(true);
     expect(ui.save).not.toHaveBeenCalled();
   } finally {
     await ui.unmount();

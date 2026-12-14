@@ -14,7 +14,7 @@ from pydantic import Field, Json, ValidationError
 
 from lumon.auto_test.codex_runner import AutoTestTool, CodexTestRunner, CodexTestSession
 from lumon.auto_test.config import Platform
-from lumon.auto_test.diagnostics import TestRedactor, redact_diagnostic
+from lumon.auto_test.diagnostics import TestRedactor, redact_diagnostic, report_text
 from lumon.auto_test.model import (
     Case,
     CaseResult,
@@ -298,13 +298,15 @@ are relevant and safe to share, or null if none. Lumon adds the verdict and coun
             if item.gap_number in candidates and item.supported(receipts)
         }
         retained = [gap for i, gap in enumerate(gaps, 1) if i not in closed]
-        retained.extend(redact_diagnostic(gap, self.redact)[:1200] for gap in review.gaps)
+        retained.extend(
+            report_text(redact_diagnostic(gap, self.redact))[:1200] for gap in review.gaps
+        )
         goal = redact_diagnostic(review.follow_up, self.redact)[:1200] if review.follow_up else None
         summary = review.summary
         if summary:
             summary = summary.model_copy(
                 update={
-                    field: redact_diagnostic(text, self.redact)[:limit]
+                    field: report_text(redact_diagnostic(text, self.redact))[:limit]
                     for field, text, limit in (
                         ("finding", summary.finding, 280),
                         ("mock", summary.mock, 180),
@@ -324,7 +326,9 @@ and required checks. Prefer a new real route. Return null for excluded or alread
 outcomes. Never repeat a mock. Use a mock only for missing UI evidence
 after real routes are blocked. For independent UI evidence on the same DEV iOS target, use only
 ios_screen without login, writes or backend assertions. Explain fallback_reason and keep
-original checks unresolved. No fixtures, duplicate steps or replays. Use null if unsafe.""",
+original checks unresolved. Give it a distinct title and steps. Use the same target name
+and existing AC IDs. Omit fixture placeholders, credentials, creation and replay.
+Use null if unsafe.""",
             {"gap": goal, "criteria": {ac.id: ac.quote for ac in run.plan.criteria}},
             case_schema(_FollowUp, platforms, read_only=True),
         )

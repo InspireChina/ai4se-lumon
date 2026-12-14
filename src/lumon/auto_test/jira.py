@@ -170,13 +170,13 @@ class TestJira:
             raise JiraError(f"The Jira issue is already {qa_status}.", rejected=True)
         await self._transition_to(key, current, qa_status)
 
-    async def mark_blocked(self, key: str, *, qa_status: str, blocked_status: str) -> None:
+    async def finish_testing(self, key: str, *, qa_status: str, target: str) -> None:
         current = await self.issue_status(key)
-        if jira_status_matches(current, blocked_status):
+        if jira_status_matches(current, target):
             return
         if not jira_status_matches(current, qa_status):
             raise JiraError(f"The Jira issue is no longer in {qa_status}.", rejected=True)
-        await self._transition_to(key, current, blocked_status)
+        await self._transition_to(key, current, target)
 
     async def _transition_to(self, key: str, current: str, target: str) -> None:
         response = await self._call("transition", "--id", key)
@@ -394,7 +394,9 @@ class JiraPublisher:
         self.gateway = gateway
         self.store = store
 
-    async def publish(self, run: TestRun, *, qa_status: str, blocked_status: str) -> TestRun:
+    async def publish(
+        self, run: TestRun, *, qa_status: str, blocked_status: str, done_status: str
+    ) -> TestRun:
         if run.status not in {"completed", "blocked"}:
             raise PreflightError("Only a completed or blocked Auto Test run can be published.")
         if self.gateway.site != run.jira_site:
@@ -418,19 +420,28 @@ class JiraPublisher:
         except (JiraError, PreviewError) as exc:
             run = self.store.load(run.run_id)
             errors.append(str(exc))
+        can_close = (
+            not errors
+            and not run.pilot
+            and run.acceptance_passed
+            and run.jira.comment_id
+            and not run.jira.uncertain_writes
+        )
         if (
-            run.has_blockers
+            (run.needs_block_transition or can_close)
             and run.jira.qa_claim_status == "confirmed"
             and not run.jira.block_confirmed
+            and not run.jira.done_confirmed
         ):
             try:
-                run = await self._block(run, qa_status=qa_status, blocked_status=blocked_status)
+                target = blocked_status if run.needs_block_transition else done_status
+                run = await self._finish(run, qa_status=qa_status, target=target)
             except JiraError as exc:
                 errors.append(str(exc))
         status = ("partial" if run.jira.comment_id else "failed") if errors else "published"
         return self._save(run, status=status, detail="\n".join(errors)[:3000])
 
-    async def _block(self, run: TestRun, *, qa_status: str, blocked_status: str) -> TestRun:
+    async def _finish(self, run: TestRun, *, qa_status: str, target: str) -> TestRun:
         latest = next(
             (
                 previous
@@ -443,10 +454,10 @@ class JiraPublisher:
         )
         # A retry of an old publication must not change the status of a newer run.
         if latest is not None and latest.run_id == run.run_id:
-            await self.gateway.mark_blocked(
-                run.issue_key, qa_status=qa_status, blocked_status=blocked_status
-            )
-            return self._save(run, block_confirmed=True)
+            await self.gateway.finish_testing(run.issue_key, qa_status=qa_status, target=target)
+            if run.needs_block_transition:
+                return self._save(run, block_confirmed=True)
+            return self._save(run, done_confirmed=True)
         return run
 
     async def _attachment(self, run: TestRun, artifact: Artifact) -> TestRun:

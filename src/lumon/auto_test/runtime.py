@@ -25,7 +25,12 @@ import httpx
 from playwright.async_api import Browser, ConsoleMessage
 
 from lumon.auto_test.android import android_emulator, android_sdk, verify_apk
-from lumon.auto_test.android_screen import AndroidBuild, AndroidRecording, android_recording
+from lumon.auto_test.android_screen import (
+    AndroidBuild,
+    AndroidRecording,
+    android_recording,
+    android_video,
+)
 from lumon.auto_test.config import (
     IDENTIFIER_PATTERN,
     AutoTestSettings,
@@ -100,6 +105,7 @@ class IosBuild:
     udid: str
     setup: tuple[TargetSetup, ...] = ()
     login_selection: tuple[str, PlatformEnvironment] | None = None
+    automatic_runtime: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +118,7 @@ class IosRecording:
     host: IosHost = IosHost.SIMULATOR
     login: PlatformLogin | None = field(default=None, repr=False)
     preview_documents: Path | None = None
+    login_started: asyncio.Event = field(default_factory=asyncio.Event, compare=False, repr=False)
 
     async def scoped_screen(self) -> IosScreen:
         if self.app_pid is None:
@@ -344,6 +351,34 @@ class TestRuntime:
         self._ios_choices[target_name] = (*selection, identity)
         return identity
 
+    async def retry_ios_runtime(self, target: str | None) -> str | None:
+        """Try the same build once on another installed runtime if none was pinned."""
+        build = self.ios_builds.get(target)
+        if not build or not build.automatic_runtime or target not in self._ios_choices:
+            return None
+        try:
+            device, runtime = await available_iphone(exclude_runtime=build.automatic_runtime)
+            async with AsyncExitStack() as provision:
+                udid = await provision.enter_async_context(_simulator(device, runtime))
+                alternative = replace(build, udid=udid, automatic_runtime=None)
+                await _install_ios(alternative, self.log)
+                self.stack.push_async_exit(provision.pop_all())
+        except (PreflightError, TimeoutError, OSError):
+            if self.log:
+                self.log.append(
+                    "No usable alternative iOS runtime. Retry on the original device.\n"
+                )
+            return None
+        repo, environment, choice, identity = self._ios_choices[target]
+        self.ios_builds[target] = alternative
+        identity = f"{identity} · Retry: {runtime}"
+        self._ios_choices[target] = (repo, environment, choice, identity)
+        if self.log:
+            self.log.append(
+                f"Retry the same iOS build on {runtime} instead of {build.automatic_runtime}.\n"
+            )
+        return identity
+
     async def _build_steps(
         self, platform: Platform, target: WebTarget | IosTarget, directory: Path
     ) -> None:
@@ -486,7 +521,9 @@ class TestRuntime:
             app = await self._xcode_ios(target, checkout, directory / "derived-data")
         async with AsyncExitStack() as provision:
             udid = await provision.enter_async_context(_simulator(device_type, runtime))
-            build = IosBuild(app.path, app.bundle_id, udid)
+            build = IosBuild(
+                app.path, app.bundle_id, udid, automatic_runtime=runtime if custom else None
+            )
             await _install_ios(build, self.log)
             self.stack.push_async_exit(provision.pop_all())
         identity = f"{repository}@{source.revision.sha} · {app.bundle_id} {app.version} · {runtime}"
@@ -800,9 +837,15 @@ async def _ios_recording(
     # simctl captures raw frames, which can include a password reveal or key preview.
     if not record_visuals:
         if log is not None:
-            log.append("iOS visual evidence withheld for password entry.\n")
+            log.append("iOS continuous recording disabled for password entry.\n")
         yield IosRecording(build, path, time.monotonic(), app_pid, visual_evidence=False, host=host)
         return
+    async with _ios_video(build, path, log):
+        yield IosRecording(build, path, time.monotonic(), app_pid, host=host)
+
+
+@asynccontextmanager
+async def _ios_video(build: IosBuild, path: Path, log: RunLog | None) -> AsyncGenerator[None]:
     async with owned_process(
         ("xcrun", "simctl", "io", build.udid, "recordVideo", "--codec=h264", str(path)),
         stop_signal=signal.SIGINT,
@@ -812,7 +855,18 @@ async def _ios_recording(
         await asyncio.sleep(1)
         if recorder.returncode is not None:
             raise PreflightError("The iOS screen recorder could not start.")
-        yield IosRecording(build, path, time.monotonic(), app_pid, host=host)
+        yield
+
+
+async def capture_stalled_launch(recording: IosRecording | AndroidRecording) -> None:
+    # The agent turn has ended. No credential tool can run during this short clip.
+    video = (
+        _ios_video(recording.build, recording.path, None)
+        if isinstance(recording, IosRecording)
+        else android_video(recording.build, recording.path)
+    )
+    async with video:
+        await asyncio.sleep(3)
 
 
 async def _install_ios(build: IosBuild, log: RunLog | None) -> None:
