@@ -1,13 +1,11 @@
-import { LoaderCircle } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { dashboardApi } from "../../app/api";
 import { useI18n } from "../../shared/i18n";
-import type { PlanningWorkflow } from "../../shared/types";
-import { MarkdownPreview } from "./MarkdownPreview";
+import type { FlowDocument, PlanningWorkflow } from "../../shared/types";
 
 const plans = {
-  "lumon-story-planning": { name: "Story Planning", example: "flows.storyExample" },
-  "lumon-technical-planning": { name: "Technical Planning", example: "flows.technicalExample" },
+  "lumon-story-planning": "Story Planning",
+  "lumon-technical-planning": "Technical Planning",
 } as const;
 
 export function usePlanningWorkflows(
@@ -45,7 +43,7 @@ export function usePlanningWorkflows(
       await dashboardApi.setSkillEnabled(workspaceId, entry.skill_id, !entry.enabled);
       if (current !== request.current) return;
       setEntries((items) => items.map((item) =>
-        item.skill_id === entry.skill_id ? { ...item, enabled: !entry.enabled } : item
+        item.skill_id === entry.skill_id ? { ...item, enabled: !entry.enabled, schedule_enabled: false } : item
       ));
       onNotice(t("flows.saved"));
     } catch {
@@ -55,60 +53,33 @@ export function usePlanningWorkflows(
     }
   }
 
+  function scheduleSaved(saved: FlowDocument) {
+    setEntries((items) => items.map((item) => item.flow_id === saved.flow_id
+      ? { ...item, schedule_enabled: saved.schedule_enabled, schedule_expression: saved.schedule_expression }
+      : item
+    ));
+  }
+
   const items = entries.map((entry) => {
-    const plan = plans[entry.flow_id];
+    const name = plans[entry.flow_id];
     return {
-      flow_id: entry.flow_id, name: plan.name, enabled: entry.enabled,
-      brief: t("flows.feishuAgent"), path: entry.flow_id, valid: true, error: null,
-      preview: (
-        <PlanningPreview key={entry.flow_id} entry={entry} name={plan.name} example={t(plan.example)}
-          busy={loading || saving !== null} saving={saving === entry.skill_id}
-          onToggle={() => void toggle(entry)} />
-      ),
+      flow_id: entry.flow_id, name, enabled: entry.enabled,
+      brief: t(entry.flow_id === "lumon-story-planning" ? "flows.storyBrief" : "flows.technicalBrief"),
+      path: entry.flow_id, valid: true, error: null,
+      content: entry.content ?? "",
+      schedule_enabled: entry.schedule_enabled,
+      schedule_expression: entry.schedule_expression,
+      unavailable: entry.content === null ? t("flows.noPreview") : null,
+      toggle: () => toggle(entry),
+      toggleTitle: t("flows.sharedSwitch"),
+      toggleDisabled: loading || saving !== null || !entry.codex_enabled,
+      toggling: saving === entry.skill_id,
+      warning: entry.codex_enabled ? null : t("skills.codexDisabled"),
     };
   });
   return {
-    items, loading: loading || saving !== null,
+    items, scheduleSaved, loading: loading || saving !== null,
     error: failed ? t("flows.planningFailed") : "",
     refresh: () => setRevision((value) => value + 1),
   };
-}
-
-function PlanningPreview({ entry, name, example, busy, saving, onToggle }: {
-  entry: PlanningWorkflow;
-  name: string;
-  example: string;
-  busy: boolean;
-  saving: boolean;
-  onToggle: () => void;
-}): React.JSX.Element {
-  const { t } = useI18n();
-  const [instructions, setInstructions] = useState(false);
-  return <>
-    <div className="flow-editor-heading">
-      <div>
-        <h2>{name}</h2>
-        <div className="mono flow-editor-path">{entry.flow_id}</div>
-      </div>
-      <label className={`settings-toggle ${entry.enabled ? "is-enabled" : ""}`}>
-        {saving && <LoaderCircle size={14} className="spin" />}
-        <span>{t(entry.enabled ? "flows.enabled" : "flows.disabled")}</span>
-        <input role="switch" type="checkbox" aria-label={name} checked={entry.enabled}
-          disabled={busy || !entry.codex_enabled} onChange={onToggle} />
-        <span className="settings-switch" aria-hidden="true"><span className="settings-switch-thumb" /></span>
-      </label>
-    </div>
-    {!entry.codex_enabled && <p className="flow-editor-error">{t("skills.codexDisabled")}</p>}
-    <div className="flow-view-toggle" role="group" aria-label={t("flows.viewMode")}>
-      <button type="button" aria-pressed={!instructions} onClick={() => setInstructions(false)}>{t("flows.feishuAgent")}</button>
-      <button type="button" aria-pressed={instructions} onClick={() => setInstructions(true)}>{t("flows.instructions")}</button>
-    </div>
-    {instructions ? <MarkdownPreview content={entry.content ?? t("flows.noPreview")} metadataLabel={t("flows.metadata")} /> :
-      <div className="flow-markdown-preview">
-        <h3>{t("flows.startInFeishu")}</h3>
-        <blockquote>{example}</blockquote>
-        <p>{t("flows.planningReview")}</p>
-        <p className="muted">{t("flows.sharedSwitch")}</p>
-      </div>}
-  </>;
 }

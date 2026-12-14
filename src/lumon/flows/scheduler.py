@@ -16,7 +16,8 @@ from uuid import UUID
 
 from lumon.delivery.scheduler import launchd_path, launchd_timing
 from lumon.errors import PreflightError
-from lumon.flows.catalog import FlowCatalog
+from lumon.flows.planning import scheduled_definition
+from lumon.skills.installer import SkillInstaller
 from lumon.workspace.registry import UserStateLayout
 from lumon.workspace.settings import FlowScheduleSettings, validate_schedule_expression
 
@@ -67,8 +68,11 @@ class LaunchdFlowScheduler:
         self,
         state_root: Path | None = None,
         launch_agents_dir: Path | None = None,
+        *,
+        skills_root: Path | None = None,
     ) -> None:
         self.state_root = UserStateLayout.from_root(state_root).root
+        self.skills_root = skills_root or SkillInstaller().skills_root
         self.launch_agents_dir = launch_agents_dir or (Path.home() / "Library" / "LaunchAgents")
 
     def apply(
@@ -83,7 +87,14 @@ class LaunchdFlowScheduler:
             self.remove(workspace_id, schedule.flow_id)
             return
 
-        definition = FlowCatalog(workspace).read(schedule.flow_id)
+        definition = scheduled_definition(
+            workspace,
+            workspace_id,
+            schedule.flow_id,
+            skill_backed=schedule.skill_backed,
+            skills_root=self.skills_root,
+            state_root=self.state_root,
+        )
         if not definition.enabled:
             self.remove(workspace_id, schedule.flow_id)
             return

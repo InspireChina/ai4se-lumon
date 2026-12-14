@@ -72,11 +72,14 @@ Markdown 全文，包含未改动的章节。长稿会在同一会话中分条�
 无 Jira 的项目可以只在会话内规划。规划不会自动启动 Auto Delivery。
 
 这两个交互流程使用 `~/.agents/skills/` 下已安装且在当前 Workspace 启用的同名 Skill。
-在 **Workflows** 中选择 **Story Planning** 或 **Technical Planning**，可以查看飞书
-示例和只读的流程说明。开关与当前工作区的 **Skills** 同步，不更改 **Capabilities**。
+在 **Workflows** 中选择 **Story Planning** 或 **Technical Planning**，可以查看
+流程文档和只读的 Markdown 源码。启用状态与当前工作区的 **Skills** 同步，不更改 **Capabilities**。
 在飞书中发起规划，新对话和后续回复都按意图选择流程。
 已有同 ID 的 Workspace Flow 优先，包括已停用的
-Flow。Lumon 不会为此写入 Workspace 流程文件或创建定时任务。
+Flow。Lumon 不会为此写入 Workspace 流程文件。
+与其他流程一样，可在 **定时** 页签配置 cron。定时默认关闭，停用 Skill 也会关闭定时。
+立即运行和定时运行都没有飞书对话上下文。提示要求 Agent 只为工作区说明中明确指派给
+该流程的任务起草，未指定任务时停止，不写入 Jira。
 
 ## Codex 工具与输出策略
 

@@ -9,10 +9,12 @@ from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from typer.testing import CliRunner
 
 from lumon.agents.agent.config import AgentConfig, AgentConfigStore
 from lumon.agents.agent.model import AgentResult
 from lumon.agents.agent.runner import CodexAgentRunner
+from lumon.cli.app import app
 from lumon.dashboard.routes import create_app
 from lumon.dashboard.service import DashboardService
 from lumon.errors import AgentRuntimeError, PreflightError
@@ -21,11 +23,12 @@ from lumon.flows.scheduler import flow_lock
 from lumon.flows.service import FlowService
 from lumon.scenarios import ScenarioOverride
 from lumon.skills.installer import SkillInstaller
+from lumon.skills.manager import CodexSkillManager, SkillInventory, WorkspaceSkill
 from lumon.tools.codex import CodexTool
 from lumon.workspace.initializer import WorkspaceInitializer
 from lumon.workspace.model import InitRequest
 from lumon.workspace.registry import WorkspaceRegistry
-from lumon.workspace.settings import WorkspaceSettingsStore
+from lumon.workspace.settings import FlowScheduleSettings, WorkspaceSettingsStore
 
 
 def _client(dashboard: DashboardService) -> TestClient:
@@ -191,3 +194,48 @@ def test_manual_execution_http_contract_and_errors(
     assert client.post(url).status_code == 400
     assert client.post(f"/api/workspaces/{uuid4()}/flows/manual-check/run").status_code == 404
     assert client.post(f"/api/workspaces/{workspace_id}/flows/missing/run").status_code == 409
+
+
+@pytest.mark.parametrize("name", ["lumon-story-planning", "lumon-technical-planning"])
+def test_planning_poll_uses_installed_skill_without_chat_history(
+    execution: tuple[FlowService, UUID, Path, _Runner],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+) -> None:
+    original, workspace_id, workspace, runner = execution
+    state = original.registry.layout.root
+    root = tmp_path / "skills"
+    path = root / name / "SKILL.md"
+    skill = WorkspaceSkill("skill", name, "", str(path), "user", True, True)
+
+    class Manager(CodexSkillManager):
+        async def inventory(self, workspace: Path, workspace_id: UUID) -> SkillInventory:
+            return SkillInventory((skill,), 0)
+
+    service = FlowService(
+        original.registry,
+        original.agent_config_store,
+        runner,
+        skills_root=root,
+        skill_manager=Manager(binary="fake-codex"),
+    )
+    monkeypatch.setenv("LUMON_HOME", str(state))
+    monkeypatch.setattr("lumon.cli.commands.flow.FlowService", lambda: service)
+    store = WorkspaceSettingsStore(state)
+    schedule = FlowScheduleSettings(name, enabled=True, skill_backed=True)
+    store.save(replace(store.load(workspace_id), flow_schedules=(schedule,)))
+    response = CliRunner().invoke(
+        app, ["flow", "poll", "--workspace", str(workspace), "--flow-id", name, "--json"]
+    )
+    assert response.exit_code == 0, response.output
+    assert len(runner.calls) == 1
+    prompt = runner.calls[0][1]
+    assert f"Selected Flow ID: {name}" in prompt
+    assert path.read_text(encoding="utf-8") in prompt
+    assert "Never write to Jira" in prompt
+    assert "report missing input and stop" in prompt
+    skill = replace(skill, codex_enabled=False)
+    with pytest.raises(PreflightError, match="in Codex"):
+        asyncio.run(service.run(workspace_id, name))
+    assert len(runner.calls) == 1

@@ -273,10 +273,16 @@ Dashboard to start from the built-in flow design template, then create or edit
 flows directly in the selected Workspace.
 
 **Workflows** also lists **Story Planning** and **Technical Planning** when their
-Skills are installed and available in Codex. Select either entry to see a
-Feishu example, read the installed instructions, or change its workspace
-switch. **Skills** uses the same switch. **Capabilities** has separate settings.
-Start planning in Feishu. These interactive workflows have no schedule.
+Skills are installed and available in Codex. Use **Document** or **Markdown** to
+read the installed instructions. The source is read-only. Enabling or disabling
+a planning workflow also updates **Skills** in this workspace. **Capabilities**
+has separate settings.
+
+Start interactive planning in Feishu. The **Schedule** tab uses the same cron
+controls as other workflows. Scheduling is off by default. Disabling the Skill
+also turns off its schedule. **Run now** and scheduled runs have no chat context.
+The Agent is instructed to draft only the task assigned to this workflow in
+workspace instructions, stop if none is assigned, and leave Jira unchanged.
 A workspace flow with the same ID takes priority, even if it is disabled.
 
 The flow frontmatter provides the bounded ID and brief Agent uses for semantic

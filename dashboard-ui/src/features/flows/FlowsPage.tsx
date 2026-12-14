@@ -117,6 +117,7 @@ export function FlowsPage(props: FlowsPageProps): React.JSX.Element {
             workspaceId={props.workspaceId}
             flow={document}
             onDirtyChange={markDirty}
+            onScheduleSaved={planning.scheduleSaved}
             onNotice={props.onNotice}
             onError={props.onError}
             executionBlocked={executionBlocked}
@@ -131,6 +132,7 @@ export function FlowsPage(props: FlowsPageProps): React.JSX.Element {
 interface FlowSchedulePanelProps {
   workspaceId: string;
   flow: FlowDocument;
+  onScheduleSaved: (saved: FlowDocument) => void;
   onDirtyChange: (dirty: boolean) => void;
   onNotice: (message: string) => void;
   onError: (message: string) => void;
@@ -141,6 +143,7 @@ interface FlowSchedulePanelProps {
 function FlowSchedulePanel({
   workspaceId,
   flow: selectedFlow,
+  onScheduleSaved,
   onDirtyChange,
   onNotice,
   onError,
@@ -186,6 +189,7 @@ function FlowSchedulePanel({
       setSavedEnabled(saved.schedule_enabled);
       setScheduleExpression(saved.schedule_expression);
       setSavedExpression(saved.schedule_expression);
+      onScheduleSaved(saved);
       onDirtyChange(false);
       onNotice(t("flows.scheduleSaved"));
     } catch (reason) {
@@ -216,7 +220,7 @@ function FlowSchedulePanel({
             type="checkbox"
             role="switch"
             checked={enabled}
-            disabled={!selectedFlow.enabled || running}
+            disabled={!selectedFlow.enabled || running || saving}
             aria-label={t("flows.scheduleToggle")}
             onChange={(event) => {
               const nextEnabled = event.target.checked;
@@ -238,6 +242,7 @@ function FlowSchedulePanel({
             id="flow-schedule-expression"
             className="text-input mono"
             value={scheduleExpression}
+            disabled={saving}
             maxLength={128}
             placeholder="0 8 * * 1-5"
             onChange={(event) => {

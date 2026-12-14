@@ -370,6 +370,8 @@ export interface PlanningWorkflow {
   enabled: boolean;
   codex_enabled: boolean;
   content: string | null;
+  schedule_enabled: boolean;
+  schedule_expression: string;
 }
 
 export interface FlowSummary {

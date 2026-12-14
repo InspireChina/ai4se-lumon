@@ -12,7 +12,8 @@ from uuid import UUID
 import typer
 
 from lumon.errors import LumonError, PreflightError
-from lumon.flows.catalog import FlowCatalog, FlowValidationError
+from lumon.flows.catalog import FlowValidationError
+from lumon.flows.planning import scheduled_definition
 from lumon.flows.scheduler import LaunchdFlowScheduler
 from lumon.flows.service import FlowService
 from lumon.tools.safety import sanitize_output
@@ -52,8 +53,16 @@ def poll(
             _emit({"status": "disabled", "flow_id": flow_id}, json_output)
             return
 
+        service = FlowService()
         try:
-            definition = FlowCatalog(root).read(flow_id)
+            definition = scheduled_definition(
+                root,
+                selected_id,
+                flow_id,
+                skill_backed=schedule.skill_backed,
+                skills_root=service.skills_root,
+                state_root=service.registry.layout.root,
+            )
         except FlowValidationError:
             _remove_stale_schedule(root, selected_id, flow_id, settings)
             _emit({"status": "flow_unavailable", "flow_id": flow_id}, json_output)
@@ -63,7 +72,7 @@ def poll(
             _emit({"status": "flow_disabled", "flow_id": flow_id}, json_output)
             return
 
-        result = asyncio.run(FlowService().run(selected_id, flow_id))
+        result = asyncio.run(service.run(selected_id, flow_id, skill_backed=schedule.skill_backed))
         detail = sanitize_output((result.final_text or "").strip())[:4_000]
         _emit(
             {
@@ -104,11 +113,7 @@ def _disable_schedule(
     workspace_id: UUID,
     schedule: FlowScheduleSettings,
 ) -> None:
-    disabled = FlowScheduleSettings(
-        schedule.flow_id,
-        enabled=False,
-        schedule_expression=schedule.schedule_expression,
-    )
+    disabled = replace(schedule, enabled=False)
     LaunchdFlowScheduler().apply(workspace, workspace_id, disabled)
     settings_store = WorkspaceSettingsStore()
     settings = settings_store.load(workspace_id)

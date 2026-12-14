@@ -719,14 +719,17 @@ def create_app(service: DashboardService | None = None) -> FastAPI:
         "/workspaces/{workspace_id}/flows/{flow_id}/schedule",
         response_model=FlowDocumentResponse,
     )
-    def update_flow_schedule(
+    async def update_flow_schedule(
         request: Request,
         workspace_id: UUID,
         flow_id: str,
         payload: FlowScheduleUpdate,
+        response: Response,
     ) -> FlowDocumentResponse:
+        _require_local_origin(request)
+        response.headers["Cache-Control"] = "no-store"
         return _flow_document_response(
-            _service(request).update_flow_schedule(
+            await _service(request).update_flow_schedule(
                 workspace_id,
                 flow_id,
                 payload.enabled,

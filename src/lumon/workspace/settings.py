@@ -140,6 +140,7 @@ class FlowScheduleSettings:
     flow_id: str
     enabled: bool = False
     schedule_expression: str = DEFAULT_FLOW_SCHEDULE
+    skill_backed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -561,6 +562,9 @@ def _parse_settings(
         flow_id = schedule.get("flow_id")
         flow_enabled = schedule.get("enabled", False)
         expression = schedule.get("schedule_expression", DEFAULT_FLOW_SCHEDULE)
+        skill_backed = schedule.get("skill_backed", False)
+        if not isinstance(skill_backed, bool):
+            raise PreflightError(f"Invalid Flow schedule source: {source}")
         if not isinstance(flow_id, str) or _FLOW_ID_PATTERN.fullmatch(flow_id) is None:
             raise PreflightError(f"Invalid Flow schedule ID: {source}")
         if not isinstance(flow_enabled, bool):
@@ -570,6 +574,7 @@ def _parse_settings(
                 FlowScheduleSettings(
                     flow_id=flow_id,
                     enabled=flow_enabled,
+                    skill_backed=skill_backed,
                     schedule_expression=validate_schedule_expression(
                         expression,
                         label="Flow",
@@ -696,6 +701,8 @@ def _render(settings: WorkspaceSettings) -> str:
                 f"schedule_expression = {_toml_string(schedule.schedule_expression)}",
             ]
         )
+        if schedule.skill_backed:
+            lines.append("skill_backed = true")
     return (
         "\n".join(lines)
         + "\n\n"

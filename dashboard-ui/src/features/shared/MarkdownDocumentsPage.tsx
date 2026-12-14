@@ -84,7 +84,14 @@ interface MarkdownDocumentsPageProps<
   api: MarkdownDocumentApi<TSummary, TDocument>;
   getId: (document: TSummary) => string;
   builtIns?: {
-    items: (TSummary & { preview: ReactNode })[];
+    items: (TDocument & {
+      unavailable: string | null;
+      toggle: () => Promise<void>;
+      toggleTitle: string;
+      toggleDisabled: boolean;
+      toggling: boolean;
+      warning: string | null;
+    })[];
     loading: boolean;
     error: string;
     refresh: () => void;
@@ -135,6 +142,7 @@ export function MarkdownDocumentsPage<
   const [filter, setFilter] = useState("all");
   const selection = useRef(0);
   const openDetails = Boolean(initialDocumentId && details);
+  const supportsBuiltIns = !!builtIns;
   const loadingDocument = pendingDocumentId !== null;
 
   useEffect(() => {
@@ -160,6 +168,11 @@ export function MarkdownDocumentsPage<
         const first = nextDocuments[0];
         const nextId = initialDocumentId ?? (first ? getId(first) : null);
         if (!nextId || request !== selection.current) return;
+        if (supportsBuiltIns && initialDocumentId && !nextDocuments.some((item) => getId(item) === nextId)) {
+          setSelectedId(nextId);
+          if (openDetails) setViewMode("details");
+          return;
+        }
         setPendingDocumentId(nextId);
         setLoading(false);
         const selectedDocument = await api.get(workspaceId, nextId);
@@ -185,7 +198,7 @@ export function MarkdownDocumentsPage<
       cancelled = true;
       selection.current++;
     };
-  }, [api, getId, initialDocumentId, labels.loadFailed, onDirtyChange, onError, openDetails, workspaceId]);
+  }, [api, getId, initialDocumentId, labels.loadFailed, onDirtyChange, onError, openDetails, supportsBuiltIns, workspaceId]);
 
   async function selectDocument(summary: TSummary): Promise<void> {
     const nextId = getId(summary);
@@ -262,6 +275,7 @@ export function MarkdownDocumentsPage<
   }
 
   async function toggleDocument(): Promise<void> {
+    if (builtIn) return builtIn.toggle();
     if (loadingDocument || !document || !selectedId || !document.valid) return;
     if (!confirmDiscard()) return;
     discardDetailsChanges();
@@ -355,7 +369,9 @@ export function MarkdownDocumentsPage<
     (filter === "all" || (summary.valid && summary.enabled === (filter === "enabled")))
     && [summary.name, summary.brief, summary.path].some((entry) => entry.toLowerCase().includes(query))
   ));
-  const documentDetails = document?.valid ? details : undefined;
+  const selected = document ?? builtIn;
+  const source = builtIn?.content ?? content;
+  const documentDetails = selected?.valid && !builtIn?.unavailable ? details : undefined;
 
   return (
     <div className="page-stack">
@@ -431,46 +447,49 @@ export function MarkdownDocumentsPage<
         </section>
 
         <section className="flow-editor-panel" inert={loadingDocument} aria-busy={loadingDocument}>
-          {builtIn ? builtIn.preview : <>
           <div className="flow-editor-heading">
             <div>
-              <h2>{document?.name ?? (draft ? labels.new : labels.select)}</h2>
-              {document && <div className="mono flow-editor-path">{document.path}</div>}
+              <h2>{selected?.name ?? (draft ? labels.new : labels.select)}</h2>
+              {selected && <div className="mono flow-editor-path">{selected.path}</div>}
             </div>
-            {document && (
+            {selected && (
               <div className="resource-heading-actions">
-                <span className={document.valid && document.enabled ? "status-pill status-ready" : "status-pill status-neutral"}>
-                  {!document.valid ? labels.invalid : document.enabled ? labels.enabled : labels.disabled}
+                <span className={selected.valid && selected.enabled ? "status-pill status-ready" : "status-pill status-neutral"}>
+                  {!selected.valid ? labels.invalid : selected.enabled ? labels.enabled : labels.disabled}
                 </span>
                 {documentDetails && <div ref={setHeaderActions} />}
               </div>
             )}
           </div>
-          {document && (
+          {builtIn?.warning && <p className="flow-editor-error">{builtIn.warning}</p>}
+          {selected && !builtIn?.unavailable && (
             <div className="flow-view-toggle" role="group" aria-label={labels.viewMode}>
               <button type="button" aria-pressed={viewMode === "preview"} onClick={() => setViewMode("preview")}>{labels.preview}</button>
               <button type="button" aria-pressed={viewMode === "edit"} onClick={() => setViewMode("edit")}>{labels.edit}</button>
               {documentDetails && <button type="button" aria-pressed={viewMode === "details"} onClick={() => setViewMode("details")}>{documentDetails.label}</button>}
             </div>
           )}
-          {document && documentDetails && (
+          {selected && documentDetails && (
             <div key={detailsRevision} hidden={viewMode !== "details"}>
-              {documentDetails.render(document, (value) => {
+              {documentDetails.render(selected, (value) => {
                 setDetailsDirty(value);
                 onDirtyChange(value || contentDirty);
               }, loadingDocument || contentDirty || saving || deleting, headerActions)}
             </div>
           )}
-          {document || draft ? (
+          {builtIn?.unavailable ? (
+            <div className="flow-editor-empty muted">{builtIn.unavailable}</div>
+          ) : selected || draft ? (
             <>
               {viewMode === "preview" ? (
-                <MarkdownPreview key={selectedId} content={content} metadataLabel={labels.metadata} />
+                <MarkdownPreview key={currentId} content={source} metadataLabel={labels.metadata} />
               ) : viewMode === "edit" && (
                 <textarea
                   className="flow-editor"
-                  value={content}
+                  value={source}
+                  readOnly={!!builtIn}
                   aria-label={labels.content}
-                  onChange={(event) => {
+                  onChange={builtIn ? undefined : (event) => {
                     setContent(event.target.value);
                     onDirtyChange(
                       detailsDirty || draft || (document !== null && event.target.value !== document.content),
@@ -480,27 +499,36 @@ export function MarkdownDocumentsPage<
                 />
               )}
               {document?.error && <p className="flow-editor-error"><AlertTriangle size={14} />{document.error}</p>}
-              <div className="flow-editor-actions">
-                {document?.valid && (
-                  <button className="button button-secondary" type="button" onClick={() => void toggleDocument()} disabled={deleting || saving}>
-                    {saving ? <LoaderCircle size={15} className="spin" /> : <Power size={15} />}
-                    {document.enabled ? labels.disable : labels.enable}
-                  </button>
-                )}
-                {document && (
-                  <button className="button button-secondary" type="button" onClick={() => void deleteDocument()} disabled={deleting || saving}>
-                    {deleting ? <LoaderCircle size={15} className="spin" /> : <Trash2 size={15} />}{labels.delete}
-                  </button>
-                )}
-                <button className="button button-primary" type="button" onClick={() => void saveDocument()} disabled={saving || deleting || !contentDirty}>
-                  {saving ? <LoaderCircle size={15} className="spin" /> : <Save size={15} />}{labels.save}
-                </button>
-              </div>
             </>
           ) : (
             <div className="flow-editor-empty muted">{loadingDocument ? labels.loading : labels.idHelp}</div>
           )}
-          </>}
+          {(selected || draft) && (
+            <div className="flow-editor-actions">
+              {selected?.valid && (
+                <button
+                  className="button button-secondary"
+                  type="button"
+                  title={builtIn?.toggleTitle}
+                  onClick={() => void toggleDocument()}
+                  disabled={deleting || saving || (builtIn && (builtIn.toggleDisabled || detailsDirty))}
+                >
+                  {saving || builtIn?.toggling ? <LoaderCircle size={15} className="spin" /> : <Power size={15} />}
+                  {selected.enabled ? labels.disable : labels.enable}
+                </button>
+              )}
+              {document && (
+                <button className="button button-secondary" type="button" onClick={() => void deleteDocument()} disabled={deleting || saving}>
+                  {deleting ? <LoaderCircle size={15} className="spin" /> : <Trash2 size={15} />}{labels.delete}
+                </button>
+              )}
+              {!builtIn && (
+                <button className="button button-primary" type="button" onClick={() => void saveDocument()} disabled={saving || deleting || !contentDirty}>
+                  {saving ? <LoaderCircle size={15} className="spin" /> : <Save size={15} />}{labels.save}
+                </button>
+              )}
+            </div>
+          )}
         </section>
       </div>
     </div>

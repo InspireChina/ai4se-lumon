@@ -261,7 +261,7 @@ def test_skill_api_uses_workspace_scope_and_rejects_foreign_origin(tmp_path: Pat
     )
 
 
-def test_planning_workflows_share_skill_state_but_not_capabilities(tmp_path: Path) -> None:
+def _planning_manager(tmp_path: Path) -> CodexSkillManager:
     story = "lumon-story-planning"
     technical = "lumon-technical-planning"
     root = tmp_path / "skills"
@@ -278,8 +278,91 @@ def test_planning_workflows_share_skill_state_but_not_capabilities(tmp_path: Pat
                 )
             return SkillInventory(tuple(skills), 0)
 
-    manager = Manager(binary="fake-codex", settings=WorkspaceSkillSettings(state))
-    client = _client(_service(tmp_path, skill_manager=manager))
+    return Manager(binary="fake-codex", settings=WorkspaceSkillSettings(state))
+
+
+def test_planning_schedule_is_opt_in_and_stops_with_the_skill(tmp_path: Path) -> None:
+    scheduler = _RecordingFlowScheduler()
+    service = _service(
+        tmp_path, skill_manager=_planning_manager(tmp_path), flow_scheduler=scheduler
+    )
+    client = _client(service)
+    workspace_id = client.post(
+        "/api/workspaces/initialize",
+        json={"path": str(tmp_path / "workspace"), "repositories": []},
+    ).json()["workspace_id"]
+    base = f"/api/workspaces/{workspace_id}"
+    plans = f"{base}/planning-workflows"
+    story, technical = client.get(plans).json()
+    assert not story["schedule_enabled"] and not technical["schedule_enabled"]
+    assert not scheduler.calls
+    url = f"{base}/flows/{story['flow_id']}/schedule"
+    cron = "0 9 * * 1-5"
+    payload = {"enabled": True, "schedule_expression": cron}
+    assert (
+        client.put(url, json=payload, headers={"Origin": "https://evil.example"}).status_code == 403
+    )
+    response = client.put(url, json=payload)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json()["schedule_enabled"]
+    assert scheduler.calls == [
+        FlowScheduleSettings(story["flow_id"], True, cron, skill_backed=True)
+    ]
+    saved, unchanged = client.get(plans).json()
+    assert saved["schedule_enabled"] and saved["schedule_expression"] == cron
+    assert unchanged == technical
+    assert client.get(f"{base}/overview").json()["workflow_schedules"] == [
+        {"flow_id": story["flow_id"], "name": "Story Planning", **payload}
+    ]
+    assert client.put(url, json={**payload, "schedule_expression": "bad"}).is_error
+    assert client.get(plans).json()[0] == saved
+    switch = f"{base}/skills/{story['skill_id']}"
+    assert client.put(switch, json={"enabled": False}).status_code == 204
+    assert not scheduler.calls[-1].enabled
+    assert client.put(url, json=payload).is_error
+    assert client.put(switch, json={"enabled": True}).status_code == 204
+    restored = client.get(plans).json()[0]
+    assert not restored["schedule_enabled"] and restored["schedule_expression"] == cron
+    assert client.get(f"{base}/flows").json() == []
+
+
+def test_planning_schedule_is_restored_if_disabling_skill_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = _planning_manager(tmp_path)
+    scheduler = _RecordingFlowScheduler()
+    client = _client(_service(tmp_path, skill_manager=manager, flow_scheduler=scheduler))
+    workspace_id = client.post(
+        "/api/workspaces/initialize",
+        json={"path": str(tmp_path / "workspace"), "repositories": []},
+    ).json()["workspace_id"]
+    base = f"/api/workspaces/{workspace_id}"
+    plan = client.get(f"{base}/planning-workflows").json()[1]
+    schedule = FlowScheduleSettings(plan["flow_id"], True, "0 7 * * *", skill_backed=True)
+    response = client.put(
+        f"{base}/flows/{plan['flow_id']}/schedule",
+        json={"enabled": True, "schedule_expression": schedule.schedule_expression},
+    )
+    assert response.status_code == 200
+
+    def fail_save(*_: object) -> None:
+        raise PreflightError("Cannot save Skill settings.")
+
+    monkeypatch.setattr(manager.settings, "set_enabled", fail_save)
+    response = client.put(f"{base}/skills/{plan['skill_id']}", json={"enabled": False})
+    assert response.is_error
+    assert scheduler.calls == [schedule, replace(schedule, enabled=False), schedule]
+    restored = client.get(f"{base}/planning-workflows").json()[1]
+    assert restored["enabled"] and restored["schedule_enabled"]
+
+
+def test_planning_workflows_share_skill_state_but_not_capabilities(tmp_path: Path) -> None:
+    story = "lumon-story-planning"
+    technical = "lumon-technical-planning"
+    root = tmp_path / "skills"
+    state = tmp_path / "user-state"
+    client = _client(_service(tmp_path, skill_manager=_planning_manager(tmp_path)))
     client.base_url = "http://127.0.0.1:15778"
 
     def initialize(workspace: Path) -> str:
