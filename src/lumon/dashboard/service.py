@@ -22,6 +22,7 @@ from lumon.agents.agent.config import (
     AgentReasoningEffort,
     ObservabilityConfig,
 )
+from lumon.agents.agent.planning import installed_planning_skills
 from lumon.auto_test.jira_columns import jira_columns
 from lumon.capabilities.catalog import CapabilityCatalog, CapabilityValidationError
 from lumon.capabilities.model import CapabilityDefinition
@@ -236,6 +237,27 @@ class WorkspaceSettingsView:
     auto_scan: AutoScanSettingsView
     jira: JiraSettings
     jira_configured: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PlanningWorkflow:
+    flow_id: str
+    skill_id: str
+    enabled: bool
+    codex_enabled: bool
+    content: str | None
+
+
+def _planning_preview(path: Path) -> str | None:
+    """Keep the switch available even when instructions cannot be previewed."""
+    if path.is_symlink() or path.parent.is_symlink():
+        return None
+    try:
+        with path.open(encoding="utf-8") as source:
+            content = source.read(256_001)
+    except (OSError, UnicodeError):
+        return None
+    return content if len(content) <= 256_000 else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -768,6 +790,28 @@ class DashboardService:
 
         registration = self._require(workspace_id)
         return self.scan_service.artifact_path(registration.path, run_id, kind)
+
+    async def planning_workflows(self, workspace_id: UUID) -> tuple[PlanningWorkflow, ...]:
+        """Expose only the two installed Agent workflows and their actual Skill switches."""
+
+        workspace = self._require(workspace_id).path
+        root = self.initializer.skill_installer.skills_root
+        installed = installed_planning_skills(FlowCatalog(workspace).discover(), root)
+        if not installed:
+            return ()
+        inventory = await self.skills(workspace_id)
+        by_path = {skill.path: skill for skill in inventory.skills}
+        workflows: list[PlanningWorkflow] = []
+        for name, path in installed.items():
+            skill = by_path.get(str(path))
+            if not skill or skill.name != name:
+                continue
+            workflows.append(
+                PlanningWorkflow(
+                    name, skill.id, skill.enabled, skill.codex_enabled, _planning_preview(path)
+                )
+            )
+        return tuple(workflows)
 
     def flows(self, workspace_id: UUID) -> tuple[FlowSummaryView, ...]:
         """List valid and invalid flow files for one Workspace."""

@@ -377,7 +377,7 @@ export function App(): React.JSX.Element {
           {selectedId && view === "auto-scan" && <AutoScanPage key={selectedId} workspaceId={selectedId} onSettings={() => changeView("settings", "auto-scan")} onError={setError} />}
           {selectedId && view === "auto-test" && <AutoTestPage key={selectedId} workspaceId={selectedId}
             onSettings={() => { focusAutoTestSettings.current = true; changeView("settings", "auto-test"); }} onError={setError} />}
-          {selectedId && view === "flows" && <FlowsPage workspaceId={selectedId} initialDocumentId={workflowId} onDirtyChange={setFlowsDirty} onNotice={setNotice} onError={setError} />}
+          {selectedId && view === "flows" && <FlowsPage key={selectedId} workspaceId={selectedId} initialDocumentId={workflowId} onDirtyChange={setFlowsDirty} onNotice={setNotice} onError={setError} />}
           {selectedId && view === "capabilities" && <CapabilitiesPage workspaceId={selectedId} onDirtyChange={setCapabilitiesDirty} onNotice={setNotice} onError={setError} />}
           {selectedId && view === "skills" && <SkillsPage key={selectedId} workspaceId={selectedId} />}
           {selectedId && refreshing && !overview && !settings && <div className="loading-inline"><LoaderCircle className="spin" size={22} />{t("app.readingWorkspace")}</div>}

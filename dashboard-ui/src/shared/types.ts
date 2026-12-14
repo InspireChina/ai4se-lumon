@@ -364,6 +364,14 @@ export interface WorkspaceSettings {
   jira?: JiraSettings & { configured: boolean };
 }
 
+export interface PlanningWorkflow {
+  flow_id: "lumon-story-planning" | "lumon-technical-planning";
+  skill_id: string;
+  enabled: boolean;
+  codex_enabled: boolean;
+  content: string | null;
+}
+
 export interface FlowSummary {
   flow_id: string;
   name: string;

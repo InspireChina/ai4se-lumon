@@ -266,11 +266,18 @@ only the execution status or file events.
 ## Workspace flows
 
 Each Workspace stores user-editable flows as Markdown files under
-`lumon/flows/`. The Dashboard's **Flows** page edits those files directly and
+`lumon/flows/`. The Dashboard's **Workflows** page edits those files directly and
 reports invalid frontmatter without loading invalid flows into Agent's prompt.
-New Workspaces start without user-authored flows. Use **New flow** in the
+New Workspaces start without user-authored flows. Use **New workflow** in the
 Dashboard to start from the built-in flow design template, then create or edit
 flows directly in the selected Workspace.
+
+**Workflows** also lists **Story Planning** and **Technical Planning** when their
+Skills are installed and available in Codex. Select either entry to see a
+Feishu example, read the installed instructions, or change its workspace
+switch. **Skills** uses the same switch. **Capabilities** has separate settings.
+Start planning in Feishu. These interactive workflows have no schedule.
+A workspace flow with the same ID takes priority, even if it is disabled.
 
 The flow frontmatter provides the bounded ID and brief Agent uses for semantic
 selection:

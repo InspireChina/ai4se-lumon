@@ -43,22 +43,30 @@ class PlanningBrief(FlowBrief):
     jira_target: str
 
 
+def installed_planning_skills(catalog: FlowCatalogSnapshot, skills_root: Path) -> dict[str, Path]:
+    """Workspace definitions, even disabled or invalid ones, take precedence."""
+
+    reserved = {flow.flow_id for flow in catalog.definitions}
+    reserved.update(item.path.stem for item in catalog.diagnostics)
+    installed: dict[str, Path] = {}
+    for name in _BRIEFS:
+        path = skills_root / name / "SKILL.md"
+        if name not in reserved and path.is_file():
+            installed[name] = path
+    return installed
+
+
 def planning_briefs(
     catalog: FlowCatalogSnapshot, *, skills_root: Path, state_root: Path, workspace_id: UUID
 ) -> tuple[FlowBrief, ...]:
     """Keep user-defined flows, including disabled overrides, authoritative."""
 
-    reserved = {flow.flow_id for flow in catalog.definitions}
-    reserved.update(item.path.stem for item in catalog.diagnostics)
     disabled = WorkspaceSkillSettings(state_root).load(workspace_id)
     briefs: list[FlowBrief] = []
     target = jira_target(state_root, workspace_id)
-    for name, brief in _BRIEFS.items():
-        path = skills_root / name / "SKILL.md"
-        if name in reserved or str(path) in disabled:
-            continue
-        if path.is_file() and str(path.resolve()) not in disabled:
-            briefs.append(PlanningBrief(name, brief, str(path), target))
+    for name, path in installed_planning_skills(catalog, skills_root).items():
+        if str(path) not in disabled and str(path.resolve()) not in disabled:
+            briefs.append(PlanningBrief(name, _BRIEFS[name], str(path), target))
     return tuple(briefs)
 
 

@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
 import { dashboardApi } from "../../app/api";
 import { I18nProvider, type Locale } from "../../shared/i18n";
-import type { FlowDocument } from "../../shared/types";
+import type { FlowDocument, PlanningWorkflow } from "../../shared/types";
 import { FlowsPage } from "./FlowsPage";
 
 const flow: FlowDocument = {
@@ -15,11 +15,12 @@ const flow: FlowDocument = {
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); localStorage.clear(); });
 
-async function renderFlow(document: FlowDocument, locale: Locale = "en") {
+async function renderFlow(document: FlowDocument | null, locale: Locale = "en") {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   localStorage.setItem("lumon.locale", locale);
   const requests = vi.fn(async (path: string) => {
-    if (path.endsWith("/flows")) return new Response(JSON.stringify([document]));
+    if (path.endsWith("/planning-workflows")) return new Response("[]");
+    if (path.endsWith("/flows")) return new Response(JSON.stringify(document ? [document] : []));
     if (path.endsWith("/flows/auto-guard")) return new Response(JSON.stringify(document));
     throw new Error(`Unexpected request: ${path}`);
   });
@@ -112,7 +113,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("keeps the Schedule and Markdown tabs
     expect(container.querySelector<HTMLTextAreaElement>(".flow-editor")?.value).toBe("# Updated plan");
     expect(saveDocument.disabled).toBe(false);
     expect(onDirtyChange).toHaveBeenLastCalledWith(true);
-    expect(requests).toHaveBeenCalledTimes(2);
+    expect(requests).toHaveBeenCalledTimes(3);
   } finally {
     await act(async () => root.unmount());
   }
@@ -184,6 +185,109 @@ it.each([false, true])("keeps disabled or invalid workflows from being scheduled
       expect(container.querySelector(".flow-schedule-panel")).toBeNull();
     }
     expect(save).not.toHaveBeenCalled();
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+const story: PlanningWorkflow = {
+  flow_id: "lumon-story-planning", skill_id: "story-id", enabled: true,
+  codex_enabled: true, content: "# Story instructions",
+};
+const technical: PlanningWorkflow = {
+  ...story, flow_id: "lumon-technical-planning", skill_id: "technical-id", content: "# Plan instructions",
+};
+
+it("lists planning alongside saved workflows and manages the workspace Skill switch", async () => {
+  const list = vi.spyOn(dashboardApi, "listPlanningWorkflows").mockResolvedValue([story, technical]);
+  const save = vi.spyOn(dashboardApi, "setSkillEnabled").mockResolvedValue(undefined);
+  const { container, root, onError } = await renderFlow(flow);
+  try {
+    const rows = container.querySelectorAll<HTMLButtonElement>(".flow-row");
+    expect(rows).toHaveLength(3);
+    expect(rows[1].textContent).toContain("Story Planning");
+    expect(rows[2].textContent).toContain("Technical Planning");
+    await act(async () => rows[1].click());
+    expect(container.querySelector(".flow-schedule-panel, .flow-editor-actions, textarea")).toBeNull();
+    expect(container.querySelector(".flow-markdown-preview")?.textContent).toContain("Draft a Story");
+    await act(async () => container.querySelectorAll<HTMLButtonElement>(".flow-view-toggle button")[1].click());
+    expect(container.querySelector(".flow-markdown-preview h1")?.textContent).toBe("Story instructions");
+    const toggle = container.querySelector<HTMLInputElement>('[role="switch"]')!;
+    save.mockRejectedValueOnce(new Error("Unavailable"));
+    await act(async () => toggle.click());
+    expect(onError).toHaveBeenCalledOnce();
+    expect(toggle.checked).toBe(true);
+    await act(async () => toggle.click());
+    expect(save).toHaveBeenLastCalledWith("workspace-one", "story-id", false);
+    expect(toggle.checked).toBe(false);
+    const filter = container.querySelector<HTMLSelectElement>(".flow-status-filter")!;
+    await act(async () => {
+      filter.value = "disabled";
+      filter.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(container.querySelectorAll(".flow-row")).toHaveLength(1);
+    expect(container.querySelector(".flow-row")?.textContent).toContain("Story Planning");
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Refresh workflows"]')!.click());
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(toggle.checked).toBe(true);
+    expect(container.querySelector(".flow-row")).toBeNull();
+    const search = container.querySelector<HTMLInputElement>('input[type="search"]')!;
+    await act(async () => {
+      filter.value = "all";
+      filter.dispatchEvent(new Event("change", { bubbles: true }));
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "technical");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(container.querySelectorAll(".flow-row")).toHaveLength(1);
+    await act(async () => container.querySelector<HTMLButtonElement>(".flow-row")!.click());
+    expect(container.querySelector(".flow-editor-heading h2")?.textContent).toBe("Technical Planning");
+    expect(container.querySelector(".flow-markdown-preview")?.textContent).toContain("Draft a technical plan");
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("opens the first planning workflow without saved files and respects Codex restrictions", async () => {
+  vi.spyOn(dashboardApi, "listPlanningWorkflows").mockResolvedValue([
+    { ...story, enabled: false, codex_enabled: false },
+  ]);
+  const { container, root } = await renderFlow(null);
+  try {
+    expect(container.querySelector(".flow-editor-heading h2")?.textContent).toBe("Story Planning");
+    expect(container.querySelector<HTMLInputElement>('[role="switch"]')?.disabled).toBe(true);
+    expect(container.textContent).toContain("This Skill is disabled in Codex");
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("keeps saved workflows available when Codex cannot list planning Skills", async () => {
+  vi.spyOn(dashboardApi, "listPlanningWorkflows").mockRejectedValue(new Error("Unavailable"));
+  const { container, root } = await renderFlow(flow);
+  try {
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Could not load planning");
+    expect(container.querySelector(".flow-markdown-preview")?.textContent).toContain("Read-only review.");
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("protects unsaved workspace edits when opening a planning workflow", async () => {
+  vi.spyOn(dashboardApi, "listPlanningWorkflows").mockResolvedValue([story]);
+  const { container, root, onDirtyChange } = await renderFlow(flow);
+  try {
+    await act(async () => container.querySelector<HTMLButtonElement>(".resource-heading-actions .button-primary")!.click());
+    const editor = container.querySelector(".flow-editor");
+    expect(editor).not.toBeNull();
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    const plan = container.querySelectorAll<HTMLButtonElement>(".flow-row")[1];
+    await act(async () => plan.click());
+    expect(container.querySelector(".flow-editor")).toBe(editor);
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    await act(async () => plan.click());
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(container.querySelector(".flow-editor-heading h2")?.textContent).toBe("Story Planning");
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
   } finally {
     await act(async () => root.unmount());
   }

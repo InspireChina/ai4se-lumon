@@ -96,6 +96,7 @@ from lumon.dashboard.service import (
     DashboardService,
     FlowDocumentView,
     FlowSummaryView,
+    PlanningWorkflow,
     WorkspaceListItem,
     WorkspaceSettingsView,
 )
@@ -667,6 +668,14 @@ def create_app(service: DashboardService | None = None) -> FastAPI:
             filename=path.name,
             content_disposition_type="inline" if kind == "html" else "attachment",
         )
+
+    @router.get("/workspaces/{workspace_id}/planning-workflows")
+    async def planning_workflows(
+        request: Request, response: Response, workspace_id: UUID
+    ) -> tuple[PlanningWorkflow, ...]:
+        _require_local_origin(request)
+        response.headers["Cache-Control"] = "no-store"
+        return await _service(request).planning_workflows(workspace_id)
 
     @router.get(
         "/workspaces/{workspace_id}/flows",

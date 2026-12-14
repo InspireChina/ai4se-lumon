@@ -526,6 +526,7 @@ it("opens a scheduled workflow, reloads its saved schedule on return, and isolat
     workflow_schedules: workspaceId === "workspace-one" ? [{ flow_id: flow.flow_id, name: flow.name, enabled: flow.schedule_enabled, schedule_expression: flow.schedule_expression }] : [],
   }));
   const flowRequest = vi.fn(async (path: string) => {
+    if (path.endsWith("/planning-workflows")) return new Response("[]");
     if (path === "/api/workspaces/workspace-one/flows") return new Response(JSON.stringify([flow]));
     if (path === "/api/workspaces/workspace-two/flows") return new Response("[]");
     if (path === "/api/workspaces/workspace-one/flows/auto-guard") return new Response(JSON.stringify(flow));

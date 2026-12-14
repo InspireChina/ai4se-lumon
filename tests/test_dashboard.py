@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 
 from lumon.agents.agent.config import AgentConfig, AgentConfigStore
 from lumon.agents.agent.model import AgentRunResult, InboundMessage, Message
+from lumon.agents.agent.planning import planning_briefs
 from lumon.agents.agent.session_store import AgentSessionStore
 from lumon.auto_test.config import PlatformEnvironment, PlatformProfile
 from lumon.auto_test.model import Case, CasePlan, CaseResult, PreflightCheck, PreflightReport, Step
@@ -24,10 +25,12 @@ from lumon.dashboard.routes import create_app
 from lumon.dashboard.server import DashboardServer, create_dashboard_app, select_port
 from lumon.dashboard.service import DashboardService
 from lumon.errors import AgentRuntimeError, PreflightError
+from lumon.flows.catalog import FlowCatalog
 from lumon.scan.model import IssueReviewStatus, ScanFinding, ScanIssueReview, ScanRun, ScanState
 from lumon.scan.store import ScanRunStore
 from lumon.skills.installer import SkillInstaller
 from lumon.skills.manager import CodexSkillManager, SkillInventory, WorkspaceSkill
+from lumon.skills.settings import WorkspaceSkillSettings
 from lumon.tools.codex_mcp import (
     CodexMcpManager,
     McpDiscovery,
@@ -256,6 +259,73 @@ def test_skill_api_uses_workspace_scope_and_rejects_foreign_origin(tmp_path: Pat
         ).status_code
         == 403
     )
+
+
+def test_planning_workflows_share_skill_state_but_not_capabilities(tmp_path: Path) -> None:
+    story = "lumon-story-planning"
+    technical = "lumon-technical-planning"
+    root = tmp_path / "skills"
+    state = tmp_path / "user-state"
+
+    class Manager(CodexSkillManager):
+        async def inventory(self, workspace: Path, workspace_id: UUID) -> SkillInventory:
+            disabled = self.settings.load(workspace_id)
+            skills: list[WorkspaceSkill] = []
+            for name in (story, technical):
+                path = str(root / name / "SKILL.md")
+                skills.append(
+                    WorkspaceSkill(f"id-{name}", name, "", path, "user", path not in disabled, True)
+                )
+            return SkillInventory(tuple(skills), 0)
+
+    manager = Manager(binary="fake-codex", settings=WorkspaceSkillSettings(state))
+    client = _client(_service(tmp_path, skill_manager=manager))
+    client.base_url = "http://127.0.0.1:15778"
+
+    def initialize(workspace: Path) -> str:
+        response = client.post(
+            "/api/workspaces/initialize", json={"path": str(workspace), "repositories": []}
+        )
+        return str(response.json()["workspace_id"])
+
+    workspace = tmp_path / "workspace"
+    workspace_id = initialize(workspace)
+    other_id = initialize(tmp_path / "other")
+    base = f"/api/workspaces/{workspace_id}"
+    url = f"{base}/planning-workflows"
+    capability = f"{base}/capabilities"
+    assert client.post(capability, json={"content": _capability_content(story)}).status_code == 201
+    before = client.get(capability).json()
+    assert before[0]["enabled"]
+    assert client.get(url, headers={"Origin": "https://evil.example"}).status_code == 403
+    response = client.get(url)
+    assert response.headers["cache-control"] == "no-store"
+    entries = response.json()
+    assert [item["flow_id"] for item in entries] == [story, technical]
+    assert entries[0]["content"] == (root / story / "SKILL.md").read_text(encoding="utf-8")
+    switch = f"{base}/skills/{entries[0]['skill_id']}"
+    assert client.put(switch, json={"enabled": False}).status_code == 204
+    assert [item["enabled"] for item in client.get(url).json()] == [False, True]
+    assert not client.get(f"{base}/skills").json()["skills"][0]["enabled"]
+    assert client.get(f"/api/workspaces/{other_id}/planning-workflows").json()[0]["enabled"]
+    briefs = planning_briefs(
+        FlowCatalog(workspace).discover(),
+        skills_root=root,
+        state_root=state,
+        workspace_id=UUID(workspace_id),
+    )
+    assert [brief.flow_id for brief in briefs] == [technical]
+    assert client.get(capability).json() == before
+    assert client.get(f"{base}/flows").json() == []
+    assert client.put(switch, json={"enabled": True}).status_code == 204
+    assert client.get(url).json()[0]["enabled"]
+    instructions = root / story / "SKILL.md"
+    instructions.unlink()
+    instructions.symlink_to(root / technical / "SKILL.md")
+    assert client.get(url).json()[0]["content"] is None
+    override = _flow_content(story, enabled=False)
+    assert client.post(f"{base}/flows", json={"content": override}).status_code == 201
+    assert [item["flow_id"] for item in client.get(url).json()] == [technical]
 
 
 def test_mcp_api_is_scoped_and_rejects_foreign_origins(tmp_path: Path) -> None:

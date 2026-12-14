@@ -29,7 +29,7 @@ Agent 是 Lumon 的本地 Workspace Agent。它通过飞书 WebSocket 长连接�
 ```
 
 文件由 TOML frontmatter 和 Markdown 正文组成。frontmatter 至少需要
-`id`、`name`、`brief` 和 `enabled`。Dashboard 的 **Flows** 页面直接编辑这些文件；
+`id`、`name`、`brief` 和 `enabled`。Dashboard 的 **Workflows** 页面直接编辑这些文件；
 新 Workspace 可以从页面提供的设计模板开始，已有 Workspace 也可以直接新增流程。
 
 Agent 的初始 Prompt 只包含启用流程的 ID、brief 和相对路径，不会预先加载流程正文。
@@ -72,7 +72,10 @@ Markdown 全文，包含未改动的章节。长稿会在同一会话中分条�
 无 Jira 的项目可以只在会话内规划。规划不会自动启动 Auto Delivery。
 
 这两个交互流程使用 `~/.agents/skills/` 下已安装且在当前 Workspace 启用的同名 Skill。
-新对话和后续回复都按意图选择流程。已有同 ID 的 Workspace Flow 优先，包括已停用的
+在 **Workflows** 中选择 **Story Planning** 或 **Technical Planning**，可以查看飞书
+示例和只读的流程说明。开关与当前工作区的 **Skills** 同步，不更改 **Capabilities**。
+在飞书中发起规划，新对话和后续回复都按意图选择流程。
+已有同 ID 的 Workspace Flow 优先，包括已停用的
 Flow。Lumon 不会为此写入 Workspace 流程文件或创建定时任务。
 
 ## Codex 工具与输出策略

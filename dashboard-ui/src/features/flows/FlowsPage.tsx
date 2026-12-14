@@ -1,6 +1,7 @@
 import { LoaderCircle, Play, Save } from "lucide-react";
 import { useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { usePlanningWorkflows } from "./PlanningWorkflows";
 import { dashboardApi } from "../../app/api";
 import { useI18n } from "../../shared/i18n";
 import type { FlowDocument, FlowSummary } from "../../shared/types";
@@ -64,6 +65,7 @@ const getFlowId = (flow: FlowSummary) => flow.flow_id;
 
 export function FlowsPage(props: FlowsPageProps): React.JSX.Element {
   const { t } = useI18n();
+  const planning = usePlanningWorkflows(props.workspaceId, props.onNotice, props.onError);
   const labels: MarkdownDocumentLabels = {
     title: t("flows.title"),
     subtitle: t("flows.subtitle"),
@@ -105,6 +107,7 @@ export function FlowsPage(props: FlowsPageProps): React.JSX.Element {
       labels={labels}
       starterContent={starterContent}
       api={flowApi}
+      builtIns={planning}
       getId={getFlowId}
       details={{
         label: t("resources.schedule"),
