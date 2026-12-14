@@ -106,7 +106,13 @@ from lumon.auto_test.platforms import (
 from lumon.auto_test.preflight import inspect_preflight
 from lumon.auto_test.probes import backend_probes
 from lumon.auto_test.process import command, owned_process
-from lumon.auto_test.runtime import IosBuild, IosRecording, Recording, WebBuild
+from lumon.auto_test.runtime import (
+    IosBuild,
+    IosRecording,
+    Recording,
+    WebBuild,
+    capture_stalled_launch,
+)
 from lumon.auto_test.runtime import TestRuntime as Runtime
 from lumon.auto_test.sources import Sources
 from lumon.auto_test.store import test_worker_lock as worker_lock
@@ -1129,6 +1135,80 @@ def test_ios_case_explores_the_scenario_and_reports_observed_results(
         expected_status = state if confirmed and state != "startup_stalled" else "review"
         assert observation.status == expected_status
         assert observation.matched == (expected_status == "passed")
+
+
+@pytest.mark.parametrize("entered_login", [False, True])
+def test_ios_stall_evidence_ends_before_login(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+    entered_login: bool,
+) -> None:
+    registry, workspace_id, root, _, _ = workspace
+    service = _service(registry, workspace_id, FakeJira())
+    _fixture_builds(monkeypatch, _plan(_case("Sign in", "ios", checked=False)))
+
+    @asynccontextmanager
+    async def record(
+        self: Runtime, platform: Platform, path: Path, **kwargs: object
+    ) -> AsyncGenerator[IosRecording]:
+        build = IosBuild(root / "Fixture.app", "com.example.fixture", "fixture-ios")
+        screen = IosRecording(build, path, time.monotonic(), visual_evidence=False)
+        if entered_login:
+            screen.login_started.set()
+        yield screen
+
+    @asynccontextmanager
+    async def session(self: CodexTestRunner, **kwargs: object) -> AsyncGenerator[CodexTestSession]:
+        reply = '{"status":"startup_stalled","detail":"Loading screen."}'
+        yield cast(
+            CodexTestSession,
+            Mock(turn=AsyncMock(return_value=reply), successful_mcp_servers={COMPUTER_USE_SERVER}),
+        )
+
+    async def clip(recording: IosRecording) -> None:
+        assert not entered_login
+        recording.path.write_bytes(b"fixture recording" * 12)
+
+    capture = AsyncMock(return_value=_PNG)
+    monkeypatch.setattr(Runtime, "record", record)
+    monkeypatch.setattr(IosRecording, "capture_png", capture)
+    monkeypatch.setattr(auto_test, "capture_stalled_launch", clip)
+    monkeypatch.setattr(CodexTestRunner, "session", session)
+    poll = asyncio.run(service.poll(workspace_id))
+    assert poll.run_id is not None
+    result = service.store(workspace_id).load(poll.run_id).results[0]
+    if entered_login:
+        assert result.status == "review" and not result.artifacts
+        capture.assert_not_awaited()
+    else:
+        assert result.status == "blocked"
+        assert {file.kind for file in result.artifacts} == {"screenshot", "video"}
+
+
+def test_stalled_ios_samples_fresh_frames_before_encoding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build = IosBuild(tmp_path / "Fixture.app", "com.example.fixture", "fixture-ios")
+    recording = IosRecording(build, tmp_path / "stall.mp4", time.monotonic(), visual_evidence=False)
+    capture = AsyncMock(side_effect=[b"first", b"second", b"third"])
+    monkeypatch.setattr(IosRecording, "capture_png", capture)
+    monkeypatch.setattr("lumon.auto_test.runtime.shutil.which", Mock(return_value="/local/ffmpeg"))
+    monkeypatch.setattr("lumon.auto_test.runtime.asyncio.sleep", AsyncMock())
+
+    async def encode(argv: tuple[str, ...], *, cwd: Path, label: str) -> bytes:
+        assert argv[0] == "/local/ffmpeg" and argv[-1] == str(recording.path.resolve())
+        assert [frame.read_bytes() for frame in sorted(cwd.glob("*.png"))] == [
+            b"first",
+            b"second",
+            b"third",
+        ]
+        recording.path.write_bytes(b"encoded clip")
+        return b""
+
+    monkeypatch.setattr("lumon.auto_test.runtime.command", encode)
+    asyncio.run(capture_stalled_launch(recording))
+    assert list(tmp_path.iterdir()) == [recording.path]
+    assert capture.await_count == 3
 
 
 def test_ios_build_command_overrides_legacy_build_and_detects_the_simulator_app(
@@ -2642,6 +2722,65 @@ def test_nonblocking_results_do_not_reply_to_old_blockers_or_move_to_block(
     assert result.jira.status == "published" and not result.jira.block_confirmed
     assert jira.status == "IN QA" and not jira.transitions
     assert jira.comment_writes == ["create"] and jira.parents["102"] is None
+
+
+def test_done_waits_for_publication_and_does_not_repeat(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    jira = FakeJira()
+    jira.status = "IN QA"
+    jira.comment_failure = "rejected"
+    service = _service(registry, workspace_id, jira)
+    store = service.store(workspace_id)
+    receipt = RunReceipt(
+        run_id=uuid4(),
+        workspace_id=workspace_id,
+        jira_site=_JIRA,
+        issue_key=_KEY,
+        issue_title="Save draft",
+        status="completed",
+        plan=_plan(_case("Save draft")),
+        results=(CaseResult(case_id="TC-001", status="passed", simulated=False, detail="Saved"),),
+        workbook=Artifact(filename="results.xlsx", kind="workbook", size=5),
+        jira=JiraReceipt(qa_claim_status="confirmed"),
+    )
+    store.save(receipt)
+    evidence = store.directory(receipt.run_id) / "evidence"
+    evidence.mkdir(exist_ok=True)
+    (evidence / "results.xlsx").write_bytes(b"excel")
+    first = asyncio.run(service.retry_publication(workspace_id, receipt.run_id))
+    assert not first.jira.done_confirmed and not jira.transitions
+    jira.comment_failure = None
+    for _ in range(2):
+        saved = asyncio.run(service.retry_publication(workspace_id, receipt.run_id))
+        assert saved.jira.done_confirmed and saved.jira.status == "published", saved.jira.detail
+    assert jira.transitions == ["done"]
+
+
+def test_preview_only_blocks_real_acceptance_and_incomplete_evidence_cannot_close() -> None:
+    case = CaseResult(case_id="TC-001", status="review", simulated=True, detail="Mock only")
+    receipt = RunReceipt(
+        run_id=uuid4(),
+        workspace_id=uuid4(),
+        jira_site=_JIRA,
+        issue_key=_KEY,
+        issue_title="Save draft",
+        status="completed",
+        plan=_plan(_case("Save draft")),
+        results=(case,),
+    )
+    assert receipt.needs_block_transition and not receipt.acceptance_passed
+    result = case.model_copy(update={"status": "passed", "simulated": False})
+    complete = receipt.model_copy(update={"results": (result,)})
+    assert complete.acceptance_passed and not complete.needs_block_transition
+    assert not complete.model_copy(update={"results": ()}).acceptance_passed
+    assert not complete.model_copy(
+        update={"results": (result.model_copy(update={"simulated": None}),)}
+    ).acceptance_passed
+    assert not complete.model_copy(
+        update={"plan": _plan(_case("Save"), _case("Read"))}
+    ).acceptance_passed
 
 
 def test_legacy_appended_result_still_verifies_the_original_blocker(

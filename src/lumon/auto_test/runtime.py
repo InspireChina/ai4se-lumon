@@ -6,6 +6,7 @@ import asyncio
 import os
 import plistlib
 import re
+import shutil
 import signal
 import time
 from collections.abc import AsyncGenerator, Mapping
@@ -860,6 +861,11 @@ async def _ios_video(build: IosBuild, path: Path, log: RunLog | None) -> AsyncGe
 
 async def capture_stalled_launch(recording: IosRecording | AndroidRecording) -> None:
     # The agent turn has ended. No credential tool can run during this short clip.
+    if isinstance(recording, IosRecording):
+        encoder = shutil.which("ffmpeg")
+        if encoder:
+            await _sample_stalled_ios(recording, encoder)
+            return
     video = (
         _ios_video(recording.build, recording.path, None)
         if isinstance(recording, IosRecording)
@@ -867,6 +873,38 @@ async def capture_stalled_launch(recording: IosRecording | AndroidRecording) -> 
     )
     async with video:
         await asyncio.sleep(3)
+
+
+async def _sample_stalled_ios(recording: IosRecording, encoder: str) -> None:
+    # simctl recordVideo can finish with a single frame if the screen never changes.
+    with TemporaryDirectory(dir=recording.path.parent) as folder:
+        started = time.monotonic()
+        for index in range(3):
+            await asyncio.sleep(max(0, started + index - time.monotonic()))
+            (Path(folder) / f"{index}.png").write_bytes(await recording.capture_png())
+        await command(
+            (
+                encoder,
+                "-nostdin",
+                "-v",
+                "error",
+                "-framerate",
+                "1",
+                "-i",
+                "%d.png",
+                "-vf",
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=15",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                str(recording.path.resolve()),
+            ),
+            cwd=Path(folder),
+            label="Encode iOS startup observations",
+        )
 
 
 async def _install_ios(build: IosBuild, log: RunLog | None) -> None:
