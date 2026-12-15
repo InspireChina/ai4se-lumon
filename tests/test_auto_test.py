@@ -977,7 +977,7 @@ def test_web_and_ios_mesh_builds_and_records_the_selected_custom_app(
     store = service.store(workspace_id)
     run = store.load(poll.run_id)
     result = run.results[0]
-    assert result.status == ("review" if ios_status == "failed" else ios_status), run.detail
+    assert result.status == ios_status, run.detail
     assert "com.example.fixture 1.2 (42)" in run.builds["ios"]
     missed = ios_status == "failed"
     attempts = 1
@@ -1008,8 +1008,6 @@ def test_web_and_ios_mesh_builds_and_records_the_selected_custom_app(
         "terminate",
         *ios_execution,
     ]
-    if missed:
-        assert "No replay" in result.detail
     assert events == [*expected_events, "shutdown", "delete"]
     artifacts = {(item.target, item.kind): item for item in result.artifacts}
     assert artifacts[admin, "video"].filename.endswith(".webm")
@@ -1035,11 +1033,10 @@ def test_web_and_ios_mesh_builds_and_records_the_selected_custom_app(
         (("review",), True, "review", 1),
         (("startup_stalled",), False, "review", 1),
         (("startup_stalled", "passed"), True, "passed", 2),
-        (("startup_stalled", "failed"), True, "review", 2),
+        (("startup_stalled", "failed"), True, "failed", 2),
         (("startup_stalled", "startup_stalled"), True, "blocked", 2),
         (("passed",), False, "review", 1),
-        (("failed", "failed"), True, "failed", 2),
-        (("failed", "passed"), True, "review", 2),
+        (("failed",), True, "failed", 1),
     ],
 )
 def test_ios_case_explores_the_scenario_and_reports_observed_results(
@@ -1057,7 +1054,6 @@ def test_ios_case_explores_the_scenario_and_reports_observed_results(
     case = _case("Check draft status on iOS", "ios", checked=False)
     case = case.model_copy(
         update={
-            "read_only": True,
             "steps": (
                 Step(platform="ios", action="Open the editor."),
                 Step(platform="ios", action="Read the draft status."),
@@ -1103,6 +1099,9 @@ def test_ios_case_explores_the_scenario_and_reports_observed_results(
             context = cast(dict[str, object], json.loads(prompt))
             assert options["timeout"] is None
             assert "startup_stalled" in str(options["instructions"])
+            assert "read_only" not in context
+            assert "Handle incidental dialogs" in str(options["instructions"])
+            assert "Restore and verify" in str(options["instructions"])
             assert secret not in str(context["test_data"])
             prompts.append(context)
             return json.dumps(
@@ -2933,7 +2932,6 @@ def test_poll_pins_latest_branch_and_tests_once_until_an_eligible_retest(
             ),
             _case("Repeatable Web issue", selector="draft-status").model_copy(
                 update={
-                    "read_only": True,
                     "steps": (Step(platform="web", action="Inspect draft."),),
                 }
             ),
@@ -2943,10 +2941,15 @@ def test_poll_pins_latest_branch_and_tests_once_until_an_eligible_retest(
     )
     monkeypatch.setattr(Runtime, "record", _record)
 
-    async def operate(*args: object) -> None:
-        pass
+    operations = AsyncMock()
+    monkeypatch.setattr(auto_test, "_operate", operations)
+    checks: list[str] = []
 
-    monkeypatch.setattr(auto_test, "_operate", operate)
+    async def observe(self: FixtureScreen, check: Check) -> tuple[bool, bool, str]:
+        checks.append(check.selector)
+        return await Screen.observe(self, check)
+
+    monkeypatch.setattr(FixtureScreen, "observe", observe)
 
     async def run() -> None:
         first = await service.poll(workspace_id)
@@ -2958,11 +2961,11 @@ def test_poll_pins_latest_branch_and_tests_once_until_an_eligible_retest(
         assert (root / "repos" / "app" / "index.html").read_text() == "installed revision"
         assert builds == [("web", "latest registered branch")]
         assert [case.status for case in result.results] == ["passed", "failed", "review", "blocked"]
+        assert checks.count("draft-status") == 2
+        assert sum(call.args[2] == "Inspect draft." for call in operations.await_args_list) == 1
         assert [(file.kind, file.attempt) for file in result.results[1].artifacts] == [
             ("video", 1),
             ("screenshot", 1),
-            ("video", 2),
-            ("screenshot", 2),
         ]
         assert not result.results[3].artifacts
         assert result.jira.status == "published"
@@ -5791,6 +5794,8 @@ def test_web_cases_use_the_planner_account_choice_in_each_fresh_session(
     assert "fixture.manager" in prompt and "fixture-1" not in prompt
     assert "fixture.viewer" in prompt and "fixture-2" not in prompt
     approver, viewer_call, guest = step_turn.await_args_list
+    assert "Read-only. Do not change business data." not in viewer_call.args[0]
+    assert "Handle incidental dialogs" in viewer_call.kwargs["instructions"]
     for call, preferred in ((approver, "QA-1-1-1"), (viewer_call, "QA-1-1-2")):
         context = json.loads(call.args[0].split("\nQA login context (JSON)\n")[1])
         assert context["preferred_login_profile"] == preferred
@@ -6187,6 +6192,8 @@ def test_android_case_requires_live_evidence_and_withholds_password_visuals(
         **kwargs: object,
     ) -> str:
         assert "android_scenario" in prompt and "ios_scenario" not in prompt
+        assert "read_only" not in json.loads(prompt)
+        assert "Handle incidental dialogs" in str(kwargs["instructions"])
         assert kwargs["screenshot"] == _PNG and tool.name == "test_screen"
         if observed:
             image = await tool.handle({"action": {"type": "screenshot"}})

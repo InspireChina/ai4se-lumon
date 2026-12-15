@@ -22,7 +22,7 @@ loop 每個測試情境
 end
 Agent -> Agent: 逐項複核驗收條件
 loop 能為驗收條件取得新證據
-  Agent -> Lumon: 提出唯讀情境。真實途徑受阻時，每個介面結果最多補一次 Mock
+  Agent -> Lumon: 提出新的驗證途徑。真實途徑受阻時，每個介面結果最多補一次 Mock
   Lumon -> Agent: 格式可修正一次，校驗後補測並複核
 end
 Agent --> Lumon: 回報驗收結果與剩餘缺口

@@ -26,7 +26,6 @@ from lumon.auto_test.jira import JiraIssue
 from lumon.auto_test.model import (
     Case,
     CasePlan,
-    FixtureData,
     LookupData,
     MockData,
     PortalData,
@@ -280,26 +279,18 @@ async def _review_preparation(
 async def validate_follow_up(
     case: Case, plan: CasePlan, sources: Sources, settings: AutoTestSettings, redact: Redact
 ) -> None:
-    """A coverage review can extend the plan, never widen its access or retry a write."""
-    if not case.read_only or not set(case.ac_refs) <= {ac.id for ac in plan.criteria}:
-        raise PreflightError("Follow-up needs a read-only case linked to existing criteria.")
+    """Keep follow-ups within the original acceptance criteria, targets and roles."""
+    if not set(case.ac_refs) <= {ac.id for ac in plan.criteria}:
+        raise PreflightError("Link the follow-up to existing acceptance criteria.")
     if not any(_within_scope(case, original) for original in plan.cases):
         raise PreflightError("Follow-up must use existing targets and roles.")
     for original in plan.cases:
         if original.title.strip().casefold() == case.title.strip().casefold() or (
             original.steps == case.steps
-            and (
-                not original.read_only
-                or (original.checks == case.checks and original.test_data == case.test_data)
-            )
+            and original.checks == case.checks
+            and original.test_data == case.test_data
         ):
             raise PreflightError("Follow-up duplicates an existing case.")
-    if case.preparation:
-        for option in case.preparation.options:
-            if isinstance(option, FixtureData) or (
-                isinstance(option, PortalData) and option.mode == "create"
-            ):
-                raise PreflightError("Follow-up cannot create data or run a fixture.")
     _validate_checks(case)
     await _review_preparation(plan.model_copy(update={"cases": (case,)}), sources, settings, redact)
 
@@ -307,10 +298,10 @@ async def validate_follow_up(
 def _within_scope(case: Case, original: Case) -> bool:
     if not set(case.targets()) <= set(original.targets()):
         return False
-    if case.isolated_read_only_screen:
+    if case.isolated_screen:
         # An offline screen has no account. Keep it tied to the same acceptance criteria.
         return set(case.ac_refs) <= set(original.ac_refs)
-    if original.isolated_read_only_screen:
+    if original.isolated_screen:
         # A previous preview does not grant guest access to the real app.
         return False
     return (
@@ -509,5 +500,3 @@ def _validate_data_options(case: Case) -> None:
             raise PlanValidationError(
                 "A mock cannot satisfy required backend checks. Keep only real data routes."
             )
-        if isinstance(option, ScreenData) and case.read_only and (option.mutation or option.after):
-            raise PlanValidationError("Read-only previews cannot submit data.")

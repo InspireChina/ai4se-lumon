@@ -68,7 +68,6 @@ from lumon.auto_test.model import (
     CasePlan,
     CaseResult,
     Check,
-    DataOption,
     LoginAccountRef,
     MobileStatus,
     Observation,
@@ -122,29 +121,30 @@ _DRIVER_ERRORS = (
     ValueError,
     OSError,
 )
-_STEP_RULES = """Perform only the current Web step via test_screen. Use the specified role.
-Check the latest screen before acting. Verify input before submitting. Lumon checks outcomes."""
+_UI_RULES = """Handle incidental dialogs within QA scope. Restore and verify temporary
+changes even on failure. Verify uncertain submissions without repeating them."""
 
-_MOBILE_RULES = """Judge this scenario only. Report what you saw. Use failed for a clear
-mismatch and review for incomplete evidence. Never change data in a read_only case.
-Verify exact input before submission."""
+_STEP_RULES = f"""Use test_screen for the current Web step and role. Check the screen and inputs.
+{_UI_RULES}"""
 
-_STARTUP_RULES = """If stuck at launch, verify the device, app and connection. Wait and
-compare fresh observations. Report startup_stalled only if the initial splash or loading
-screen persists before any interaction, login or write. Describe observations and checks.
-Use review for uncertain evidence or a later stall. Only Lumon can restart the app."""
+_MOBILE_RULES = """Verify inputs. Report what you saw in this scenario.
+Recheck mismatches on screen. Use failed for confirmed defects and review if unsure."""
 
-_IOS_RULES = f"""{_MOBILE_RULES}
-{_STARTUP_RULES}
+_APP_RULES = f"""{_MOBILE_RULES}
+{_UI_RULES}
+If stuck at launch, verify the device, app and connection. Report startup_stalled only if
+repeated checks show loading stuck before any interaction, login or write. Describe checks.
+Use review for later stalls. Only Lumon can restart the app."""
+
+_IOS_RULES = f"""{_APP_RULES}
 Use Computer Use only in the specified QA app on {SIMULATOR_NAME}. If disconnected,
-reconnect to the same device and inspect its state. Never relaunch or replay."""
+reconnect to the same device and inspect its state without replaying actions."""
 
 _PREVIEW_RULES = f"""{_MOBILE_RULES}
 Isolated UI only. Never sign in. Use test_screen and 'Open test record' to open or reopen.
 Check return to this launcher. Report unverified behavior."""
 
-_ANDROID_RULES = f"""{_MOBILE_RULES}
-{_STARTUP_RULES}
+_ANDROID_RULES = f"""{_APP_RULES}
 Stay in the target Android app. Use test_screen for a fresh observation before deciding."""
 
 _WRONG_DATA = "Use wrong_data only with separate evidence of an invalid record before any write."
@@ -587,7 +587,7 @@ async def execute_plan(
             redactor=redactor,
             advise_build=agent.advise_build,
         )
-        builds = _CaseBuilds(runtime, planned, progress, fixture_root, len(planned.plan.cases))
+        builds = _CaseBuilds(runtime, planned, progress, fixture_root)
         await _execute_cases(builds, codex, evidence, start=0)
         if agent.thread is not None and progress.run.results:
             await _review_story(builds, agent, codex, evidence)
@@ -810,7 +810,6 @@ class _CaseBuilds:
     planned: PlannedTest
     progress: RunProgress
     fixture_root: Path | None
-    initial_cases: int
     built: set[PlatformTarget] = field(default_factory=set[PlatformTarget])
     blockers: dict[PlatformTarget, str] = field(default_factory=dict[PlatformTarget, str])
 
@@ -820,7 +819,6 @@ class _CaseBuilds:
         codex: CodexTestRunner,
         index: int,
         attempt: int,
-        repeat: DataOption | None,
         rejected: RejectedData | None,
     ) -> AsyncGenerator[PreparedCase]:
         case = self.planned.plan.cases[index]
@@ -844,9 +842,8 @@ class _CaseBuilds:
             self.fixture_root,
             kind,
             f"qa-{run.run_id.hex}-{run.results[index].case_id}-{attempt}",
-            follow_up=index >= self.initial_cases,
         )
-        async with session.prepare(case, repeat=repeat, rejected=rejected) as prepared:
+        async with session.prepare(case, rejected=rejected) as prepared:
             assert run.plan
             cases = list(run.plan.cases)
             cases[index] = prepared.case.model_copy(
@@ -966,21 +963,20 @@ async def _execute_cases(
 
 
 def _ui_verdict(
-    case: Case, current: tuple[Observation, ...], previous: set[tuple[int, str]]
+    case: Case, current: tuple[Observation, ...]
 ) -> tuple[Literal["passed", "review", "failed"], str]:
-    if previous:
-        if previous & _mismatches(case, current):
-            return "failed", "Reproduced on a fresh session. " + _observed(current)
-        return "review", "The initial mismatch did not reproduce with the same evidence."
+    if any(item.status == "failed" for item in current):
+        return "failed", _observed(current)
     if _needs_visual_review(case, current):
         return "review", f"The visual result needs QA review. {_observed(current)}".strip()
+    if any(not item.matched for item in current):
+        return "failed", _observed(current)
     return "passed", _observed(current)
 
 
 def _should_restart(prepared: PreparedCase, current: tuple[Observation, ...]) -> bool:
     return (
-        prepared.case.read_only
-        and not prepared.simulated
+        not prepared.simulated
         and len(prepared.case.targets()) == 1
         and len(current) == 1
         and current[0].platform in ("ios", "android")
@@ -998,8 +994,6 @@ async def _test_case(
     runtime, progress = builds.runtime, builds.progress
     observations: list[Observation] = []
     artifacts: list[Artifact] = []
-    previous: set[tuple[int, str]] = set()
-    repeat: DataOption | None = None
     rejected: RejectedData | None = None
     sources: list[str] = []
     fallback_reason = ""
@@ -1008,7 +1002,7 @@ async def _test_case(
     try:
         for preparation_attempt in (1, 2):
             attempt = preparation_attempt
-            async with builds.prepare(codex, index, attempt, repeat, rejected) as prepared:
+            async with builds.prepare(codex, index, attempt, rejected) as prepared:
                 case = prepared.case
                 simulated = prepared.simulated
                 fallback_reason = prepared.fallback_reason
@@ -1033,7 +1027,6 @@ async def _test_case(
                 except _WrongData as exc:
                     if (
                         attempt != 1
-                        or not case.read_only
                         or prepared.simulated
                         or not prepared.reference
                         or len(case.targets()) != 1
@@ -1051,19 +1044,7 @@ async def _test_case(
                 if prepared.simulated:
                     status, detail = "review", "Simulated data · UI only. " + _observed(current)
                     break
-                if attempt == 2 and not previous and _mismatches(case, current):
-                    status, detail = "review", "Unconfirmed mismatch. " + _observed(current)
-                    break
-                if attempt == 1 and (previous := _mismatches(case, current)):
-                    if not case.read_only:
-                        status = "review"
-                        detail = "Possible write. No replay. " + _observed(current)
-                        break
-                    # A reproduction needs the same data source, even if it goes offline.
-                    repeat = prepared.option
-                    progress.step(None)
-                    continue
-                status, detail = _ui_verdict(case, current, previous)
+                status, detail = _ui_verdict(case, current)
                 if case.capability_checks:
                     compared = await compare_capabilities(runtime, codex, case, case_id, attempt)
                     observations.extend(compared)
@@ -1351,9 +1332,7 @@ async def _explore_mobile(
         async with codex.session(
             computer_use=recording.host, workspace=runtime.sources.workspace
         ) as session:
-            recovery = ComputerUseRecovery(
-                partial(_recover_ios_window, recording), case.read_only, runtime.log
-            )
+            recovery = ComputerUseRecovery(partial(_recover_ios_window, recording), runtime.log)
             session.recovery = recovery
             reply = await session.turn(
                 prompt,
@@ -1379,7 +1358,7 @@ async def _explore_mobile(
     if (
         recovery
         and recovery.uncertain_action
-        and outcome.status in {"startup_stalled", "wrong_data", "failed"}
+        and outcome.status in {"startup_stalled", "wrong_data"}
     ):
         outcome = _MobileOutcome(
             status="review", detail=("An iOS action timed out. No replay. " + outcome.detail)[:500]
@@ -1489,7 +1468,6 @@ def _mobile_prompt(
     context = {
         "case": redact(case.title),
         "attempt": attempt,
-        "read_only": case.read_only,
         "acceptance_criteria": [
             redact(criterion.quote)
             for criterion in (run.plan.criteria if run.plan is not None else ())
@@ -1547,6 +1525,9 @@ def _login_context(
 
 async def _observe(recording: Recording, check: Check, attempt: int) -> Observation:
     matched, visible, actual = await recording.screen.observe(check)
+    # Recheck the result in place. Replaying the steps could submit the same change twice.
+    if not matched:
+        matched, visible, actual = await recording.screen.observe(check)
     return Observation(
         platform=check.platform,
         target=check.target,
@@ -1643,8 +1624,6 @@ async def _operate(
             for index, step in enumerate(case.steps[step_index:], step_index + 1)
         )
         prompt = f"Case: {case.title} ({case.path})\nPreconditions: {case.preconditions}"
-        if case.read_only:
-            prompt += "\nRead-only. Do not change business data."
         if case.test_data:
             prompt += f"\nTest data: {case.test_data}"
         if prior:
@@ -1701,20 +1680,6 @@ def _needs_visual_review(case: Case, observations: tuple[Observation, ...]) -> b
         or any(item.status == "review" for item in observations)
         or (bool(_web_checks(case)) and not _has_web_anchors(case, observations))
     )
-
-
-def _mismatches(case: Case, observations: tuple[Observation, ...]) -> set[tuple[int, str]]:
-    web_anchored = _has_web_anchors(case, observations)
-    return {
-        (
-            index,
-            " ".join(item.actual.casefold().split())
-            if item.platform in {"ios", "android"}
-            else item.actual,
-        )
-        for index, item in enumerate(observations)
-        if item.status == "failed" or (item.platform == "web" and web_anchored and not item.matched)
-    }
 
 
 def _observed(observations: tuple[Observation, ...]) -> str:

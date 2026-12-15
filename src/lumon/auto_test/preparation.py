@@ -48,7 +48,6 @@ class PreparedCase:
     source: str = ""
     simulated: bool = False
     mock: WebMock | IosPreview | None = None
-    option: DataOption | None = field(default=None, repr=False)
     reference: str = field(default="", repr=False)
     fallback_reason: str = ""
 
@@ -99,7 +98,6 @@ class DataSession:
     fixture_root: Path | None
     environment: TestEnvironment
     tag: str
-    follow_up: bool = False
 
     async def _resolve(
         self, case: Case, option: DataOption, tag: str, stack: AsyncExitStack
@@ -129,7 +127,6 @@ class DataSession:
                     self.environment,
                     requirement,
                     tag,
-                    read_only_ui=case.read_only,
                 )
             )
             source = f"portal · {option.target} · {option.mode}"
@@ -138,8 +135,6 @@ class DataSession:
                 raise PreflightError("An isolated screen needs a single matching DEV iOS target.")
             if case.requires_backend:
                 raise PreflightError("A mock cannot satisfy required backend checks.")
-            if case.read_only and (option.mutation or option.after):
-                raise PreflightError("Read-only previews cannot submit data.")
             selection = select_ios_environment(
                 self.runtime.settings, None, target_name=option.target
             )
@@ -157,23 +152,17 @@ class DataSession:
             raise PreflightError("A mock cannot satisfy required backend checks.")
         if self.runtime.redactor(reference) != reference:
             raise PreflightError("The reference contains restricted values.")
-        return PreparedCase(_bind(case, reference), source, simulated, mock, option, reference)
+        return PreparedCase(_bind(case, reference), source, simulated, mock, reference)
 
     def _recovery_creators(self, planned: tuple[DataOption, ...]) -> tuple[tuple[str, str], ...]:
-        if self.follow_up or all(_is_mock(option) for option in planned):
+        if all(_is_mock(option) for option in planned):
             return ()
         if any(isinstance(option, PortalData) and option.mode == "create" for option in planned):
             return ()
         return portal_creators(self.runtime.settings, self.environment)
 
-    async def _options(
-        self, case: Case, repeat: DataOption | None, reasons: list[str]
-    ) -> AsyncGenerator[DataOption]:
+    async def _options(self, case: Case, reasons: list[str]) -> AsyncGenerator[DataOption]:
         assert case.preparation is not None
-        if repeat is not None:
-            # A reproduction must not silently switch to another source or a mock.
-            yield repeat
-            return
         correcting = bool(reasons)
         planned = case.preparation.options
         creators = () if correcting else self._recovery_creators(planned)
@@ -202,14 +191,14 @@ class DataSession:
 
     @asynccontextmanager
     async def prepare(
-        self, case: Case, *, repeat: DataOption | None = None, rejected: RejectedData | None = None
+        self, case: Case, *, rejected: RejectedData | None = None
     ) -> AsyncGenerator[PreparedCase]:
         assert case.preparation is not None
         reasons: list[str] = []
         if rejected:
             reasons.append(f"Exclude record {rejected.reference}. {rejected.reason}")
         index = 0
-        async for option in self._options(case, repeat, reasons):
+        async for option in self._options(case, reasons):
             index += 1
             tag = f"{self.tag}-{index}"
             async with AsyncExitStack() as stack:

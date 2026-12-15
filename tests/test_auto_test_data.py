@@ -19,7 +19,7 @@ from playwright.async_api import TimeoutError as PlaywrightTimeout
 from playwright.sync_api import sync_playwright
 
 from lumon.auto_test import preparation, service
-from lumon.auto_test.capability_checks import compare_capabilities
+from lumon.auto_test.capability_checks import compare_capabilities, lookup_reference
 from lumon.auto_test.codex_runner import (
     AutoTestTool,
     CodexTestRunner,
@@ -83,7 +83,6 @@ _GOAL = "An expired QA survey for this role"
 def _case(*options: DataOption) -> Case:
     return Case(
         title="Expired survey",
-        read_only=True,
         ac_refs=("AC-1",),
         primary_platform="web",
         path="Sad",
@@ -176,6 +175,33 @@ async def _execute(
     return store.load(receipt.run_id)
 
 
+def test_old_receipts_drop_only_the_retired_case_flag(tmp_path: Path) -> None:
+    run = Receipt(
+        run_id=uuid4(),
+        workspace_id=uuid4(),
+        jira_site="",
+        issue_key="QA-1",
+        issue_title="History",
+        plan=_plan(_case(_LOOKUP), _case(_FIXTURE)),
+    )
+    assert "read_only" not in json.dumps(PlannedTest.model_json_schema())
+    store = RunStore(tmp_path)
+    store.save(run)
+    path = store.directory(run.run_id) / "run.json"
+    legacy = json.loads(path.read_text())
+    cases = legacy["plan"]["cases"]
+    cases[0]["read_only"] = True
+    cases[1]["read_only"] = False
+    path.write_text(json.dumps(legacy))
+    loaded = store.load(run.run_id)
+    assert loaded == run
+    assert "read_only" not in loaded.model_dump_json()
+    cases[0]["unexpected"] = True
+    path.write_text(json.dumps(legacy))
+    with pytest.raises(PreflightError, match="receipt"):
+        store.load(run.run_id)
+
+
 def test_unresolved_data_blocks_before_build(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -250,13 +276,13 @@ def test_lookup_requires_tool_reference_and_reuses_receipt(tmp_path: Path, confi
     asyncio.run(exercise())
     session.observed_reference.assert_called_once_with("731")
     call = session.turn.await_args
-    assert call and json.loads(call.args[0])["read_only_ui"] is True
+    assert call and "read_only_ui" not in json.loads(call.args[0])
     assert "business relationships" in call.kwargs["instructions"]
     assert "Check scoped records when authorized" in call.kwargs["instructions"]
     assert "dedicated owned test data" in call.kwargs["instructions"]
 
 
-@pytest.mark.parametrize("outcome", ["retry", "cancel", "build"])
+@pytest.mark.parametrize("outcome", ["mismatch", "cancel", "build"])
 def test_fixture_ownership_and_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
@@ -303,23 +329,23 @@ def test_fixture_ownership_and_cleanup(
             asyncio.run(operation)
     else:
         run = asyncio.run(operation)
-        assert run.results[0].status == ("failed" if outcome == "retry" else "blocked")
+        assert run.results[0].status == ("failed" if outcome == "mismatch" else "blocked")
         assert run.plan and run.plan.cases[0].test_data == "survey=731"
         assert "mock-body-only" not in run.model_dump_json()
     runner.available_mcp_servers.assert_awaited_once()
     events = _events(root)
-    assert len(events) == (4 if outcome == "retry" else 2)
+    assert len(events) == 2
     assert len(set(events)) == len(events)
     for prepare, cleanup in zip(events[::2], events[1::2], strict=True):
         assert prepare.replace("prepare ", "cleanup ") == cleanup
 
 
 @pytest.mark.parametrize(
-    ("read_only", "source", "expected"),
-    [(True, "created", "passed"), (False, "created", "blocked"), (True, "mock", "review")],
+    ("source", "expected"),
+    [("created", "passed"), ("mock", "review")],
 )
 def test_android_startup_recovery_keeps_the_same_prepared_data(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_only: bool, source: str, expected: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, expected: str
 ) -> None:
     root = _install(tmp_path, reply=source)
     settings = AutoTestSettings(
@@ -339,7 +365,6 @@ def test_android_startup_recovery_keeps_the_same_prepared_data(
             "primary_platform": "android",
             "steps": (Step(platform="android", target="App", action="Open {{fixture}}"),),
             "checks": (),
-            "read_only": read_only,
         }
     )
     stalled = Observation(
@@ -497,7 +522,7 @@ def test_browser_mock_is_per_case_and_cannot_pass_as_integration(
 
 
 @pytest.mark.parametrize("grant", [False, True])
-@pytest.mark.parametrize("route", ["planned", "recovery", "follow_up"])
+@pytest.mark.parametrize("route", ["planned", "recovery"])
 def test_portal_creation_uses_the_configured_account_and_only_removes_its_row(
     portal: tuple[str, list[str]],
     tmp_path: Path,
@@ -532,9 +557,7 @@ def test_portal_creation_uses_the_configured_account_and_only_removes_its_row(
             runtime = Runtime(
                 _settings(url, grant=grant), Sources(tmp_path, "run"), tmp_path, stack
             )
-            data = DataSession(
-                runtime, runner, None, "development", "test", follow_up=route == "follow_up"
-            )
+            data = DataSession(runtime, runner, None, "development", "test")
             case = _case(option, _MOCK)
             response = json.dumps({"options": [option.model_dump(), _MOCK.model_dump()]})
             propose = AsyncMock(return_value=response)
@@ -558,7 +581,7 @@ def test_portal_creation_uses_the_configured_account_and_only_removes_its_row(
                 modes = definitions["PortalData"]["properties"]["mode"]["enum"]
                 assert ("create" in modes) == allowed
 
-    allowed = grant and route != "follow_up"
+    allowed = grant
     tag = "test-1" if route == "planned" else "test-2"
     asyncio.run(exercise())
     if allowed:
@@ -669,14 +692,13 @@ def test_portal_agent_can_refine_a_selector_but_must_not_repeat_an_uncertain_act
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("read_only", [True, False])
-def test_story_rechecks_wrong_prerequisite_after_cleanup_only_if_safe(
-    tmp_path: Path, portal: tuple[str, list[str]], read_only: bool
+def test_story_rechecks_wrong_prerequisite_after_cleanup(
+    tmp_path: Path, portal: tuple[str, list[str]]
 ) -> None:
     root = _install(tmp_path)
     settings = _settings(portal[0])
     runner = CodexTestRunner(CodexTool(binary="fixture"))
-    case = _case(_FIXTURE).model_copy(update={"read_only": read_only})
+    case = _case(_FIXTURE)
     prompts: list[str] = []
 
     async def turn(prompt: str, tool: AutoTestTool, *args: object, **kwargs: object) -> str:
@@ -704,16 +726,13 @@ def test_story_rechecks_wrong_prerequisite_after_cleanup_only_if_safe(
     run = asyncio.run(exercise())
     assert runner.story is None
     assert len(_events(root)) == 2
-    assert len(prompts) == (4 if read_only else 2)
+    assert len(prompts) == 4
     assert run.plan and run.plan.gaps == ("AC-1 still needs a real record.",)
     result = run.results[0]
     assert "already completed" in result.detail
     assert "mock-body-only" not in run.model_dump_json()
-    if read_only:
-        assert result.status == "review" and "UI only" in result.detail
-        assert result.observations[0].attempt == 2
-    else:
-        assert result.status == "blocked" and not result.observations
+    assert result.status == "review" and "UI only" in result.detail
+    assert result.observations[0].attempt == 2
 
 
 def test_story_reconsiders_unavailable_data_without_changing_verdict(
@@ -868,8 +887,9 @@ def test_story_cli_lookup_uses_only_successful_output_from_this_turn(
                 assert prepared.source == "CLI · qa-cli"
             for _ in range(3):
                 with pytest.raises(PreflightError, match="successful CLI output"):
-                    async with data.prepare(_case(option), repeat=option):
-                        pytest.fail("Unconfirmed CLI reference")
+                    await lookup_reference(
+                        runtime, runner, option, "development", _GOAL, _case(option)
+                    )
 
     asyncio.run(exercise())
     discovery.assert_not_awaited()
@@ -930,11 +950,11 @@ def test_cli_comparison_without_mcp_requires_guidance_and_output(
             assert check.matched == (enabled and confirmed)
             assert check.target == ("CLI" if check.matched else None)
             if not enabled:
-                data = DataSession(runtime, runner, None, "development", "qa-run")
                 option = LookupData(kind="lookup", server=None, capability_id="qa-cli")
                 with pytest.raises(PreflightError, match="disabled"):
-                    async with data.prepare(_case(option), repeat=option):
-                        pytest.fail("Disabled CLI Capability")
+                    await lookup_reference(
+                        runtime, runner, option, "development", _GOAL, _case(option)
+                    )
 
     asyncio.run(exercise())
 
@@ -1100,9 +1120,11 @@ def test_final_review_reconciles_execution_notes_in_excel(
     assert "DEV CLI found no eligible record" in rows and "local.user" not in rows
 
 
+@pytest.mark.parametrize("source", [_MOCK, _FIXTURE])
 def test_review_extends_same_story_without_replaying_initial_cases(
-    tmp_path: Path, portal: tuple[str, list[str]]
+    tmp_path: Path, portal: tuple[str, list[str]], source: MockData | FixtureData
 ) -> None:
+    root = _install(tmp_path)
     settings = _settings(portal[0])
     runner = CodexTestRunner(CodexTool(binary="fixture"))
     first = _case(_MOCK)
@@ -1111,7 +1133,7 @@ def test_review_extends_same_story_without_replaying_initial_cases(
             "title": "Existing entry",
             "steps": (Step(platform="web", action="Read the existing entry {{fixture}}"),),
             "preparation": DataPreparation(
-                requirement=_GOAL, options=(_MOCK,), fallback_reason="CLI unavailable"
+                requirement=_GOAL, options=(source,), fallback_reason="CLI unavailable"
             ),
             "reference_repositories": ("app",),
         }
@@ -1133,7 +1155,8 @@ def test_review_extends_same_story_without_replaying_initial_cases(
         if "Plan one new" in prompt:
             assert "AC-1 existing entry" in prompt
             assert "ScreenData" not in str(schema) and "MockData" in str(schema)
-            assert "FixtureData" not in str(schema) and '"create"' not in json.dumps(schema)
+            assert "FixtureData" in str(schema) and '"create"' in json.dumps(schema)
+            assert "read_only" not in str(schema)
             return json.dumps({"case": extra.model_dump()})
         actions.append(prompt)
         return '{"status":"performed"}'
@@ -1147,13 +1170,21 @@ def test_review_extends_same_story_without_replaying_initial_cases(
 
     run = asyncio.run(exercise())
     assert len(actions) == len(reviews) == 2
-    assert "survey/123" in actions[0] and "existing entry 123" in actions[1]
-    assert "Read-only" in actions[1]
+    reference = "731" if source == _FIXTURE else "123"
+    assert "survey/123" in actions[0] and f"existing entry {reference}" in actions[1]
+    assert "Read-only" not in actions[1]
+    assert "Verify uncertain submissions" in actions[1]
     assert [(r.case_id, r.status) for r in run.results] == [
         ("TC-001", "review"),
-        ("TC-002", "review"),
+        ("TC-002", "failed" if source == _FIXTURE else "review"),
     ]
-    assert run.plan and all(c.test_data == "survey=123" for c in run.plan.cases)
+    assert run.plan and [c.test_data for c in run.plan.cases] == [
+        "survey=123",
+        f"survey={reference}",
+    ]
+    if source == _FIXTURE:
+        prepare, cleanup = _events(root)
+        assert prepare.replace("prepare ", "cleanup ") == cleanup
     assert "mock-body-only" not in run.model_dump_json()
     assert any("app (TC-002)" in gap for gap in run.plan.gaps)
     assert "AC-1 integration remains unverified." in run.plan.gaps
@@ -1293,16 +1324,16 @@ def test_blocked_login_can_add_independent_ios_preview_without_clearing_blocker(
         assert len(revisions) == 1
         assert "Use {{fixture}} in the steps or test data" in revisions[0]
         assert "{{fixture}}" not in run.model_dump_json()
-    assert "Do not substitute mocks" in recovery and '"read_only_ui":true' in recovery
+    assert "Do not substitute mocks" in recovery and "read_only_ui" not in recovery
     assert "one separate mock per" in review and '"targets":[["ios","App"]]' in review
     assert "ios_screen without login" in follow_up and '"AC-1":"Expired"' in follow_up
     assert "Skip it if already observed" in final and '"simulated":true' in final
 
 
 @pytest.mark.parametrize(
-    "unsafe", ["mixed", "mutation", "login", "other-app", "assertion", "guest-after-preview"]
+    "unsafe", ["mixed", "login", "other-app", "assertion", "guest-after-preview"]
 )
-def test_guest_exception_only_applies_to_read_only_offline_screens(
+def test_guest_exception_only_applies_to_isolated_offline_screens(
     tmp_path: Path,
     unsafe: str,
 ) -> None:
@@ -1314,9 +1345,6 @@ def test_guest_exception_only_applies_to_read_only_offline_screens(
         ui = ui.model_copy(
             update={"preparation": prep.model_copy(update={"options": (screen, _LOOKUP)})}
         )
-    elif unsafe == "mutation":
-        write = screen.model_copy(update={"mutation": "submit", "after": "{}"})
-        ui = ui.model_copy(update={"preparation": prep.model_copy(update={"options": (write,)})})
     elif unsafe == "login":
         ui = ui.model_copy(update={"ios_login_account": "QA-1-1-2"})
     elif unsafe == "other-app":
@@ -1335,7 +1363,7 @@ def test_guest_exception_only_applies_to_read_only_offline_screens(
 
 
 @pytest.mark.parametrize(
-    "invalid", ["write", "duplicate", "target", "criterion", "role", "fixture", "invalid", "limit"]
+    "invalid", ["duplicate", "target", "criterion", "role", "invalid", "limit"]
 )
 def test_unavailable_follow_up_retains_gap_and_original_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: str
@@ -1356,9 +1384,7 @@ def test_unavailable_follow_up_retains_gap_and_original_receipt(
             "steps": (Step(platform="web", action="Observe an alternative"),),
         }
     )
-    if invalid == "write":
-        extra = extra.model_copy(update={"read_only": False})
-    elif invalid == "duplicate":
+    if invalid == "duplicate":
         extra = extra.model_copy(update={"steps": original.steps})
     elif invalid == "target":
         extra = extra.model_copy(
@@ -1368,8 +1394,6 @@ def test_unavailable_follow_up_retains_gap_and_original_receipt(
         extra = extra.model_copy(update={"ac_refs": ("AC-99",)})
     elif invalid == "role":
         extra = extra.model_copy(update={"web_login_account": "QA-1-1-1"})
-    elif invalid == "fixture":
-        extra = _case(_FIXTURE).model_copy(update={"title": "Another fixture"})
     review = '{"gaps":[],"follow_up":"AC-1 missing path"}'
     responses = [
         review,

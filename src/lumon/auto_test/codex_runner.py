@@ -73,7 +73,6 @@ class ComputerUseRecovery:
     """One simulator attempt. Keep the story alive when its tool transport stalls."""
 
     reconnect: Callable[[], Awaitable[None]]
-    read_only: bool
     log: RunLog | None
     reconnections: int = 0
     needs_screen: bool = False
@@ -84,8 +83,6 @@ class ComputerUseRecovery:
             return None
         if self.needs_screen:
             return "Call get_app_state on the original simulator before any further action."
-        if self.uncertain_action and not self.read_only:
-            return "An action may have taken effect. Only inspect the screen. Never resubmit."
         return None
 
     def note(self, message: str) -> None:

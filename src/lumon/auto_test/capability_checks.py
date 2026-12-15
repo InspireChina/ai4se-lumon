@@ -60,7 +60,6 @@ async def lookup_reference(
             "environment": environment,
             "requirement": requirement,
             "capability": guidance,
-            "read_only_ui": case.read_only,
             "roles": {
                 "web": case.web_login_account,
                 "ios": case.ios_login_account,
@@ -70,7 +69,7 @@ async def lookup_reference(
         ensure_ascii=False,
     )
     rules = """Query read-only within the configured QA scope. Verify the selected role,
-eligibility, state and dates. For read-only UI, follow business relationships from the
+eligibility, state and dates. Follow business relationships from the
 authorized test account to the record and its history. These can prove access without a
 dedicated QA registry or ownership column. Respect any explicit project restrictions.
 Schema discovery alone cannot prove access. Check scoped records when authorized.

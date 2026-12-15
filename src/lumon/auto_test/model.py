@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 from pydantic.json_schema import SkipJsonSchema
 
 from lumon.auto_test.config import Identifier, Platform, ProfileName
@@ -116,9 +116,6 @@ class Case(Record):
     preconditions: Text
     test_data: str = Field(default="", max_length=1200)
     preparation: DataPreparation | None = None
-    read_only: bool = Field(
-        default=False, description="True only for observational UI steps safe to replay."
-    )
     web_login_account: LoginAccountRef | Literal["unavailable"] | None = None
     android_login_account: LoginAccountRef | Literal["unavailable"] | None = None
     ios_login_account: LoginAccountRef | Literal["unavailable"] | None = None
@@ -143,17 +140,14 @@ class Case(Record):
         return bool(self.backend_repositories or self.capability_checks)
 
     @property
-    def isolated_read_only_screen(self) -> bool:
-        if not self.read_only or self.requires_backend or not self.preparation:
+    def isolated_screen(self) -> bool:
+        if self.requires_backend or not self.preparation:
             return False
         if self.web_login_account or self.ios_login_account or self.android_login_account:
             return False
         options = self.preparation.options
         return bool(options) and all(
-            isinstance(option, ScreenData)
-            and not option.mutation
-            and not option.after
-            and self.targets() == (("ios", option.target),)
+            isinstance(option, ScreenData) and self.targets() == (("ios", option.target),)
             for option in options
         )
 
@@ -171,7 +165,6 @@ def case_schema(
     output: type[Record],
     platforms: Collection[Platform],
     *,
-    read_only: bool = False,
     allow_portal_create: bool = False,
 ) -> dict[str, object]:
     """Limit model choices without changing stored plans or legacy validation."""
@@ -201,12 +194,11 @@ def case_schema(
             definitions.pop("Check")
         else:
             definitions["Check"]["properties"]["platform"]["enum"] = ["web"]
-    if read_only:
+    else:
+        # Prerequisite recovery proposes alternatives without rerunning fixture scripts.
         definitions.pop("FixtureData")
         if not allow_portal_create:
             definitions["PortalData"]["properties"]["mode"]["enum"] = ["find"]
-        if case:
-            case["read_only"]["const"] = True
     preparation = definitions.get("DataPreparation", schema)
     options = preparation["properties"]["options"]["items"]
     options["anyOf"] = [
@@ -337,6 +329,22 @@ class TestRun(Record):
     workbook: Artifact | None = None
     summary: StorySummary | None = None
     jira: JiraReceipt = JiraReceipt()
+
+    @field_validator("plan", mode="before")
+    @classmethod
+    def _load_legacy_plan(cls, plan: JsonValue | CasePlan) -> object:
+        # Discard only the obsolete flag in saved JSON. New plans remain strict.
+        if not isinstance(plan, dict) or not isinstance(cases := plan.get("cases"), list):
+            return plan
+        return {
+            **plan,
+            "cases": [
+                {k: v for k, v in case.items() if k != "read_only"}
+                if isinstance(case, dict)
+                else case
+                for case in cases
+            ],
+        }
 
     @property
     def has_blockers(self) -> bool:

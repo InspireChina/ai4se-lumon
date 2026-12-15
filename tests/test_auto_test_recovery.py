@@ -47,9 +47,8 @@ async def _invoke(action: AutoTestTool, name: str) -> dict[str, str]:
     )
 
 
-@pytest.mark.parametrize("read_only", [True, False])
 def test_lost_click_reconnects_without_replaying_or_accepting_stale_evidence(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, read_only: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     image = {"content": [{"type": "image", "mimeType": "image/png", "data": "YWJj"}]}
     before = AsyncMock(side_effect=[image, TimeoutError()])
@@ -63,7 +62,7 @@ def test_lost_click_reconnects_without_replaying_or_accepting_stale_evidence(
     monkeypatch.setattr(session, "_start_thread", AsyncMock(return_value="second"))
     reconnect = AsyncMock()
     log = RunLog(tmp_path / "run.log", str)
-    recovery = ComputerUseRecovery(reconnect, read_only, log)
+    recovery = ComputerUseRecovery(reconnect, log)
     session.recovery = recovery
     login = AutoTestTool("fill_ios_login", "", {}, AsyncMock(), 8)
 
@@ -82,10 +81,8 @@ def test_lost_click_reconnects_without_replaying_or_accepting_stale_evidence(
         assert recovery.needs_screen
         assert (await _invoke(action, "get_app_state"))["type"] == "inputImage"
         assert not recovery.needs_screen and session.successful_mcp_servers
-        if read_only:
-            assert recovery.restriction("computer-use/scroll") is None
-        else:
-            assert "Never resubmit" in (await _invoke(action, "click"))["text"]
+        assert recovery.restriction("computer-use/scroll") is None
+        assert recovery.restriction("computer-use/click") is None
         return "{}"
 
     session.story = StoryAgent(tmp_path, "", Mock())
@@ -108,7 +105,7 @@ def test_repeated_hangs_stop_after_two_reconnections(
     monkeypatch.setattr(codex_runner, "CodexRpc", Mock(side_effect=helpers))
     monkeypatch.setattr(session, "_start_thread", AsyncMock(side_effect=["second", "third"]))
     reconnect = AsyncMock()
-    session.recovery = ComputerUseRecovery(reconnect, True, None)
+    session.recovery = ComputerUseRecovery(reconnect, None)
 
     async def exercise() -> None:
         tools = await session.scoped_tools()
@@ -132,7 +129,7 @@ def test_stopping_an_inflight_tool_never_reconnects(tmp_path: Path) -> None:
     session.rpc = _helper("worker", AsyncMock(side_effect=hang))
     session.thread_id = "worker"
     reconnect = AsyncMock()
-    session.recovery = ComputerUseRecovery(reconnect, True, None)
+    session.recovery = ComputerUseRecovery(reconnect, None)
 
     async def stop() -> None:
         tools = await session.scoped_tools()

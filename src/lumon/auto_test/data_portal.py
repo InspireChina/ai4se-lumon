@@ -128,8 +128,6 @@ async def portal_reference(
     kind: TestEnvironment,
     requirement: str,
     tag: str,
-    *,
-    read_only_ui: bool,
 ) -> AsyncGenerator[str]:
     create = option.mode == "create"
     build, login = await runtime.data_portal(option.target, kind, option.account, create=create)
@@ -150,7 +148,6 @@ async def portal_reference(
         prompt = json.dumps(
             {
                 "mode": option.mode,
-                "read_only_ui": read_only_ui,
                 "tag": access.tag,
                 "requirement": requirement,
                 "hints": redact_diagnostic(option.instruction, runtime.redactor),
