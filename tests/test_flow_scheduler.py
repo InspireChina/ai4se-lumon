@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import pytest
 
-import lumon.flows.scheduler as scheduler_module
+import lumon.tools.launchd as scheduler_module
 from lumon.errors import PreflightError
 from lumon.flows.catalog import FlowCatalog, FlowValidationError
 from lumon.flows.scheduler import LaunchdFlowScheduler

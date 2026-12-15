@@ -19,7 +19,8 @@ from lumon.flows.service import FlowService
 from lumon.tools.safety import sanitize_output
 from lumon.workspace.layout import WorkspaceLayout
 from lumon.workspace.manifest import load_manifest
-from lumon.workspace.settings import FlowScheduleSettings, WorkspaceSettings, WorkspaceSettingsStore
+from lumon.workspace.registry import WorkspaceRegistry
+from lumon.workspace.settings import FlowScheduleSettings, WorkspaceSettingsStore
 
 flow_app = typer.Typer(
     name="flow",
@@ -27,6 +28,31 @@ flow_app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
 )
+
+
+@flow_app.command("run")
+def run(
+    flow_id: Annotated[str, typer.Option("--flow-id")],
+    workspace: Annotated[Path, typer.Option("--workspace")] = Path("."),
+    workspace_id: Annotated[UUID | None, typer.Option("--workspace-id")] = None,
+    run_id: Annotated[str | None, typer.Option("--run-id", hidden=True)] = None,
+    lock_fd: Annotated[int | None, typer.Option("--lock-fd", hidden=True)] = None,
+    planning: Annotated[bool | None, typer.Option("--planning/--no-planning", hidden=True)] = None,
+) -> None:
+    """Run a saved Workflow independently of its schedule."""
+    try:
+        root, identity = _workspace_identity(workspace)
+        registration = WorkspaceRegistry().find(identity)
+        if workspace_id not in (None, identity) or not registration or registration.path != root:
+            raise PreflightError("The requested Workspace does not match its registration.")
+        asyncio.run(
+            FlowService().run(
+                identity, flow_id, skill_backed=planning, run_id=run_id, lock_fd=lock_fd
+            )
+        )
+    except LumonError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=exc.exit_code) from exc
 
 
 @flow_app.command("poll")
@@ -64,11 +90,11 @@ def poll(
                 state_root=service.registry.layout.root,
             )
         except FlowValidationError:
-            _remove_stale_schedule(root, selected_id, flow_id, settings)
+            _retire_schedule(root, selected_id, schedule, remove=True)
             _emit({"status": "flow_unavailable", "flow_id": flow_id}, json_output)
             return
         if not definition.enabled:
-            _disable_schedule(root, selected_id, schedule)
+            _retire_schedule(root, selected_id, schedule, remove=False)
             _emit({"status": "flow_disabled", "flow_id": flow_id}, json_output)
             return
 
@@ -108,47 +134,19 @@ def _emit(payload: dict[str, object], json_output: bool) -> None:
     typer.echo(f"Flow poll: {payload['status']}")
 
 
-def _disable_schedule(
-    workspace: Path,
-    workspace_id: UUID,
-    schedule: FlowScheduleSettings,
+def _retire_schedule(
+    workspace: Path, workspace_id: UUID, schedule: FlowScheduleSettings, *, remove: bool
 ) -> None:
-    disabled = replace(schedule, enabled=False)
-    LaunchdFlowScheduler().apply(workspace, workspace_id, disabled)
     settings_store = WorkspaceSettingsStore()
-    settings = settings_store.load(workspace_id)
-    settings_store.save(
-        replace(
-            settings,
-            flow_schedules=tuple(
-                disabled if item.flow_id == schedule.flow_id else item
-                for item in settings.flow_schedules
-            ),
+    with settings_store.locked(workspace_id):
+        current = settings_store.load(workspace_id)
+        if schedule not in current.flow_schedules:
+            return
+        disabled = replace(schedule, enabled=False)
+        LaunchdFlowScheduler().apply(workspace, workspace_id, disabled)
+        schedules = tuple(
+            disabled if item == schedule else item
+            for item in current.flow_schedules
+            if not remove or item != schedule
         )
-    )
-
-
-def _remove_stale_schedule(
-    workspace: Path,
-    workspace_id: UUID,
-    flow_id: str,
-    settings: WorkspaceSettings,
-) -> None:
-    schedule = next((item for item in settings.flow_schedules if item.flow_id == flow_id), None)
-    LaunchdFlowScheduler().apply(
-        workspace,
-        workspace_id,
-        FlowScheduleSettings(flow_id, enabled=False),
-    )
-    if schedule is None:
-        return
-    settings_store = WorkspaceSettingsStore()
-    current = settings_store.load(workspace_id)
-    settings_store.save(
-        replace(
-            current,
-            flow_schedules=tuple(
-                item for item in current.flow_schedules if item.flow_id != flow_id
-            ),
-        )
-    )
+        settings_store.save(replace(current, flow_schedules=schedules))

@@ -25,7 +25,7 @@ from lumon.auto_test.store import RunStore
 from lumon.errors import PreflightError
 from lumon.tools.jira_delivery import split_jql
 from lumon.tools.safety import sanitize_output
-from lumon.tools.twg_jira import resolve_twg_binary
+from lumon.tools.twg_jira import run_twg_jira
 
 _OBJECT_ID = re.compile(r"^[a-zA-Z0-9:/_.-]{1,240}$")
 _AUTH_ERRORS = {"AUTH_INVALID", "AUTH_REQUIRED", "AUTH_MISSING", "AUTH_EXPIRED"}
@@ -252,37 +252,19 @@ class TestJira:
         )
 
     async def _call(self, *arguments: str, timeout: float = 30) -> dict[str, object]:
-        process: asyncio.subprocess.Process | None = None
         try:
             async with asyncio.timeout(timeout):
-                executable = resolve_twg_binary(self.binary)
-                process = await asyncio.create_subprocess_exec(
-                    executable,
-                    "jira",
+                code, payload = await run_twg_jira(
+                    self.binary,
                     "workitem",
                     *arguments,
-                    "--site",
-                    self.site,
-                    "--output",
-                    "json",
-                    "--output-summary",
-                    "none",
-                    stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL,
-                    env=dict(os.environ, TWG_AGENT_DEFAULTS="1"),
+                    site=self.site,
+                    environment=dict(os.environ, TWG_AGENT_DEFAULTS="1"),
+                    max_bytes=4 * 1024 * 1024,
                 )
-                assert process.stdout is not None
-                return await _read_reply(process, process.stdout)
+                return _read_reply(code, payload)
         except (TimeoutError, ValueError, OSError) as exc:
             raise JiraError("TWG could not complete the Auto Test Jira request.") from exc
-        finally:
-            if process is not None and process.returncode is None:
-                try:
-                    process.kill()
-                except ProcessLookupError:
-                    pass
-                await process.wait()
 
 
 def eligible_query(
@@ -314,21 +296,13 @@ def allow_status_retest(jql: str, current_status: str) -> str:
     return f"{_JQL_STATUS_TOKEN.sub(widen, predicate)} {sorting}".strip()
 
 
-async def _read_reply(
-    process: asyncio.subprocess.Process, stream: asyncio.StreamReader
-) -> dict[str, object]:
-    payload = bytearray()
-    while chunk := await stream.read(65536):
-        payload.extend(chunk)
-        if len(payload) > 4 * 1024 * 1024:
-            raise JiraError("TWG returned a Jira response larger than the Auto Test limit.")
-    await process.wait()
+def _read_reply(returncode: int, payload: bytes) -> dict[str, object]:
     response = _object(json.loads(payload))
     error = _object(response.get("error"), allow_none=True)
     code = error.get("code")
     if isinstance(code, str) and code in _AUTH_ERRORS:
         raise JiraError(f"TWG Jira authentication needs attention ({code}).", rejected=True)
-    if process.returncode != 0 or response.get("ok") is False or response.get("errors"):
+    if returncode != 0 or response.get("ok") is False or response.get("errors"):
         status = error.get("status", error.get("statusCode"))
         rejected = str(status) in {"400", "401", "403", "404", "413", "415", "422", "429"}
         hint = f" (HTTP {status})" if rejected else ""
@@ -397,6 +371,8 @@ class JiraPublisher:
     async def publish(
         self, run: TestRun, *, qa_status: str, blocked_status: str, done_status: str
     ) -> TestRun:
+        if run.evidence_expired:
+            raise PreflightError("Local evidence has expired. The published result is unchanged.")
         if run.status not in {"completed", "blocked"}:
             raise PreflightError("Only a completed or blocked Auto Test run can be published.")
         if self.gateway.site != run.jira_site:

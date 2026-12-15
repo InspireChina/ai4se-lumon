@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import replace
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -88,7 +89,9 @@ def test_workflow_runner_uses_workflow_settings(
     )
     seen: list[tuple[str, str]] = []
 
-    def create_runner(config: AgentConfig) -> _Runner:
+    def create_runner(config: AgentConfig, *, codex_home: Path, ephemeral: bool) -> _Runner:
+        assert ephemeral
+        assert codex_home == store.codex_home
         seen.append((config.agent_model, config.agent_reasoning_effort))
         return runner
 
@@ -171,6 +174,7 @@ def test_failure_and_cancellation_release_the_workflow_lock(
 
 def test_manual_execution_http_contract_and_errors(
     execution: tuple[FlowService, UUID, Path, _Runner],
+    offline_codex: Path,
 ) -> None:
     service, workspace_id, _workspace, runner = execution
     dashboard = DashboardService(
@@ -184,14 +188,25 @@ def test_manual_execution_http_contract_and_errors(
     assert client.get(url).status_code == 405
     assert runner.calls == []
     response = client.post(url)
-    assert response.status_code == 200
-    assert response.json() == {"status": "completed", "flow_id": "manual-check"}
-    assert "private workflow output" not in response.text
-    with flow_lock(service.registry.layout.root, workspace_id, "manual-check"):
-        assert client.post(url).status_code == 409
-    assert len(runner.calls) == 1
-    runner.result = AgentResult(status="timed_out")
-    assert client.post(url).status_code == 400
+    assert response.status_code == 202
+    assert response.json()["status"] == "running"
+    assert runner.calls == []
+    latest = url + "s/latest"
+    assert client.get(latest).json() == response.json()
+    assert client.post(url).status_code == 409
+    offline_codex.touch()
+    for _ in range(200):
+        receipt = client.get(latest).json()
+        if receipt["status"] != "running":
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail("Workflow worker did not finish")
+    assert receipt["run_id"] == response.json()["run_id"]
+    assert receipt["status"] == "completed", receipt
+    assert receipt["output_markdown"] == "# Draft password=[REDACTED]"
+    assert receipt["finished_at"]
+    assert "hidden" not in str(receipt)
     assert client.post(f"/api/workspaces/{uuid4()}/flows/manual-check/run").status_code == 404
     assert client.post(f"/api/workspaces/{workspace_id}/flows/missing/run").status_code == 409
 
@@ -230,6 +245,10 @@ def test_planning_poll_uses_installed_skill_without_chat_history(
     )
     assert response.exit_code == 0, response.output
     assert len(runner.calls) == 1
+    saved = service.latest(workspace, workspace_id, name)
+    assert (
+        saved and saved.status == "completed" and saved.output_markdown == runner.result.final_text
+    )
     prompt = runner.calls[0][1]
     assert f"Selected Flow ID: {name}" in prompt
     assert path.read_text(encoding="utf-8") in prompt
@@ -239,3 +258,29 @@ def test_planning_poll_uses_installed_skill_without_chat_history(
     with pytest.raises(PreflightError, match="in Codex"):
         asyncio.run(service.run(workspace_id, name))
     assert len(runner.calls) == 1
+
+
+def test_workflow_failure_is_private_and_does_not_leak_credentials(
+    execution: tuple[FlowService, UUID, Path, _Runner], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, workspace_id, workspace, runner = execution
+    runner.result = AgentResult(status="failed", failure_diagnostic="test-secret password=hidden")
+    with pytest.raises(AgentRuntimeError):
+        asyncio.run(service.run(workspace_id, "manual-check"))
+    run = service.latest(workspace, workspace_id, "manual-check")
+    assert run and run.status == "failed" and run.finished_at
+    assert run.diagnostic == "[REDACTED] password=[REDACTED]"
+    path = workspace / "lumon/runs/flows/manual-check" / f"{run.run_id}.json"
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert "hidden" not in path.read_text() and "test-secret" not in path.read_text()
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise OSError("private spawn detail")
+
+    monkeypatch.setattr("lumon.tools.worker.subprocess.Popen", fail)
+    with pytest.raises(PreflightError, match="Unable to start"):
+        service.start(workspace, workspace_id, "manual-check")
+    latest = service.latest(workspace, workspace_id, "manual-check")
+    assert latest and latest.status == "failed" and latest.run_id != run.run_id
+    assert "private spawn detail" not in latest.diagnostic
+    assert path.exists()

@@ -17,7 +17,6 @@ from lumon.skills.settings import WorkspaceSkillSettings
 from lumon.tools.codex import resolve_codex_binary
 from lumon.tools.codex_rpc import CodexRpc, CodexRpcError
 from lumon.tools.github_mcp_proxy import workspace_git_environment, workspace_mcp_config
-from lumon.version import __version__
 from lumon.workspace.layout import WorkspaceLayout
 from lumon.workspace.manifest import load_manifest
 
@@ -176,12 +175,7 @@ class CodexSkillManager:
             config = workspace_mcp_config(workspace)
             environment = workspace_git_environment(workspace, self.environment)
             await rpc.start(self.binary, workspace, environment, config=config)
-            await rpc.request(
-                "initialize",
-                {"clientInfo": {"name": "lumon", "title": "Lumon", "version": __version__}},
-                timeout=15,
-            )
-            await rpc.send({"method": "initialized"})
+            await rpc.initialize(timeout=15)
             yield rpc
         except (OSError, TimeoutError, CodexRpcError) as exc:
             raise AgentRuntimeError(
@@ -192,7 +186,11 @@ class CodexSkillManager:
 
 
 async def workspace_skill_config(
-    workspace: Path, binary: str, environment: Mapping[str, str] | None
+    workspace: Path,
+    binary: str,
+    environment: Mapping[str, str] | None,
+    *,
+    state_root: Path | None = None,
 ) -> tuple[str, ...]:
     """Build process-only overrides for a registered Workspace, when needed."""
 
@@ -204,7 +202,9 @@ async def workspace_skill_config(
     except OSError as exc:
         raise PreflightError("Unable to read Workspace Skill settings.") from exc
     workspace_id = load_manifest(manifest_path).workspace_id
-    settings = WorkspaceSkillSettings()
+    if state_root is None and environment and environment.get("LUMON_HOME"):
+        state_root = Path(environment["LUMON_HOME"])
+    settings = WorkspaceSkillSettings(state_root)
     disabled = settings.load(workspace_id)
     return await CodexSkillManager(
         binary, environment=environment, settings=settings

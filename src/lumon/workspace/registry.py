@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import tomllib
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -13,6 +13,7 @@ from typing import cast
 from uuid import UUID
 
 from lumon.errors import PreflightError, WorkspaceNotFoundError
+from lumon.tools.storage import atomic_write, transaction
 from lumon.workspace.config import load_workspace_config
 from lumon.workspace.layout import WorkspaceLayout
 from lumon.workspace.manifest import load_manifest
@@ -141,58 +142,63 @@ class WorkspaceRegistry:
         canonical = path.expanduser().resolve()
         return next((item for item in self.list() if item.path == canonical), None)
 
+    def locked(self) -> AbstractContextManager[bool]:
+        return transaction(self.layout.root / "locks" / "registry.lock")
+
     def register(self, path: Path) -> WorkspaceRegistration:
         """Validate and add or refresh one Workspace without touching its files."""
 
-        layout = WorkspaceLayout.from_root(path)
-        if not layout.root.is_dir():
-            raise PreflightError(f"Workspace is not a directory: {layout.root}")
-        manifest = load_manifest(layout.manifest)
-        config = load_workspace_config(layout.workspace_config)
-        if config.name != manifest.name:
-            raise PreflightError(
-                f"Workspace name differs between manifest and configuration: {layout.root}"
-            )
-
-        existing = self.list()
-        for registration in existing:
-            if (
-                registration.path == layout.root
-                and registration.workspace_id != manifest.workspace_id
-            ):
+        with self.locked():
+            layout = WorkspaceLayout.from_root(path)
+            if not layout.root.is_dir():
+                raise PreflightError(f"Workspace is not a directory: {layout.root}")
+            manifest = load_manifest(layout.manifest)
+            config = load_workspace_config(layout.workspace_config)
+            if config.name != manifest.name:
                 raise PreflightError(
-                    f"Workspace path is already registered with another ID: {layout.root}"
+                    f"Workspace name differs between manifest and configuration: {layout.root}"
                 )
 
-        previous = next(
-            (item for item in existing if item.workspace_id == manifest.workspace_id),
-            None,
-        )
-        registration = WorkspaceRegistration(
-            workspace_id=manifest.workspace_id,
-            name=manifest.name,
-            path=layout.root,
-            registered_at=previous.registered_at if previous else _timestamp(self._now()),
-        )
-        replacements = [
-            registration if item.workspace_id == registration.workspace_id else item
-            for item in existing
-        ]
-        if previous is None:
-            replacements.append(registration)
-        self._write(replacements)
-        return registration
+            existing = self.list()
+            for registration in existing:
+                if (
+                    registration.path == layout.root
+                    and registration.workspace_id != manifest.workspace_id
+                ):
+                    raise PreflightError(
+                        f"Workspace path is already registered with another ID: {layout.root}"
+                    )
+
+            previous = next(
+                (item for item in existing if item.workspace_id == manifest.workspace_id),
+                None,
+            )
+            registration = WorkspaceRegistration(
+                workspace_id=manifest.workspace_id,
+                name=manifest.name,
+                path=layout.root,
+                registered_at=previous.registered_at if previous else _timestamp(self._now()),
+            )
+            replacements = [
+                registration if item.workspace_id == registration.workspace_id else item
+                for item in existing
+            ]
+            if previous is None:
+                replacements.append(registration)
+            self._write(replacements)
+            return registration
 
     def unregister(self, workspace_id: UUID) -> WorkspaceRegistration:
         """Remove one Workspace from the user-level registry without deleting files."""
 
-        existing = self.list()
-        removed = next((item for item in existing if item.workspace_id == workspace_id), None)
-        if removed is None:
-            raise WorkspaceNotFoundError(f"Workspace is not registered: {workspace_id}")
-        replacements = [item for item in existing if item.workspace_id != workspace_id]
-        self._write(replacements)
-        return removed
+        with self.locked():
+            existing = self.list()
+            removed = next((item for item in existing if item.workspace_id == workspace_id), None)
+            if removed is None:
+                raise WorkspaceNotFoundError(f"Workspace is not registered: {workspace_id}")
+            replacements = [item for item in existing if item.workspace_id != workspace_id]
+            self._write(replacements)
+            return removed
 
     def raw_snapshot(self) -> bytes | None:
         """Capture the exact registry bytes for a surrounding transaction."""
@@ -209,15 +215,16 @@ class WorkspaceRegistry:
     def restore_raw(self, snapshot: bytes | None) -> None:
         """Restore a previous registry snapshot after a failed transaction."""
 
-        if snapshot is None:
-            try:
-                self.layout.registry.unlink(missing_ok=True)
-            except OSError as exc:
-                raise PreflightError(
-                    f"Unable to roll back Lumon Workspace registry: {self.layout.registry}"
-                ) from exc
-            return
-        _atomic_write(self.layout.registry, snapshot, mode=0o600)
+        with self.locked():
+            if snapshot is None:
+                try:
+                    self.layout.registry.unlink(missing_ok=True)
+                except OSError as exc:
+                    raise PreflightError(
+                        f"Unable to roll back Lumon Workspace registry: {self.layout.registry}"
+                    ) from exc
+                return
+            atomic_write(self.layout.registry, snapshot, mode=0o600)
 
     def _write(self, registrations: list[WorkspaceRegistration]) -> None:
         try:
@@ -227,7 +234,7 @@ class WorkspaceRegistry:
                 f"Unable to create Lumon user state directory: {self.layout.root}"
             ) from exc
         _secure_directory(self.layout.root)
-        _atomic_write(self.layout.registry, _render(registrations).encode("utf-8"), mode=0o600)
+        atomic_write(self.layout.registry, _render(registrations).encode("utf-8"), mode=0o600)
 
 
 def _parse_registration(value: object, source: Path, index: int) -> WorkspaceRegistration:
@@ -292,24 +299,3 @@ def _secure_directory(path: Path) -> None:
         path.chmod(0o700)
     except OSError as exc:
         raise PreflightError(f"Unable to secure Lumon user directory: {path}") from exc
-
-
-def _atomic_write(path: Path, content: bytes, mode: int) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary: Path | None = None
-    try:
-        descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-        temporary = Path(temporary_name)
-        os.fchmod(descriptor, mode)
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        temporary = None
-        path.chmod(mode)
-    except OSError as exc:
-        raise PreflightError(f"Unable to write Lumon user state: {path}") from exc
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)

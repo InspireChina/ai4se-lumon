@@ -375,6 +375,16 @@ export interface PlanningWorkflow {
   schedule_expression: string;
 }
 
+export interface FlowRun {
+  run_id: string;
+  flow_id: string;
+  status: "running" | "completed" | "failed";
+  started_at: string;
+  finished_at: string | null;
+  output_markdown: string;
+  diagnostic: string;
+}
+
 export interface FlowSummary {
   flow_id: string;
   name: string;
@@ -417,6 +427,8 @@ export interface AgentObservabilitySettings {
 }
 
 export interface AgentSettings {
+  daemon_running: boolean;
+  daemon_pid: number | null;
   enabled: boolean;
   default_workspace_id: string | null;
   agent_provider: string;

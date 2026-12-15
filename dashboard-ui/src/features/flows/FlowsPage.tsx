@@ -1,10 +1,10 @@
 import { LoaderCircle, Play, Save } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { usePlanningWorkflows } from "./PlanningWorkflows";
 import { dashboardApi } from "../../app/api";
 import { useI18n } from "../../shared/i18n";
-import type { FlowDocument, FlowSummary } from "../../shared/types";
+import type { FlowDocument, FlowRun, FlowSummary } from "../../shared/types";
 import {
   MarkdownDocumentsPage,
   type MarkdownDocumentApi,
@@ -111,7 +111,7 @@ export function FlowsPage(props: FlowsPageProps): React.JSX.Element {
       getId={getFlowId}
       details={{
         label: t("resources.schedule"),
-        render: (document, markDirty, executionBlocked, headerActions) => (
+        render: (document, markDirty, executionBlocked, headerActions, resultContainer) => (
           <FlowSchedulePanel
             key={`${props.workspaceId}:${document.flow_id}:${document.enabled}:${document.schedule_enabled}:${document.schedule_expression}`}
             workspaceId={props.workspaceId}
@@ -122,6 +122,7 @@ export function FlowsPage(props: FlowsPageProps): React.JSX.Element {
             onError={props.onError}
             executionBlocked={executionBlocked}
             headerActions={headerActions}
+            resultContainer={resultContainer}
           />
         ),
       }}
@@ -138,6 +139,7 @@ interface FlowSchedulePanelProps {
   onError: (message: string) => void;
   executionBlocked: boolean;
   headerActions: HTMLElement | null;
+  resultContainer: HTMLElement | null;
 }
 
 function FlowSchedulePanel({
@@ -149,30 +151,57 @@ function FlowSchedulePanel({
   onError,
   executionBlocked,
   headerActions,
+  resultContainer,
 }: FlowSchedulePanelProps): React.JSX.Element {
-  const { t } = useI18n();
+  const { formatDate, t } = useI18n();
   const [enabled, setEnabled] = useState(selectedFlow.schedule_enabled);
   const [scheduleExpression, setScheduleExpression] = useState(selectedFlow.schedule_expression);
   const [savedEnabled, setSavedEnabled] = useState(selectedFlow.schedule_enabled);
   const [savedExpression, setSavedExpression] = useState(selectedFlow.schedule_expression);
   const [saving, setSaving] = useState(false);
-  const [running, setRunning] = useState(false);
+  const [run, setRun] = useState<FlowRun | null>(null);
+  const [starting, setStarting] = useState(false);
+  const [refreshVersion, setRefreshVersion] = useState(0);
   const runPending = useRef(false);
-
+  const running = starting || run?.status === "running";
+  const flowId = selectedFlow.flow_id;
   const changed = enabled !== savedEnabled || scheduleExpression !== savedExpression;
 
+  useEffect(() => {
+    if (starting) return;
+    let cancelled = false;
+    let timer: number | undefined;
+    async function refresh(): Promise<void> {
+      try {
+        const latest = await dashboardApi.latestFlowRun(workspaceId, flowId);
+        if (cancelled || runPending.current) return;
+        setRun(latest);
+        if (latest?.status !== "running") return;
+      } catch (reason) {
+        if (cancelled) return;
+        onError(reason instanceof Error ? reason.message : t("flows.loadFailed"));
+      }
+      timer = window.setTimeout(() => void refresh(), 3000);
+    }
+    void refresh();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [workspaceId, flowId, starting, refreshVersion, onError, t]);
+
   async function runNow(): Promise<void> {
-    if (runPending.current || executionBlocked || !selectedFlow.enabled) return;
+    if (running || runPending.current || executionBlocked || !selectedFlow.enabled) return;
     runPending.current = true;
-    setRunning(true);
+    setStarting(true);
     try {
-      await dashboardApi.runFlow(workspaceId, selectedFlow.flow_id);
-      onNotice(t("flows.runCompleted"));
+      setRun(await dashboardApi.runFlow(workspaceId, flowId));
     } catch (reason) {
       onError(reason instanceof Error ? reason.message : t("flows.runFailed"));
     } finally {
       runPending.current = false;
-      setRunning(false);
+      setStarting(false);
+      setRefreshVersion((version) => version + 1);
     }
   }
 
@@ -201,6 +230,18 @@ function FlowSchedulePanel({
 
   return (
     <section className="flow-schedule-panel" aria-label={t("flows.scheduleTitle")}>
+      {resultContainer && run && !running && createPortal(
+        <details className="flow-run-result" key={run.run_id} open>
+          <summary>
+            {t(run.status === "failed" ? "flows.runFailed" : "flows.draft")}
+            <time dateTime={run.started_at}>{formatDate(run.started_at)}</time>
+          </summary>
+          {run.diagnostic && <pre role="alert">{run.diagnostic}</pre>}
+          {run.output_markdown && <pre>{run.output_markdown}</pre>}
+          {!run.diagnostic && !run.output_markdown && <p>{t("flows.runCompleted")}</p>}
+        </details>,
+        resultContainer,
+      )}
       {headerActions && createPortal(
         <button
           className="button button-secondary"

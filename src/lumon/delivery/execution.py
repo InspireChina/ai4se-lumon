@@ -19,6 +19,7 @@ from lumon.agents.agent.runner import AgentRunner, create_agent_runner
 from lumon.agents.agent.workspace_context import WorkspaceContextBuilder
 from lumon.auto_test.diagnostics import TestRedactor
 from lumon.delivery.control import acknowledge_stop, prepare_resume, require_owned, save_checkpoint
+from lumon.delivery.discovery import Discovery, matches_jira_scope
 from lumon.delivery.model import (
     DeliveryActivity,
     DeliveryEvent,
@@ -28,7 +29,7 @@ from lumon.delivery.model import (
     DeliveryState,
 )
 from lumon.delivery.platforms import delivery_platforms, platform_context
-from lumon.delivery.scheduler import delivery_lock
+from lumon.delivery.scheduler import delivery_lock, delivery_receipt_lock, execution_lock
 from lumon.delivery.service import DeliveryService
 from lumon.delivery.store import DeliveryRunStore
 from lumon.errors import AgentRuntimeError, LumonError, PreflightError
@@ -38,12 +39,12 @@ from lumon.tools.jira_delivery import (
     JiraDeliveryTrigger,
     scope_delivery_query,
 )
+from lumon.tools.worker import start_worker
 from lumon.usage import record_usage
 from lumon.workspace.config import load_workspace_config
 from lumon.workspace.registry import UserStateLayout, WorkspaceRegistry
 from lumon.workspace.settings import AutoDeliverySettings, WorkspaceSettingsStore
 
-logger = logging.getLogger(__name__)
 _DETECTION_TIMEOUT_SECONDS = 30
 
 
@@ -53,30 +54,29 @@ async def run_poll(
     settings: AutoDeliverySettings,
     *,
     state_root: Path | None = None,
-    runner_factory: Callable[[AgentConfig], AgentRunner] = create_agent_runner,
+    runner_factory: Callable[[AgentConfig], AgentRunner] | None = None,
     resume_run: DeliveryRun | None = None,
-    on_started: Callable[[], None] | None = None,
 ) -> AgentResult:
     """Execute one poll while holding the Workspace delivery lock."""
 
     state_layout = UserStateLayout.from_root(state_root)
     service = DeliveryService(settings_store=WorkspaceSettingsStore(state_layout.root))
-    service.recover_interrupted_polls(workspace, workspace_id)
+    with delivery_receipt_lock(state_layout.root, workspace_id, wait=True):
+        service.recover_interrupted_polls(workspace, workspace_id)
     poll = DeliveryPoll(uuid4().hex, workspace_id, DeliveryPollState.RUNNING, datetime.now(UTC))
     service.run_store.save_poll(workspace, poll)
     try:
-        if resume_run is not None:
-            resume_run = prepare_resume(
-                service.run_store,
-                workspace,
-                workspace_id,
-                resume_run.run_id,
-                attempt=resume_run.attempt,
-                poll=poll,
-            )
-        service.run_store.set_control(workspace, poll.run_id, stopping=False)
-        if on_started is not None:
-            on_started()
+        with delivery_receipt_lock(state_layout.root, workspace_id, wait=True):
+            if resume_run is not None:
+                resume_run = prepare_resume(
+                    service.run_store,
+                    workspace,
+                    workspace_id,
+                    resume_run.run_id,
+                    attempt=resume_run.attempt,
+                    poll=poll,
+                )
+            service.run_store.set_control(workspace, poll.run_id, stopping=False)
         result = await _interruptible_poll(
             workspace,
             workspace_id,
@@ -87,9 +87,7 @@ async def run_poll(
             runner_factory=runner_factory,
             resume_run=resume_run,
         )
-        claimed = tuple(
-            run for run in service.run_store.list(workspace) if run.poll_id == poll.run_id
-        )
+        claimed = service.run_store.for_poll(workspace, poll.run_id)
         if any(run.state == DeliveryState.RUNNING for run in claimed):
             raise AgentRuntimeError(
                 "Agent finished without recording the Story's terminal outcome."
@@ -106,35 +104,44 @@ async def run_poll(
             raise AgentRuntimeError(
                 "Agent finished without an idle result or a claimed Story receipt. " + summary
             )
+        current_poll = service.run_store.load_poll(workspace, poll.run_id)
+        summary = redact_text(result.final_text or "")[:500]
+        if idle:
+            summary = (
+                current_poll.detail if current_poll.phase == "paging" else "No new eligible Story."
+            )
         service.run_store.save_poll(
             workspace,
             replace(
-                service.run_store.load_poll(workspace, poll.run_id),
+                current_poll,
                 state=DeliveryPollState.IDLE if idle else DeliveryPollState.COMPLETED,
                 finished_at=datetime.now(UTC),
-                detail=(
-                    "No new eligible Story." if idle else redact_text(result.final_text or "")[:500]
-                ),
+                detail=summary,
             ),
         )
+        if idle:
+            _trim_idle(service.run_store, workspace, workspace_id)
         return result
     except (KeyboardInterrupt, asyncio.CancelledError):
-        acknowledge_stop(service.run_store, workspace, poll, datetime.now(UTC))
+        with delivery_receipt_lock(state_layout.root, workspace_id, wait=True):
+            acknowledge_stop(service.run_store, workspace, poll, datetime.now(UTC))
         raise
     except Exception as exc:
         detail = redact_text(str(exc))[:500] or "Unexpected Auto Delivery failure."
-        _fail_poll(workspace, poll, service, detail)
+        with delivery_receipt_lock(state_layout.root, workspace_id, wait=True):
+            _fail_poll(workspace, poll, service, detail)
         if isinstance(exc, LumonError):
             raise
         raise AgentRuntimeError(detail) from exc
     finally:
-        for run in service.run_store.list(workspace):
-            if run.poll_id == poll.run_id:
+        with delivery_receipt_lock(state_layout.root, workspace_id, wait=True):
+            for run in service.run_store.for_poll(workspace, poll.run_id):
                 try:
                     save_checkpoint(service.run_store, workspace, run.run_id)
                 except PreflightError:
                     service.run_store.save(
-                        workspace, replace(run, worktree_snapshot=None, verification_summary=None)
+                        workspace,
+                        replace(run, worktree_snapshot=None, verification_summary=None),
                     )
                     service.run_store.record_activity(
                         workspace,
@@ -148,25 +155,30 @@ async def run_poll(
                     )
 
 
+def _trim_idle(store: DeliveryRunStore, workspace: Path, workspace_id: UUID) -> None:
+    def discard(run_id: str) -> None:
+        store.discard_idle(workspace, workspace_id, run_id, apply=True)
+
+    try:
+        with delivery_receipt_lock(store.state_root, workspace_id, wait=True):
+            store.index(workspace).expire_idle(workspace_id, discard)
+    except (OSError, PreflightError):
+        logging.getLogger(__name__).warning("Could not trim old Auto Delivery polls.")
+
+
 async def resume_delivery(
     workspace: Path,
     workspace_id: UUID,
     run_id: str,
     *,
     attempt: int,
+    lock_fd: int | None = None,
     state_root: Path | None = None,
-    on_started: Callable[[], None] | None = None,
-    runner_factory: Callable[[AgentConfig], AgentRunner] = create_agent_runner,
+    runner_factory: Callable[[AgentConfig], AgentRunner] | None = None,
 ) -> AgentResult:
     root = UserStateLayout.from_root(state_root).root
-    async with delivery_lock(root, workspace_id):
-        settings = WorkspaceSettingsStore(root).load(workspace_id).auto_delivery
-        if not settings.enabled:
-            raise PreflightError("Enable Auto Delivery before resuming a Delivery.")
-        run = DeliveryRunStore().load(workspace, run_id)
-        require_owned(run, workspace_id, attempt)
-        if run.state not in {DeliveryState.FAILED, DeliveryState.BLOCKED, DeliveryState.STOPPED}:
-            raise PreflightError("Only a failed, blocked or stopped Delivery can be resumed.")
+    async with delivery_lock(root, workspace_id, inherited=lock_fd):
+        settings, run = _resume_inputs(workspace, workspace_id, run_id, attempt, root)
         return await run_poll(
             workspace,
             workspace_id,
@@ -174,7 +186,6 @@ async def resume_delivery(
             state_root=root,
             runner_factory=runner_factory,
             resume_run=run,
-            on_started=on_started,
         )
 
 
@@ -186,7 +197,7 @@ async def _interruptible_poll(
     service: DeliveryService,
     *,
     state_root: Path,
-    runner_factory: Callable[[AgentConfig], AgentRunner],
+    runner_factory: Callable[[AgentConfig], AgentRunner] | None,
     resume_run: DeliveryRun | None,
 ) -> AgentResult:
     task = asyncio.create_task(
@@ -207,9 +218,7 @@ async def _interruptible_poll(
             await asyncio.wait({task}, timeout=0.2)
             if service.run_store.stop_requested(workspace, poll.run_id):
                 # A terminal receipt wins a stop/completion race; never overwrite it.
-                claimed = [
-                    run for run in service.run_store.list(workspace) if run.poll_id == poll.run_id
-                ]
+                claimed = service.run_store.for_poll(workspace, poll.run_id)
                 if any(run.state == DeliveryState.COMPLETED for run in claimed):
                     continue
                 raise asyncio.CancelledError("Delivery stopped by user.")
@@ -237,8 +246,8 @@ def _fail_poll(workspace: Path, poll: DeliveryPoll, service: DeliveryService, de
             detail=detail,
         ),
     )
-    for run in service.run_store.list(workspace):
-        if run.poll_id == poll.run_id and run.state == DeliveryState.RUNNING:
+    for run in service.run_store.for_poll(workspace, poll.run_id):
+        if run.state == DeliveryState.RUNNING:
             service.fail(workspace, poll.workspace_id, run, detail, phase=run.phase)
 
 
@@ -250,12 +259,12 @@ async def _execute_poll(
     service: DeliveryService,
     *,
     state_root: Path,
-    runner_factory: Callable[[AgentConfig], AgentRunner],
+    runner_factory: Callable[[AgentConfig], AgentRunner] | None,
     resume_run: DeliveryRun | None = None,
 ) -> AgentResult:
     try:
         async with asyncio.timeout(_DETECTION_TIMEOUT_SECONDS):
-            candidate, resume_run = await _select_delivery(
+            candidate, resume_run, more = await _select_delivery(
                 workspace, workspace_id, settings, poll, service, resume_run
             )
     except TimeoutError as exc:
@@ -267,6 +276,11 @@ async def _execute_poll(
         if candidate
         else "No new eligible Story; Codex was not started."
     )
+    if more and candidate is None:
+        detection_detail = "No match in this batch. Jira checks will continue on the next poll."
+        service.run_store.save_poll(
+            workspace, replace(poll, phase="paging", detail=detection_detail)
+        )
     service.run_store.record_activity(
         workspace, poll.run_id, DeliveryActivity(datetime.now(UTC), "discover", detection_detail)
     )
@@ -276,7 +290,8 @@ async def _execute_poll(
         service.notify(workspace, workspace_id, resume_run, DeliveryEvent.STARTED)
 
     state_layout = UserStateLayout.from_root(state_root)
-    config = AgentConfigStore(state_layout.root).load().for_scenario("auto-delivery")
+    config_store = AgentConfigStore(state_layout.root)
+    config = config_store.load().for_scenario("auto-delivery")
     if not config.enabled:
         raise PreflightError("The Lumon Agent is disabled.")
     registry = WorkspaceRegistry(state_layout.root)
@@ -322,13 +337,7 @@ async def _execute_poll(
     async def observe_event(event: AgentEvent) -> None:
         if event.kind == "session":
             if event.agent_session_id:
-                # Persist immediately, including sessions started before the Story is claimed.
-                service.run_store.save_session(workspace, poll.run_id, event.agent_session_id)
-                for run in service.run_store.list(workspace):
-                    if run.poll_id == poll.run_id:
-                        service.run_store.save(
-                            workspace, replace(run, agent_session_id=event.agent_session_id)
-                        )
+                _merge_session(service.run_store, workspace, poll, event.agent_session_id)
             return
         if event.kind == "progress":
             return  # Only the validated, bounded progress callback records Agent text.
@@ -349,7 +358,11 @@ async def _execute_poll(
             ),
         )
 
-    runner = runner_factory(config)
+    runner = (
+        runner_factory(config)
+        if runner_factory
+        else create_agent_runner(config, codex_home=config_store.codex_home)
+    )
     with record_usage(
         state_layout.root,
         workspace_id,
@@ -368,18 +381,19 @@ async def _execute_poll(
                 on_event=observe_event,
             )
             if result.error_code == AgentErrorCode.SESSION_UNAVAILABLE:
-                current = service.run_store.load(workspace, resume_run.run_id)
-                service.run_store.save(workspace, replace(current, agent_session_id=None))
-                service.run_store.record_activity(
-                    workspace,
-                    current.run_id,
-                    DeliveryActivity(
-                        datetime.now(UTC),
-                        current.phase,
-                        "Saved Agent session unavailable; continuing in a new session "
-                        "from the checkpoint.",
-                    ),
-                )
+                with delivery_receipt_lock(state_root, workspace_id, wait=True):
+                    current = service.run_store.load(workspace, resume_run.run_id)
+                    service.run_store.save(workspace, replace(current, agent_session_id=None))
+                    service.run_store.record_activity(
+                        workspace,
+                        current.run_id,
+                        DeliveryActivity(
+                            datetime.now(UTC),
+                            current.phase,
+                            "Saved Agent session unavailable; continuing in a new session "
+                            "from the checkpoint.",
+                        ),
+                    )
                 result = await runner.run(
                     workspace, prompt, on_progress=observe_progress, on_event=observe_event
                 )
@@ -389,18 +403,12 @@ async def _execute_poll(
             )
         usage.status = result.status
     if result.agent_session_id:
-        for run in service.run_store.list(workspace):
-            if run.poll_id == poll.run_id:
-                service.run_store.save(
-                    workspace, replace(run, agent_session_id=result.agent_session_id)
-                )
+        _merge_session(service.run_store, workspace, poll, result.agent_session_id)
     if result.status != "succeeded":
         diagnostic = safe_detail(result.failure_diagnostic or "Agent poll did not complete.")
         raise AgentRuntimeError(diagnostic)
     if any(
-        run.story_key != candidate.key
-        for run in service.run_store.list(workspace)
-        if run.poll_id == poll.run_id
+        run.story_key != candidate.key for run in service.run_store.for_poll(workspace, poll.run_id)
     ):
         raise AgentRuntimeError("Agent claimed a Story other than the selected Jira candidate.")
     return replace(result, final_text=safe_detail(result.final_text or ""))
@@ -413,49 +421,31 @@ async def _select_delivery(
     poll: DeliveryPoll,
     service: DeliveryService,
     resume_run: DeliveryRun | None,
-) -> tuple[JiraDeliveryCandidate | None, DeliveryRun | None]:
-    prior = tuple(
-        run
-        for run in service.run_store.list(workspace)
-        if run.workspace_id in (None, workspace_id) and _matches_jira_scope(run, settings)
-    )
-    if resume_run and not _matches_jira_scope(resume_run, settings):
-        raise PreflightError("This Delivery belongs to a different Jira site or project.")
-    excluded_keys = frozenset(run.story_key.upper() for run in prior)
-    trigger_jql = scope_delivery_query(settings.trigger_jql, settings.jira_project)
-    candidate = (
-        JiraDeliveryCandidate(
+) -> tuple[JiraDeliveryCandidate | None, DeliveryRun | None, bool]:
+    if resume_run:
+        if not matches_jira_scope(resume_run, settings):
+            raise PreflightError("This Delivery belongs to a different Jira site or project.")
+        candidate = JiraDeliveryCandidate(
             resume_run.story_key, resume_run.story_title, resume_run.jira_url or ""
         )
-        if resume_run
-        else await JiraDeliveryTrigger().find_candidate(
-            settings.jira_site, trigger_jql, excluded_keys=excluded_keys
-        )
-    )
-    if candidate is None:
-        for previous in prior:
-            if previous.finished_at is None:
-                continue
-            if previous.state not in {
-                DeliveryState.FAILED,
-                DeliveryState.BLOCKED,
-                DeliveryState.STOPPED,
-            }:
-                continue
-            candidate = await JiraDeliveryTrigger().reentered(
-                settings.jira_site,
-                trigger_jql,
-                previous.story_key,
-                finished_at=previous.finished_at,
-                consumed_event_id=previous.jira_reentry_id,
-                require_blocker_reply=previous.state == DeliveryState.BLOCKED,
-                blocker_comment_id=previous.blocker_comment_id,
-                attempt_started_at=previous.attempt_started_at or previous.started_at,
-            )
-            if candidate is not None:
-                current = service.settings_store.load(workspace_id).auto_delivery
-                if not settings.same_execution_policy(current):
-                    raise PreflightError("Auto Delivery settings changed; no resume was started.")
+        more = False
+    else:
+        selection = await Discovery(
+            service.run_store,
+            workspace,
+            workspace_id,
+            settings,
+            JiraDeliveryTrigger(),
+            poll.started_at,
+        ).select()
+        candidate = selection.candidate
+        more = selection.more
+        previous = selection.previous
+        if previous and candidate:
+            current = service.settings_store.load(workspace_id).auto_delivery
+            if not settings.same_execution_policy(current):
+                raise PreflightError("Auto Delivery settings changed; no resume was started.")
+            with delivery_receipt_lock(service.run_store.state_root, workspace_id, wait=True):
                 resume_run = prepare_resume(
                     service.run_store,
                     workspace,
@@ -465,7 +455,6 @@ async def _select_delivery(
                     poll=poll,
                     reentry_id=candidate.reentry_id,
                 )
-                break
     if candidate is not None:
         if settings.jira_project and not candidate.key.startswith(settings.jira_project + "-"):
             raise PreflightError(
@@ -476,16 +465,7 @@ async def _select_delivery(
             raise PreflightError(
                 "Auto Delivery settings changed during detection; Codex was not started."
             )
-    return candidate, resume_run
-
-
-def _matches_jira_scope(run: DeliveryRun, settings: AutoDeliverySettings) -> bool:
-    if not settings.jira_project:
-        return True
-    return (
-        run.story_key.startswith(settings.jira_project + "-")
-        and run.jira_url == f"https://{settings.jira_site}/browse/{run.story_key}"
-    )
+    return candidate, resume_run, more
 
 
 def _resume_prompt(run: DeliveryRun | None, blocker_reply_ids: tuple[str, ...]) -> str:
@@ -512,58 +492,45 @@ def _resume_prompt(run: DeliveryRun | None, blocker_reply_ids: tuple[str, ...]) 
     )
 
 
-class DeliveryTasks:
-    """Keep Dashboard-owned continuations alive and cancel them on server shutdown."""
+def start_resume(
+    workspace: Path, workspace_id: UUID, run_id: str, *, attempt: int, state_root: Path
+) -> None:
+    with execution_lock(state_root, workspace_id) as fd:
+        assert fd is not None
+        _resume_inputs(workspace, workspace_id, run_id, attempt, state_root)
+        start_worker(
+            "delivery",
+            workspace=workspace,
+            workspace_id=workspace_id,
+            run_id=run_id,
+            state_root=state_root,
+            lock_fd=fd,
+            options=("--attempt", str(attempt)),
+        )
 
-    def __init__(
-        self,
-        state_root: Path,
-        runner_factory: Callable[[AgentConfig], AgentRunner] = create_agent_runner,
-    ) -> None:
-        self.state_root = state_root
-        self.runner_factory = runner_factory
-        self.tasks: set[asyncio.Task[None]] = set()
 
-    async def launch(
-        self, workspace: Path, workspace_id: UUID, run_id: str, *, attempt: int
-    ) -> None:
-        ready = asyncio.get_running_loop().create_future()
+def _resume_inputs(
+    workspace: Path, workspace_id: UUID, run_id: str, attempt: int, root: Path
+) -> tuple[AutoDeliverySettings, DeliveryRun]:
+    settings = WorkspaceSettingsStore(root).load(workspace_id).auto_delivery
+    if not settings.enabled:
+        raise PreflightError("Enable Auto Delivery before resuming a Delivery.")
+    run = DeliveryRunStore(root).load(workspace, run_id)
+    require_owned(run, workspace_id, attempt)
+    if run.state not in {DeliveryState.FAILED, DeliveryState.BLOCKED, DeliveryState.STOPPED}:
+        raise PreflightError("Only a failed, blocked or stopped Delivery can be resumed.")
+    return settings, run
 
-        def started() -> None:
-            if not ready.done():
-                ready.set_result(None)
 
-        async def execute() -> None:
-            try:
-                await resume_delivery(
-                    workspace,
-                    workspace_id,
-                    run_id,
-                    attempt=attempt,
-                    state_root=self.state_root,
-                    runner_factory=self.runner_factory,
-                    on_started=started,
-                )
-            except asyncio.CancelledError:
-                if not ready.done():
-                    ready.cancel()
-            except Exception as exc:
-                # The execution boundary already saved the failure; preflight errors go to HTTP.
-                if not ready.done():
-                    ready.set_exception(exc)
-                else:
-                    logger.warning("Delivery continuation failed (%s).", type(exc).__name__)
-
-        task = asyncio.create_task(execute())
-        self.tasks.add(task)
-        task.add_done_callback(self.tasks.discard)
-        await asyncio.shield(ready)
-
-    async def close(self) -> None:
-        tasks = tuple(self.tasks)
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+def _merge_session(
+    store: DeliveryRunStore, workspace: Path, poll: DeliveryPoll, session_id: str
+) -> None:
+    with delivery_receipt_lock(store.state_root, poll.workspace_id, wait=True):
+        store.save_session(workspace, poll.run_id, session_id)
+        for receipt in store.for_poll(workspace, poll.run_id):
+            current = store.load(workspace, receipt.run_id)
+            if current.poll_id == poll.run_id and current.agent_session_id != session_id:
+                store.save(workspace, replace(current, agent_session_id=session_id))
 
 
 def _scheduled_poll_prompt(

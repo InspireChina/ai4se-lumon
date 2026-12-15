@@ -71,9 +71,9 @@ describe("Dashboard API", () => {
   });
 
   it("explicitly POSTs a manual run for the selected saved workflow", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({ ok: true, text: async () => '{"status":"completed","flow_id":"auto guard"}' });
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, text: async () => '{"status":"running","flow_id":"auto guard"}' });
     vi.stubGlobal("fetch", fetchMock);
-    await expect(dashboardApi.runFlow("workspace-1", "auto guard")).resolves.toEqual({ status: "completed", flow_id: "auto guard" });
+    await expect(dashboardApi.runFlow("workspace-1", "auto guard")).resolves.toEqual({ status: "running", flow_id: "auto guard" });
     expect(fetchMock).toHaveBeenCalledWith("/api/workspaces/workspace-1/flows/auto%20guard/run", {
       method: "POST", headers: { Accept: "application/json" },
     });

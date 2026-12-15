@@ -328,29 +328,29 @@ def add_auto_test_routes(
                     raise InvalidInputError("Select a current Jira board column for each status.")
         if check_jira:
             await service.jira(effective.jira_site).candidate(effective, frozenset())
-        if check_jira or check_columns:
+        with service.settings_store.locked(workspace_id):
             latest = service.settings_store.load(workspace_id)
-            if latest.auto_test != current.auto_test:
+            if latest.auto_test != current.auto_test or latest.jira != current.jira:
                 raise PreflightError("Auto Test settings changed. Reload before saving again.")
             current = latest
-        platform_update = None
-        before = controls(current.auto_test, workspace_id, registration.path)
-        if payload.model_fields_set.intersection({"platforms", "qa_environments"}):
-            expected = request.headers.get("If-Match")
-            if expected and expected != f'"{before.platforms_version}"':
-                raise PreflightError("Platform settings changed. Reload before saving.")
-        if "platforms" in payload.model_fields_set:
-            if any(
-                profile.repository not in before.registered_repositories
-                for profile in (payload.platforms or ())
-            ):
-                raise InvalidInputError("Select a registered Workspace repository.")
-            platform_update = service.settings_store.prepare_test_platforms_update(
-                workspace_id, payload.platforms
-            )
-        save_controls(registration.path, current, effective, platform_update)
-        response.headers["Cache-Control"] = "no-store"
-        return controls(effective, workspace_id, registration.path)
+            platform_update = None
+            before = controls(current.auto_test, workspace_id, registration.path)
+            if payload.model_fields_set.intersection({"platforms", "qa_environments"}):
+                expected = request.headers.get("If-Match")
+                if expected and expected != f'"{before.platforms_version}"':
+                    raise PreflightError("Platform settings changed. Reload before saving.")
+            if "platforms" in payload.model_fields_set:
+                if any(
+                    profile.repository not in before.registered_repositories
+                    for profile in (payload.platforms or ())
+                ):
+                    raise InvalidInputError("Select a registered Workspace repository.")
+                platform_update = service.settings_store.prepare_test_platforms_update(
+                    workspace_id, payload.platforms
+                )
+            save_controls(registration.path, current, effective, platform_update)
+            response.headers["Cache-Control"] = "no-store"
+            return controls(effective, workspace_id, registration.path)
 
     @router.get(path + "/preflight", response_model=PreflightReport)
     async def preflight(workspace_id: UUID, response: Response) -> PreflightReport:
@@ -434,7 +434,7 @@ def add_auto_test_routes(
                             )
                             for item in result.observations
                         ),
-                        artifacts=result.artifacts,
+                        artifacts=() if run.evidence_expired else result.artifacts,
                     )
                 )
         return RunDetailResponse(
@@ -607,10 +607,11 @@ def _summary(run: TestRun, stopping: bool, *, attempt_count: int = 1) -> RunSumm
         phase=run.phase,
         detail=report_text(run.detail),
         counts=counts,
-        artifacts=run.artifacts,
+        artifacts=() if run.evidence_expired else run.artifacts,
         jira=run.jira,
         stopping=stopping,
-        publishable=run.status in {"completed", "blocked"}
+        publishable=not run.evidence_expired
+        and run.status in {"completed", "blocked"}
         and not run.awaiting_legacy_clarification,
         attempt_count=attempt_count,
         current_case_id=run.current_case_id,

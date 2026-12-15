@@ -21,7 +21,6 @@ from lumon.tools.codex import (
 from lumon.tools.codex_rpc import CodexRpc, CodexRpcError
 from lumon.tools.github_mcp_proxy import workspace_git_environment, workspace_mcp_config
 from lumon.tools.steering import SteeringControl, SteeringInput, SteeringRequest
-from lumon.version import __version__
 
 
 async def execute_steerable(
@@ -101,11 +100,7 @@ class _Execution:
             )
         else:
             await self.rpc.start(self.tool.binary, self.request.workspace, environment)
-        await self.rpc.request(
-            "initialize",
-            {"clientInfo": {"name": "lumon", "title": "Lumon", "version": __version__}},
-        )
-        await self.rpc.send({"method": "initialized", "params": {}})
+        await self.rpc.initialize()
         params: dict[str, object] = {
             "cwd": str(self.request.workspace),
             "approvalPolicy": "never",

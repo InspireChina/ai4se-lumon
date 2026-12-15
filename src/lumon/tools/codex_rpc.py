@@ -13,6 +13,7 @@ from typing import cast
 
 from lumon.tools.codex import is_missing_session_error
 from lumon.tools.codex_usage import RpcUsage
+from lumon.version import __version__
 
 
 class CodexRpcError(Exception):
@@ -68,6 +69,15 @@ class CodexRpc:
         )
         self._reader = asyncio.create_task(self._read())
         self._stderr = asyncio.create_task(self._drain_stderr())
+
+    async def initialize(self, *, experimental: bool = False, timeout: float = 30) -> None:
+        params: dict[str, object] = {
+            "clientInfo": {"name": "lumon", "title": "Lumon", "version": __version__}
+        }
+        if experimental:
+            params["capabilities"] = {"experimentalApi": True}
+        await self.request("initialize", params, timeout=timeout)
+        await self.send({"method": "initialized", "params": {}})
 
     async def send(self, payload: dict[str, object]) -> None:
         process = self.process

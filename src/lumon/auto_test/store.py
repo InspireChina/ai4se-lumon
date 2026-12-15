@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import os
 import tempfile
 from collections.abc import Generator
@@ -16,6 +15,7 @@ from pydantic import BaseModel, ValidationError
 from lumon.auto_test.diagnostics import Redact, RunLog, TestRedactor
 from lumon.auto_test.model import Artifact, PollResult, TestRun
 from lumon.errors import PreflightError
+from lumon.tools.storage import atomic_write, file_lock
 
 
 class RunStore:
@@ -44,6 +44,8 @@ class RunStore:
                 raise ValueError("Auto Test run ID mismatch.")
         except (OSError, ValueError, ValidationError) as exc:
             raise PreflightError("Unable to read the Auto Test run receipt.") from exc
+        if (path.parent / "evidence.expired").is_file():
+            return run.model_copy(update={"evidence_expired": True, "has_log": False})
         return run
 
     def list(self) -> tuple[TestRun, ...]:
@@ -60,9 +62,10 @@ class RunStore:
         return tuple(sorted(runs, key=lambda run: run.started_at, reverse=True))
 
     def artifact(self, run_id: UUID, filename: str) -> tuple[Artifact, Path]:
-        artifact = next(
-            (item for item in self.load(run_id).artifacts if item.filename == filename), None
-        )
+        run = self.load(run_id)
+        if run.evidence_expired:
+            raise PreflightError("Local Auto Test evidence has expired.")
+        artifact = next((item for item in run.artifacts if item.filename == filename), None)
         directory = self.directory(run_id) / "evidence"
         path = directory / filename
         if artifact is None or path.resolve() != path or not path.is_file():
@@ -151,29 +154,14 @@ class RunStore:
 
 
 @contextmanager
-def test_worker_lock(state_root: Path) -> Generator[bool, None, None]:
-    folder = state_root / "locks"
-    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(folder / "auto-test.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "a+") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            yield False
-            return
-        yield True
+def test_worker_lock(state_root: Path, workspace_id: UUID) -> Generator[bool]:
+    path = state_root / "locks" / f"auto-test-{workspace_id}.lock"
+    with file_lock(path, wait=False) as fd:
+        yield fd is not None
 
 
 def write_record(path: Path, record: BaseModel) -> None:
     if path.resolve() != path:
         raise PreflightError("Auto Test receipt path is unsafe.")
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, temporary = tempfile.mkstemp(dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(record.model_dump_json(indent=2))
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
+    atomic_write(path, record.model_dump_json(indent=2).encode())

@@ -23,6 +23,9 @@ from lumon.agents.agent.config import (
     AgentConfigStore,
     ObservabilityConfig,
 )
+from lumon.agents.agent.daemon import pid_is_running as _pid_is_running
+from lumon.agents.agent.daemon import read_pid as _read_pid
+from lumon.agents.agent.daemon import read_runtime_pid as _read_runtime_pid
 from lumon.agents.agent.runner import agent_codex_environment, create_agent_runner
 from lumon.agents.agent.service import AgentService
 from lumon.agents.agent.session_store import resolve_database_path
@@ -495,14 +498,6 @@ def _runtime_status() -> dict[str, object]:
     }
 
 
-def _read_runtime_pid(root: Path) -> tuple[Path, int | None]:
-    for path in (root / "agent.pid", root / "mark-agent.pid"):
-        pid = _read_pid(path)
-        if pid is not None:
-            return path, pid
-    return root / "agent.pid", None
-
-
 def _runtime_status_paths(root: Path) -> tuple[Path, Path]:
     return root / "agent.status.json", root / "mark-agent.status.json"
 
@@ -515,27 +510,6 @@ def _remove_runtime_files(root: Path) -> None:
 def _remove_legacy_runtime_files(root: Path) -> None:
     for path in (root / "mark-agent.pid", root / "mark-agent.status.json"):
         path.unlink(missing_ok=True)
-
-
-def _read_pid(path: Path) -> int | None:
-    try:
-        value = path.read_text(encoding="utf-8").strip()
-        pid = int(value)
-    except (OSError, UnicodeDecodeError, ValueError):
-        return None
-    return pid if pid > 0 else None
-
-
-def _pid_is_running(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
 
 
 def _parent_is_writable(path: Path) -> bool:

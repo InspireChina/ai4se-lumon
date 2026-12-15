@@ -81,6 +81,7 @@ class _ActiveExecution:
     message: InboundMessage
     session_id: str
     context: WorkspaceContext
+    builder: WorkspaceContextBuilder
     image_directory: Path
     followups: list[asyncio.Task[None]] = field(default_factory=lambda: list[asyncio.Task[None]]())
 
@@ -99,9 +100,11 @@ class AgentService:
         now: Callable[[], datetime] | None = None,
         telemetry: AgentTelemetry | None = None,
     ) -> None:
-        self.config_store = config_store or AgentConfigStore()
-        self.registry = registry or WorkspaceRegistry()
-        self.session_store = session_store or AgentSessionStore()
+        self.config_store = config_store or AgentConfigStore(
+            registry.layout.root if registry else None
+        )
+        self.registry = registry or WorkspaceRegistry(self.config_store.layout.root)
+        self.session_store = session_store or AgentSessionStore(self.config_store.layout.root)
         self.soul_loader = soul_loader or SoulLoader()
         self.agent_runner = agent_runner
         self._owns_agent_runner = agent_runner is None
@@ -109,6 +112,8 @@ class AgentService:
         self._channel = channel
         self._now = now or (lambda: datetime.now(UTC))
         self._telemetry = telemetry
+        self._owns_telemetry = telemetry is None
+        self._turn_telemetry: dict[str, AgentTelemetry] = {}
         self._telemetry_shutdown = False
         self._config: AgentConfig | None = None
         self._context_builder: WorkspaceContextBuilder | None = None
@@ -279,27 +284,50 @@ class AgentService:
             soul_loader=self.soul_loader,
         )
         if self._telemetry is None:
-            try:
-                self._telemetry = create_agent_telemetry(config)
-            except Exception as exc:
-                logger.warning("Agent telemetry setup failed (%s).", type(exc).__name__)
-                self._telemetry = NoopAgentTelemetry()
+            self._telemetry = self._new_telemetry(config)
         if self.agent_runner is None:
             self.agent_runner = create_agent_runner(config, codex_home=self._codex_home)
         if self._channel is None:
             self._channel = AgentFeishuChannel(config)
 
+    @staticmethod
+    def _new_telemetry(config: AgentConfig) -> AgentTelemetry:
+        try:
+            return create_agent_telemetry(config)
+        except Exception as exc:
+            logger.warning("Agent telemetry setup failed (%s).", type(exc).__name__)
+            return NoopAgentTelemetry()
+
+    def _release_telemetry(self, telemetry: AgentTelemetry) -> None:
+        if any(active is telemetry for active in self._turn_telemetry.values()):
+            return
+        try:
+            telemetry.shutdown()
+        except Exception as exc:
+            logger.warning("Agent telemetry shutdown failed (%s).", type(exc).__name__)
+
     def _load_execution_runtime(self, config: AgentConfig) -> tuple[AgentConfig, AgentRunner]:
         saved_config = self.config_store.load().for_scenario("agent")
         execution_config = replace(
             config,
+            default_workspace_id=saved_config.default_workspace_id,
+            enabled=saved_config.enabled,
+            observability=saved_config.observability,
             agent_model=saved_config.agent_model,
             agent_reasoning_effort=saved_config.agent_reasoning_effort,
         )
         runner = self.agent_runner
         if runner is None or (self._owns_agent_runner and execution_config != config):
             runner = create_agent_runner(execution_config, codex_home=self._codex_home)
-        # Keep connection settings fixed, and never mutate a runner used by an active turn.
+        # Publish all references together, before the first await in this turn.
+        if execution_config != config:
+            builder = WorkspaceContextBuilder(execution_config, self.registry, self.soul_loader)
+            if self._owns_telemetry and config.observability != execution_config.observability:
+                previous = self._telemetry
+                self._telemetry = self._new_telemetry(execution_config)
+                if previous is not None and previous is not self._telemetry:
+                    self._release_telemetry(previous)
+            self._context_builder = builder
         self._config = execution_config
         self.agent_runner = runner
         return execution_config, runner
@@ -328,6 +356,10 @@ class AgentService:
             if self.session_store.is_cancellation_requested(message.event_id):
                 self.session_store.mark_event_cancelled(message.event_id)
             raise
+        finally:
+            telemetry = self._turn_telemetry.pop(message.event_id, None)
+            if telemetry is not None and telemetry is not self._telemetry:
+                self._release_telemetry(telemetry)
 
     async def _process_locked(self, message: InboundMessage, session_id: str) -> None:
         lock = self._conversation_locks.setdefault(message.conversation_key, asyncio.Lock())
@@ -366,6 +398,15 @@ class AgentService:
             workspace_path: Path | None = None
             result_return_code: int | None = None
             stage = "load_execution_settings"
+            load_error: LumonError | None = None
+            runner = self.agent_runner
+            try:
+                config, runner = self._load_execution_runtime(config)
+            except LumonError as exc:
+                load_error = exc
+            context_builder = self._context_builder
+            if self._telemetry is not None:
+                self._turn_telemetry[message.event_id] = self._telemetry
             trace = self._start_trace(
                 run_id=run_id,
                 session_id=session_id,
@@ -373,18 +414,18 @@ class AgentService:
                 sender_id=message.sender_id,
                 chat_type=message.chat_type,
                 workspace_id=workspace_id,
-                provider=(
-                    self.agent_runner.provider
-                    if self.agent_runner is not None
-                    else config.agent_provider
-                ),
+                provider=runner.provider if runner is not None else config.agent_provider,
                 model=config.agent_model,
                 reasoning_effort=config.agent_reasoning_effort,
                 input_text=message.text,
             )
             try:
-                # Snapshot after acquiring the conversation lock so queued turns also reload.
-                config, runner = self._load_execution_runtime(config)
+                if load_error is not None:
+                    raise load_error
+                if not config.enabled:
+                    raise AgentConfigError("The Lumon Agent is disabled.")
+                if runner is None or context_builder is None or self._channel is None:
+                    raise AgentRuntimeError("Agent runtime is not ready.")
                 trace.update(
                     metadata={
                         "provider": runner.provider,
@@ -406,9 +447,6 @@ class AgentService:
                         session_id=session_id,
                     )
                 )
-                context_builder = self._context_builder
-                if context_builder is None or self._channel is None:
-                    raise AgentRuntimeError("Agent runtime is not ready.")
                 stage = "resolve_workspace"
                 async with trace.span("workspace.resolve") as workspace_span:
                     context = context_builder.resolve_workspace(interactive=True)
@@ -529,6 +567,7 @@ class AgentService:
                             try:
                                 result = await self._run_with_steering(
                                     runner,
+                                    context_builder,
                                     context,
                                     message,
                                     session_id,
@@ -681,7 +720,7 @@ class AgentService:
                 trace_status = "failed"
                 error_code = _error_code(exc)
                 failure_diagnostic = _safe_error_diagnostic(stage, exc)
-                agent_name = self.agent_runner.display_name if self.agent_runner else "Agent CLI"
+                agent_name = runner.display_name if runner else "Agent CLI"
                 async with trace.span(
                     "feishu.reply",
                     metadata={"reply_type": "failure"},
@@ -701,7 +740,7 @@ class AgentService:
                 trace_status = "failed"
                 error_code = "agent_unexpected_error"
                 failure_diagnostic = _safe_error_diagnostic(stage, exc)
-                agent_name = self.agent_runner.display_name if self.agent_runner else "Agent CLI"
+                agent_name = runner.display_name if runner else "Agent CLI"
                 async with trace.span(
                     "feishu.reply",
                     metadata={"reply_type": "failure"},
@@ -767,6 +806,7 @@ class AgentService:
     async def _run_with_steering(
         self,
         runner: AgentRunner,
+        builder: WorkspaceContextBuilder,
         context: WorkspaceContext,
         message: InboundMessage,
         session_id: str,
@@ -785,7 +825,7 @@ class AgentService:
         if policy != "resume" and self.session_store.writes_paused(session_id):
             policy = "pause"
         control = SteeringControl(policy)
-        active = _ActiveExecution(control, message, session_id, context, image_directory)
+        active = _ActiveExecution(control, message, session_id, context, builder, image_directory)
         self._active_executions[message.conversation_key] = active
         # Adopt follow-ups received during context and image preparation, before run().
         for waiting in tuple(self._waiting_messages.values()):
@@ -824,8 +864,7 @@ class AgentService:
             if self.session_store.is_cancellation_requested(message.event_id):
                 self.session_store.mark_event_cancelled(message.event_id)
                 return
-            builder = self._context_builder
-            assert builder is not None
+            builder = active.builder
             policy = steering_policy(message.user_text)
             if policy == "resume" and not self.session_store.is_current_write_control(
                 active.session_id, message.event_id
@@ -1007,12 +1046,8 @@ class AgentService:
         if self._telemetry_shutdown:
             return
         self._telemetry_shutdown = True
-        if self._telemetry is None:
-            return
-        try:
-            self._telemetry.shutdown()
-        except Exception as exc:
-            logger.warning("Agent telemetry shutdown failed (%s).", type(exc).__name__)
+        if self._telemetry is not None:
+            self._release_telemetry(self._telemetry)
 
     def _task_finished(self, task: asyncio.Task[None]) -> None:
         self._tasks.discard(task)

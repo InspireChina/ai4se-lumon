@@ -25,6 +25,7 @@ const settings: WorkspaceSettings = {
   auto_delivery: { enabled: false, schedule_expression: "", jira_site: "", trigger_jql: "", publish_mode: "local", target_branch: "" },
 };
 const agent: AgentSettings = {
+  daemon_running: false, daemon_pid: null,
   enabled: true, default_workspace_id: "other", agent_provider: "codex", agent_model: "example-model", agent_reasoning_effort: "high",
   scenario_overrides: { agent: { model: "chat" }, "auto-test": { reasoning_effort: "low" }, workflow: { model: "flow" } },
   feishu_app_id: "", feishu_app_configured: false, feishu_app_secret_masked: null,

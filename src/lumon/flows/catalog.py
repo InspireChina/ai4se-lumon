@@ -20,6 +20,11 @@ class FlowValidationError(PreflightError):
     """Raised when a flow file or flow mutation is invalid."""
 
 
+def validate_flow_id(flow_id: str) -> None:
+    if not _FLOW_ID_RE.fullmatch(flow_id):
+        raise FlowValidationError("Invalid Workflow ID.")
+
+
 class FlowCatalog:
     """Read and atomically update flows below one Workspace root."""
 

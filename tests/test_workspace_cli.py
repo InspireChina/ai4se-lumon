@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
@@ -123,3 +125,28 @@ def test_workspace_remove_clears_agent_default_workspace(
     assert target.is_dir()
     assert WorkspaceRegistry(state_root).find(registration.workspace_id) is None
     assert "default Workspace cleared" in result.stdout
+
+
+def test_workspace_remove_unloads_all_schedules_including_orphan_flows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = tmp_path / "state"
+    monkeypatch.setenv("LUMON_HOME", str(state))
+    _, registration = _initialize(tmp_path, state, "remove-jobs")
+    jobs = Path.home() / "Library" / "LaunchAgents"
+    jobs.mkdir(parents=True)
+    key = registration.workspace_id
+    names = [f"{kind}.{key}" for kind in ("delivery", "scan", "test")]
+    names.extend([f"flow.{key}.one", f"flow.{key}.two"])
+    for name in names:
+        (jobs / f"com.lumon.{name}.plist").touch()
+    other = jobs / "com.lumon.flow.other.one.plist"
+    other.touch()
+    launch = Mock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr("lumon.tools.launchd.sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr("lumon.tools.launchd.subprocess.run", launch)
+    response = CliRunner().invoke(app, ["workspace", "remove", str(key), "--yes"])
+    assert response.exit_code == 0
+    assert list(jobs.iterdir()) == [other]
+    assert launch.call_count == len(names)
+    assert all(call.args[0][1] == "bootout" for call in launch.call_args_list)

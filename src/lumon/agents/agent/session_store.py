@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import closing, contextmanager
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,6 +25,7 @@ from lumon.agents.agent.model import (
 from lumon.agents.agent.prompt import render_feishu_source
 from lumon.errors import AgentRuntimeError
 from lumon.tools.safety import safe_trace_url, sanitize_output
+from lumon.tools.storage import connect_sqlite
 from lumon.workspace.registry import UserStateLayout
 
 DATABASE_FILENAME = "agent.sqlite3"
@@ -807,13 +809,15 @@ class AgentSessionStore:
                 f"Unable to initialize Agent SQLite database: {self.path}"
             ) from exc
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Generator[sqlite3.Connection]:
         try:
-            connection = sqlite3.connect(self.path, timeout=30)
+            connection = connect_sqlite(self.path)
         except sqlite3.Error as exc:
             raise AgentRuntimeError(f"Unable to open Agent SQLite database: {self.path}") from exc
         connection.row_factory = sqlite3.Row
-        return connection
+        with closing(connection), connection:
+            yield connection
 
 
 def _ensure_column(
@@ -1012,3 +1016,63 @@ def _inbound_from_row(row: sqlite3.Row) -> InboundMessage:
 
 def _timestamp(now: datetime) -> str:
     return now.astimezone(UTC).isoformat()
+
+
+def compact_sessions(state_root: Path, before: datetime, *, apply: bool) -> int:
+    """Drop replay payloads only for dormant, detached conversations.
+
+    Keep message history, the event idempotency ledger and all control state.
+    The dry run must not initialize or migrate an Agent database.
+    """
+    path = resolve_database_path(state_root)
+    if not path.is_file() or path.resolve() != path or path.stat().st_nlink != 1:
+        return 0
+    wal = path.with_name(path.name + "-wal")
+    shm = path.with_name(path.name + "-shm")
+    if wal.is_symlink() or shm.is_symlink():
+        raise AgentRuntimeError("Unsafe Agent database sidecar.")
+    try:
+        # A read-only WAL connection may create -wal and -shm files. Use a
+        # snapshot for preview when there is no active shared memory.
+        if not apply and not shm.exists():
+            connection = sqlite3.connect(path.as_uri() + "?immutable=1", uri=True)
+        else:
+            connection = connect_sqlite(path, readonly=not apply)
+        with closing(connection) as db, db:
+            if apply:
+                db.execute("BEGIN IMMEDIATE")
+            rows = db.execute(
+                """
+                SELECT s.session_id FROM sessions s
+                WHERE julianday(s.last_activity_at) < julianday(?)
+                  AND s.agent_session_id IS NULL AND s.writes_paused=0
+                  AND s.write_control_event_id IS NULL
+                  AND NOT EXISTS (
+                    SELECT 1 FROM events e WHERE e.session_id=s.session_id
+                    AND (e.status NOT IN ('succeeded','failed','timed_out','cancelled','merged')
+                         OR COALESCE(julianday(e.received_at) >= julianday(?),1)))
+                  AND NOT EXISTS (
+                    SELECT 1 FROM runs r WHERE r.session_id=s.session_id
+                    AND (r.status NOT IN ('succeeded','failed','timed_out','cancelled')
+                         OR COALESCE(julianday(r.ended_at) >= julianday(?),1)))
+                  AND (EXISTS (SELECT 1 FROM runs r WHERE r.session_id=s.session_id
+                               AND (r.prompt_text IS NOT NULL OR r.failure_diagnostic IS NOT NULL))
+                    OR EXISTS (SELECT 1 FROM events e WHERE e.session_id=s.session_id
+                               AND (e.request_text IS NOT NULL OR e.attachments IS NOT NULL)))
+            """,
+                (_timestamp(before),) * 3,
+            ).fetchall()
+            if apply:
+                db.executemany(
+                    """UPDATE runs SET prompt_text=NULL,failure_diagnostic=NULL
+                                  WHERE session_id=?""",
+                    rows,
+                )
+                db.executemany(
+                    """UPDATE events SET request_text=NULL,attachments=NULL
+                                  WHERE session_id=?""",
+                    rows,
+                )
+            return len(rows)
+    except sqlite3.Error as exc:
+        raise AgentRuntimeError("Cannot compact the Agent session database.") from exc

@@ -30,10 +30,12 @@ from lumon.auto_test.codex_runner import (
     AutoTestTool,
     CodexTestRunner,
     CodexTestSession,
+    ComputerUseRecovery,
     agent_test_runner,
 )
 from lumon.auto_test.config import (
     AUTO_TEST_TIMEOUT_SECONDS,
+    BUILD_TIMEOUT_SECONDS,
     AutoTestSettings,
     Platform,
     PlatformEnvironment,
@@ -234,7 +236,7 @@ class AutoTestService:
         settings = self.effective_settings(workspace_id)
         if not (manual or retest or pilot_issue or settings.enabled):
             return PollResult(status="disabled")
-        with test_worker_lock(self.registry.layout.root) as locked:
+        with test_worker_lock(self.registry.layout.root, workspace_id) as locked:
             if not locked:
                 return store.save_poll(
                     PollResult(status="busy", detail="An Auto Test run is active.")
@@ -358,7 +360,7 @@ class AutoTestService:
 
     async def retry_publication(self, workspace_id: UUID, run_id: UUID) -> TestRun:
         store = self.store(workspace_id)
-        with test_worker_lock(self.registry.layout.root) as locked:
+        with test_worker_lock(self.registry.layout.root, workspace_id) as locked:
             if not locked:
                 raise PreflightError(
                     "Wait for the active Auto Test worker before retrying publication."
@@ -376,7 +378,7 @@ class AutoTestService:
 
     def reset_card(self, workspace_id: UUID, run_id: UUID, attempt_ids: tuple[UUID, ...]) -> None:
         store = self.store(workspace_id)
-        with test_worker_lock(self.registry.layout.root) as locked:
+        with test_worker_lock(self.registry.layout.root, workspace_id) as locked:
             if not locked:
                 raise PreflightError("Wait for the active Auto Test worker before resetting.")
             selected = store.load(run_id)
@@ -385,7 +387,7 @@ class AutoTestService:
 
     def history(self, workspace_id: UUID) -> tuple[TestRun, ...]:
         store = self.store(workspace_id)
-        with test_worker_lock(self.registry.layout.root) as locked:
+        with test_worker_lock(self.registry.layout.root, workspace_id) as locked:
             if locked:
                 store.reconcile_interrupted()
         return store.list()
@@ -830,7 +832,7 @@ class _CaseBuilds:
 
     async def _build(self, selected: PlatformTarget) -> None:
         platform, target = selected
-        async with asyncio.timeout(2400):
+        async with asyncio.timeout(BUILD_TIMEOUT_SECONDS):
             choice, _ = _planned_target(self.runtime.settings, self.planned, platform, target)
             identity = await self.runtime.build(platform, choice=choice, target_name=target)
         self.record_build(selected, identity)
@@ -1134,34 +1136,33 @@ async def _attempt(
         paths[platform, target] = evidence / name
     files = _AttemptFiles(case_id, attempt, paths, mock)
     try:
-        async with asyncio.timeout(600):
-            web = await _web_attempt(runtime, codex, case, files, on_step)
-            observations = list(web)
-            for target in files.paths:
-                if target[0] == "web":
-                    continue
-                on_step(_mobile_step_number(case, target))
-                if runtime.log is not None:
-                    label = platform_label(*target)
-                    runtime.log.append(f"{case_id} attempt {attempt} · Explore {label}\n")
-                account = (
-                    case.android_login_account if target[0] == "android" else case.ios_login_account
-                )
-                async with files.record(runtime, target, account) as recording:
-                    assert isinstance(recording, (IosRecording, AndroidRecording))
-                    try:
-                        observation = await _explore_mobile(
-                            runtime, codex, run, case, recording, target[1], attempt, web
-                        )
-                        if observation.startup_stalled and not recording.visual_evidence:
-                            await files.capture_launch(target, recording, runtime)
-                            if recording.path.is_file():
-                                observation = observation.model_copy(
-                                    update={"recording": recording.path.name}
-                                )
-                        observations.append(observation)
-                    finally:
-                        await files.screenshot(target)
+        web = await _web_attempt(runtime, codex, case, files, on_step)
+        observations = list(web)
+        for target in files.paths:
+            if target[0] == "web":
+                continue
+            on_step(_mobile_step_number(case, target))
+            if runtime.log is not None:
+                label = platform_label(*target)
+                runtime.log.append(f"{case_id} attempt {attempt} · Explore {label}\n")
+            account = (
+                case.android_login_account if target[0] == "android" else case.ios_login_account
+            )
+            async with files.record(runtime, target, account) as recording:
+                assert isinstance(recording, (IosRecording, AndroidRecording))
+                try:
+                    observation = await _explore_mobile(
+                        runtime, codex, run, case, recording, target[1], attempt, web
+                    )
+                    if observation.startup_stalled and not recording.visual_evidence:
+                        await files.capture_launch(target, recording, runtime)
+                        if recording.path.is_file():
+                            observation = observation.model_copy(
+                                update={"recording": recording.path.name}
+                            )
+                    observations.append(observation)
+                finally:
+                    await files.screenshot(target)
     finally:
         artifacts.extend(_finalized_recordings(files.recordings, case_id, attempt))
         artifacts.extend(files.screenshots)
@@ -1255,6 +1256,7 @@ async def _explore_mobile(
 ) -> Observation:
     expected, prompt = _mobile_prompt(runtime.redactor, run, case, recording, target, web, attempt)
     platform: Platform
+    recovery: ComputerUseRecovery | None = None
     if isinstance(recording, IosRecording) and recording.preview_documents:
         platform = "ios"
         screen = await recording.scoped_screen()
@@ -1269,7 +1271,7 @@ async def _explore_mobile(
             screen.preview_tool(recording.preview_documents),
             _MobileOutcome.model_json_schema(),
             instructions=f"{_PREVIEW_RULES} {initial}",
-            timeout=600,
+            timeout=None,
             screenshot=screenshot,
         )
         confirmed = screen.actions > 0
@@ -1290,7 +1292,7 @@ async def _explore_mobile(
             tool,
             _MobileOutcome.model_json_schema(),
             instructions=_ANDROID_RULES,
-            timeout=600,
+            timeout=None,
             screenshot=await recording.capture_png(),
         )
         confirmed = recording.observations > 0
@@ -1306,14 +1308,20 @@ async def _explore_mobile(
         async with codex.session(
             computer_use=recording.host, workspace=runtime.sources.workspace
         ) as session:
+            recovery = ComputerUseRecovery(
+                partial(_recover_ios_window, recording), case.read_only, runtime.log
+            )
+            session.recovery = recovery
             reply = await session.turn(
                 prompt,
                 login_tool,
                 _MobileOutcome.model_json_schema(),
                 instructions=instructions,
-                timeout=600,
+                timeout=None,
             )
-            confirmed = COMPUTER_USE_SERVER in session.successful_mcp_servers
+            confirmed = not recovery.needs_screen and (
+                COMPUTER_USE_SERVER in session.successful_mcp_servers
+            )
     try:
         outcome = _MobileOutcome.model_validate_json(reply)
     except ValidationError:
@@ -1324,6 +1332,14 @@ async def _explore_mobile(
             detail="Codex did not confirm an Android observation."
             if platform == "android"
             else "Codex did not confirm a Simulator observation.",
+        )
+    if (
+        recovery
+        and recovery.uncertain_action
+        and outcome.status in {"startup_stalled", "wrong_data", "failed"}
+    ):
+        outcome = _MobileOutcome(
+            status="review", detail=("An iOS action timed out. No replay. " + outcome.detail)[:500]
         )
     if outcome.status == "startup_stalled" and not _before_input(recording):
         outcome = _MobileOutcome(
@@ -1355,6 +1371,20 @@ def _before_input(recording: IosRecording | AndroidRecording) -> bool:
     return not recording.login_started.is_set() and not (recording.login and recording.login.setup)
 
 
+async def _open_ios_window(recording: IosRecording) -> None:
+    host, app = await simulator_host()
+    if host is not recording.host:
+        raise PreflightError("The simulator host changed during this case.")
+    await command(host.open_command(app, recording.build.udid), label=f"Reconnect {host.names[0]}")
+
+
+async def _recover_ios_window(recording: IosRecording) -> None:
+    screen = await recording.scoped_screen()
+    await _open_ios_window(recording)
+    # Verify the original app PID on the worker's device without persisting a frame.
+    await screen.require_target()
+
+
 def ios_device_tool(recording: IosRecording) -> AutoTestTool | None:
     login = recording.login
     accounts = dict(login.accounts) if login else {}
@@ -1367,12 +1397,7 @@ def ios_device_tool(recording: IosRecording) -> AutoTestTool | None:
             if recording.host is not IosHost.DEVICE_HUB or not recording.app_pid:
                 raise PreflightError("Reconnect requires an active Device Hub.")
 
-            host, app = await simulator_host()
-            if host is not recording.host:
-                raise PreflightError("The simulator host changed during this case.")
-            await command(
-                host.open_command(app, recording.build.udid), label="Reconnect Device Hub"
-            )
+            await _open_ios_window(recording)
             return {"type": "inputText", "text": "Window requested. Inspect this device again."}
         account = accounts.get(request.account_id or "")
         if account is None:
@@ -1597,7 +1622,7 @@ async def _operate(
         tool,
         _StepOutcome.model_json_schema(),
         instructions=_STEP_RULES,
-        timeout=600,
+        timeout=None,
         screenshot=await recording.screen.screenshot(),
     )
     try:

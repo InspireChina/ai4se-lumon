@@ -9,6 +9,7 @@ import typer
 from lumon.cli.commands import (
     agent,
     auto_test,
+    cleanup,
     delivery,
     doctor,
     flow,
@@ -53,6 +54,7 @@ def callback(
 
 
 app.command("init")(init.command)
+app.command("cleanup")(cleanup.command)
 app.command("doctor")(doctor.command)
 app.command("update")(update.command)
 app.command("ui")(ui.command)

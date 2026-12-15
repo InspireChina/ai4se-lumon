@@ -1,5 +1,6 @@
 import { LoaderCircle, Save } from "lucide-react";
 import { useEffect, useState } from "react";
+import { dashboardApi } from "../../app/api";
 import { IconTile } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import type {
@@ -32,6 +33,20 @@ export function AgentSettingsPage({
   onDirtyChange,
 }: AgentSettingsPageProps): React.JSX.Element {
   const { t } = useI18n();
+  const [daemon, setDaemon] = useState<Pick<AgentSettings, "daemon_running" | "daemon_pid"> | null>(settings);
+  useEffect(() => {
+    let cancelled = false;
+    setDaemon(settings);
+    const timer = window.setInterval(async () => {
+      try {
+        const { daemon_running, daemon_pid } = await dashboardApi.getAgentSettings();
+        if (!cancelled) setDaemon({ daemon_running, daemon_pid });
+      } catch {
+        if (!cancelled) setDaemon(null);
+      }
+    }, 10000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [settings]);
   const [enabled, setEnabled] = useState(settings.enabled);
   const [defaultWorkspaceId, setDefaultWorkspaceId] = useState(settings.default_workspace_id ?? "");
   const [agentModel, setAgentModel] = useState(settings.agent_model);
@@ -136,6 +151,11 @@ export function AgentSettingsPage({
             </div>
           </div>
           <div className="settings-heading-actions">
+            <span className={`status-pill ${daemon?.daemon_running ? "status-ready" : "status-neutral"}`} role="status">
+              {daemon?.daemon_running
+                ? t("agent.daemonRunning", { pid: String(daemon.daemon_pid) })
+                : t(daemon ? "agent.daemonStopped" : "agent.daemonUnknown")}
+            </span>
             {hasAgentChanges && <span className="unsaved-label">{t("settings.unsaved")}</span>}
             <label className={`settings-toggle ${enabled ? "is-enabled" : ""}`}>
               <span>{enabled ? t("settings.enabled") : t("settings.disabled")}</span>

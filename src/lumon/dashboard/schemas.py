@@ -10,6 +10,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from lumon.delivery.model import DeliveryPollState, DeliveryState
+from lumon.flows.store import FlowRun
 from lumon.scan.model import ScanJiraResult
 from lumon.scenarios import AGENT_REASONING_EFFORT_PATTERN, ScenarioOverrides
 from lumon.tools.codex_status import CodexCliUpdateStatus
@@ -69,6 +70,9 @@ class AgentObservabilityResponse(StrictModel):
 
 class AgentSettingsResponse(StrictModel):
     """Display-safe global Agent settings."""
+
+    daemon_pid: int | None
+    daemon_running: bool
 
     enabled: bool
     default_workspace_id: UUID | None
@@ -541,11 +545,7 @@ class FlowContentRequest(StrictModel):
     content: str = Field(min_length=1)
 
 
-class FlowRunResponse(StrictModel):
-    """Confirm actual completion, without exposing the Agent's raw output."""
-
-    flow_id: str
-    status: Literal["completed"] = "completed"
+FlowRunResponse = FlowRun
 
 
 class FlowScheduleUpdate(StrictModel):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from importlib.resources import files
 from pathlib import Path
 from typing import NoReturn
@@ -10,7 +11,7 @@ from typing import NoReturn
 import pytest
 
 from lumon.errors import InvalidInputError, PreflightError
-from lumon.skills.installer import SkillInstaller
+from lumon.skills.installer import SkillInstaller, SkillInstallResult
 from lumon.workspace.config import load_workspace_config
 from lumon.workspace.doctor import Doctor
 from lumon.workspace.initializer import WorkspaceInitializer
@@ -228,3 +229,25 @@ def test_doctor_accepts_a_creatable_missing_skills_parent(tmp_path: Path) -> Non
     skills_check = next(check for check in report.checks if check.name == "global_skills")
     assert skills_check.ok
     assert skills_check.detail.startswith("will create")
+
+
+def test_initializer_rejects_stale_repository_scope_before_commit(
+    initializer: WorkspaceInitializer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "managed"
+    first = RepositorySpec("app", "https://example.com/org/app.git", "main", "github")
+    initializer.initialize(InitRequest(root, repositories=(first,)))
+    path = root / "lumon/workspace.toml"
+    original = load_workspace_config(path)
+    changed = replace(original, repositories=(replace(original.repositories[0], auto_scan=False),))
+    install = initializer.skill_installer.install
+
+    def concurrent_edit() -> SkillInstallResult:
+        changed.write(path)
+        return install()
+
+    monkeypatch.setattr(initializer.skill_installer, "install", concurrent_edit)
+    other = RepositorySpec("other", "https://example.com/org/other.git", "main", "github")
+    with pytest.raises(PreflightError, match="Repository settings changed"):
+        initializer.initialize(InitRequest(root, repositories=(other,)))
+    assert load_workspace_config(path) == changed

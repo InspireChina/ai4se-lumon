@@ -14,6 +14,7 @@ from lumon.scan.model import ScanRun
 from lumon.scan.service import ScanService
 from lumon.workspace.layout import WorkspaceLayout
 from lumon.workspace.manifest import load_manifest
+from lumon.workspace.registry import WorkspaceRegistry
 from lumon.workspace.settings import WorkspaceSettingsStore
 
 scan_app = typer.Typer(
@@ -28,6 +29,7 @@ scan_app = typer.Typer(
 def run(
     workspace: Annotated[Path, typer.Option("--workspace", dir_okay=True)] = Path("."),
     workspace_id: Annotated[str | None, typer.Option("--workspace-id")] = None,
+    lock_fd: Annotated[int | None, typer.Option("--lock-fd", hidden=True)] = None,
     run_id: Annotated[str | None, typer.Option("--run-id")] = None,
     json_output: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
@@ -38,7 +40,11 @@ def run(
         selected_id = _parse_workspace_id(workspace_id) if workspace_id else manifest_id
         if selected_id != manifest_id:
             raise PreflightError("The requested Workspace ID does not match its manifest.")
-        result = ScanService().run(selected_id, force=True, run_id=run_id)
+        if lock_fd is not None:
+            registration = WorkspaceRegistry().find(selected_id)
+            if not registration or registration.path != _root:
+                raise PreflightError("The requested Workspace does not match its registration.")
+        result = ScanService().run(selected_id, force=True, run_id=run_id, lock_fd=lock_fd)
         _emit(result, json_output)
     except LumonError as exc:
         typer.echo(f"Error: {exc}", err=True)

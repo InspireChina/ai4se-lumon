@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import json
 import logging
-import os
 import re
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
@@ -32,6 +30,8 @@ from lumon.scan.report import write_report
 from lumon.scan.store import ScanRunStore
 from lumon.tools.feishu_webhook import FeishuWebhookSender
 from lumon.tools.safety import sanitize_output
+from lumon.tools.storage import file_lock
+from lumon.tools.worker import start_worker
 from lumon.usage import record_usage
 from lumon.workspace.config import load_workspace_config
 from lumon.workspace.model import RepositoryRecord
@@ -71,7 +71,9 @@ class ScanService:
         | None = None,
     ) -> None:
         self.registry = registry or WorkspaceRegistry(state_root)
-        self.settings_store = settings_store or WorkspaceSettingsStore(state_root)
+        self.settings_store = settings_store or WorkspaceSettingsStore(
+            state_root or self.registry.layout.root
+        )
         state_layout = UserStateLayout.from_root(state_root or self.registry.layout.root)
         self.agent_config_store = agent_config_store or AgentConfigStore(state_layout.root)
         self.runner = runner
@@ -90,8 +92,8 @@ class ScanService:
         registration = self.registry.find_by_path(workspace)
         if registration is None:
             return runs
-        with _scan_lock(self.state_root, registration.workspace_id, skip_if_busy=True) as acquired:
-            if acquired:
+        with scan_lock(self.state_root, registration.workspace_id, skip_if_busy=True) as acquired:
+            if acquired is not None:
                 self._recover_interrupted_runs(workspace)
             return self.run_store.list(workspace)
 
@@ -107,13 +109,39 @@ class ScanService:
         if registration is None:
             raise PreflightError(f"Workspace is not registered: {workspace_id}")
         workspace = registration.path
-        with _scan_lock(self.state_root, workspace_id, skip_if_busy=True) as acquired:
-            if acquired:
+        with scan_lock(self.state_root, workspace_id, skip_if_busy=True) as acquired:
+            if acquired is not None:
                 self._recover_interrupted_runs(workspace)
                 raise PreflightError("No Auto Scan is currently running in this Workspace.")
             if self.run_store.load(workspace, run_id).state != ScanState.RUNNING:
                 raise PreflightError("Only an active Auto Scan can be stopped.")
             self.run_store.request_stop(workspace, run_id)
+
+    def start(self, workspace: Path, workspace_id: UUID) -> ScanRun:
+        with scan_lock(self.state_root, workspace_id) as fd:
+            assert fd is not None
+            settings = self.settings_store.load(workspace_id)
+            run = self._begin(workspace, settings, uuid4().hex)
+            try:
+                start_worker(
+                    "scan",
+                    state_root=self.state_root,
+                    workspace=workspace,
+                    workspace_id=workspace_id,
+                    run_id=run.run_id,
+                    lock_fd=fd,
+                )
+            except PreflightError as exc:
+                self._save_failed(workspace, run, str(exc))
+                raise
+            return run
+
+    def _begin(self, workspace: Path, settings: WorkspaceSettings, run_id: str) -> ScanRun:
+        self._recover_interrupted_runs(workspace)
+        run = ScanRun.start(run_id, settings.auto_scan.lookback_days)
+        self.run_store.initialize_control(workspace, run.run_id)
+        self.run_store.save(workspace, run)
+        return run
 
     def run(
         self,
@@ -121,6 +149,7 @@ class ScanService:
         *,
         force: bool = False,
         run_id: str | None = None,
+        lock_fd: int | None = None,
     ) -> ScanRun:
         """Run one scan, optionally bypassing the scheduled-enabled gate."""
 
@@ -132,13 +161,16 @@ class ScanService:
             raise PreflightError("Auto Scan is disabled for this Workspace.")
 
         workspace = registration.path
-        with _scan_lock(self.state_root, workspace_id):
-            self._recover_interrupted_runs(workspace)
-            run = ScanRun.start(run_id or uuid4().hex, settings.auto_scan.lookback_days)
-            self.run_store.initialize_control(workspace, run.run_id)
-            self.run_store.save(workspace, run)
+        with scan_lock(self.state_root, workspace_id, inherited=lock_fd):
+            if lock_fd is None:
+                run = self._begin(workspace, settings, run_id or uuid4().hex)
+            else:
+                run = self.run_store.load(workspace, run_id or "")
+                if run.state != ScanState.RUNNING:
+                    raise PreflightError("This Auto Scan is no longer active.")
             model = None
             try:
+                self._raise_if_stopping(workspace, run.run_id)
                 config = self.agent_config_store.load().for_scenario("auto-scan")
                 model = config.agent_model
                 result = self._run_locked(workspace, workspace_id, settings, run, config)
@@ -293,7 +325,9 @@ class ScanService:
                 draft_jira=settings.auto_scan.create_jira_bugs,
             ),
         )
-        runner = self.runner or create_agent_runner(context_builder.config)
+        runner = self.runner or create_agent_runner(
+            context_builder.config, codex_home=self.agent_config_store.codex_home, ephemeral=True
+        )
         with record_usage(
             self.state_root,
             context.workspace_id,
@@ -740,27 +774,15 @@ def _now() -> datetime:
 
 
 @contextmanager
-def _scan_lock(
-    state_root: Path, workspace_id: UUID, *, skip_if_busy: bool = False
-) -> Generator[bool, None, None]:
-    lock_directory = state_root / "locks"
-    lock_directory.mkdir(parents=True, exist_ok=True)
-    lock_directory.chmod(0o700)
-    lock_path = lock_directory / f"scan-{workspace_id}.lock"
-    stream = lock_path.open("a+")
-    acquired = False
-    try:
-        os.fchmod(stream.fileno(), 0o600)
-        try:
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            acquired = True
-        except BlockingIOError as exc:
-            if not skip_if_busy:
-                raise PreflightError("Another Auto Scan is already running.") from exc
-        yield acquired
-    finally:
-        try:
-            if acquired:
-                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
-        finally:
-            stream.close()
+def scan_lock(
+    state_root: Path,
+    workspace_id: UUID,
+    *,
+    skip_if_busy: bool = False,
+    inherited: int | None = None,
+) -> Generator[int | None]:
+    path = state_root / "locks" / f"scan-{workspace_id}.lock"
+    with file_lock(path, wait=False, inherited=inherited) as fd:
+        if fd is None and not skip_if_busy:
+            raise PreflightError("Another Auto Scan is already running.")
+        yield fd

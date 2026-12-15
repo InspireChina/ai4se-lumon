@@ -24,9 +24,8 @@ from lumon.workspace.repository_worktree import PreparedWorktree
 from lumon.workspace.settings import JiraSettings
 
 _PAGE_SIZE = 50
-_SCAN_LABEL = "lumon-auto-scan"
 _SPRINT_FIELD = "com.pyxis.greenhopper.jira:gh-sprint"
-_BUG_FIELDS = "summary,project,issuetype,description,labels"
+_BUG_FIELDS = "summary,project,issuetype,description"
 _ISSUE_KEY = r"^[A-Z][A-Z0-9_]{1,63}-[1-9][0-9]*$"
 _UNKNOWN = "Jira Bug creation could not be confirmed. Check Jira before retrying."
 _HEADINGS = ("問題與影響", "根因與修正方向", "證據與驗證")
@@ -86,7 +85,7 @@ class _Bug(_IssueKey):
     issuetype: _IssueType
     summary: str
     description: object
-    labels: list[str]
+    labels: list[str] = Field(default_factory=list[str])
 
 
 class _SearchResult(BaseModel):
@@ -194,7 +193,7 @@ class ScanJiraPublisher:
         ]
         if len(sprint_fields) != 1:
             raise PreflightError("Jira does not offer a Sprint field when creating a Bug.")
-        supplied = {"summary", "description", "project", "issuetype", "labels", sprint_fields[0]}
+        supplied = {"summary", "description", "project", "issuetype", sprint_fields[0]}
         if any(
             field.required and not field.hasDefaultValue and field.key not in supplied
             for field in fields
@@ -229,10 +228,8 @@ class ScanJiraPublisher:
         record: Callable[[ScanJiraResult], None],
         check_stop: Callable[[], None],
     ) -> None:
-        identity = json.dumps([finding.repository, finding.issue_id], ensure_ascii=False)
-        label = "lumon-finding-" + hashlib.sha256(identity.encode()).hexdigest()[:24]
         try:
-            existing = await self._existing(finding, label)
+            existing = await self._existing(finding)
         except PreflightError as exc:
             record(_result(finding, "failed", str(exc)))
             return
@@ -248,14 +245,14 @@ class ScanJiraPublisher:
         pending = _result(finding, "unknown", _UNKNOWN)
         record(pending)
         try:
-            key = await self._create(run, finding, destination, snapshot, label)
+            key = await self._create(run, finding, destination, snapshot)
         except PreflightError as exc:
             record(pending.model_copy(update={"detail": f"{_UNKNOWN} {exc}"}))
             return
         created = self._with_key(pending, key)
         record(created)
         try:
-            await self._verify_created(key, run, finding, destination, label)
+            await self._verify_created(key, run, finding, destination)
         except PreflightError as exc:
             record(created.model_copy(update={"status": "failed", "detail": str(exc)}))
             return
@@ -269,8 +266,10 @@ class ScanJiraPublisher:
             )
         )
 
-    async def _existing(self, finding: ScanFinding, label: str) -> str | None:
-        # Include the previous label and exact ID for Bugs created by the old workflow.
+    async def _existing(self, finding: ScanFinding) -> str | None:
+        # Search both historical label formats and the Finding ID in the description.
+        identity = json.dumps([finding.repository, finding.issue_id], ensure_ascii=False)
+        label = "lumon-finding-" + hashlib.sha256(identity.encode()).hexdigest()[:24]
         issue_id = re.sub(r"[^A-Za-z0-9_-]", " ", finding.issue_id).strip()
         legacy_label = "lumon-finding-" + re.sub(r"[^a-z0-9_-]", "-", finding.issue_id.lower())
         filters = [f'labels in ("{label}", "{legacy_label}")']
@@ -278,7 +277,14 @@ class ScanJiraPublisher:
             filters.append("text ~ " + json.dumps(f'"{issue_id}"'))
         query = f"project = {self.jira.project} AND issuetype = Bug AND ({' OR '.join(filters)})"
         reply = await self._call(
-            "workitem", "query", "--jql", query, "--fields", _BUG_FIELDS, "--limit", str(_PAGE_SIZE)
+            "workitem",
+            "query",
+            "--jql",
+            query,
+            "--fields",
+            f"{_BUG_FIELDS},labels",
+            "--limit",
+            str(_PAGE_SIZE),
         )
         issues = _validated(TypeAdapter(_SearchResult), reply.data).issues
         if len(issues) >= _PAGE_SIZE or (reply.pageInfo and reply.pageInfo.hasNextPage):
@@ -308,7 +314,6 @@ class ScanJiraPublisher:
         finding: ScanFinding,
         destination: _Destination,
         snapshot: PreparedWorktree | None,
-        label: str,
     ) -> str:
         with TemporaryDirectory(prefix="lumon-scan-jira-") as temporary:
             path = Path(temporary) / "description.md"
@@ -330,8 +335,6 @@ class ScanJiraPublisher:
                 str(path),
                 "--description-format",
                 "markdown",
-                "--labels",
-                f"{_SCAN_LABEL},{label}",
                 "--fields-json",
                 json.dumps({destination.sprint_field: destination.sprint_id}),
             )
@@ -351,14 +354,13 @@ class ScanJiraPublisher:
         return bug, rows[0]
 
     async def _verify_created(
-        self, key: str, run: ScanRun, finding: ScanFinding, destination: _Destination, label: str
+        self, key: str, run: ScanRun, finding: ScanFinding, destination: _Destination
     ) -> None:
         bug, payload = await self._get_bug(key, destination.sprint_field)
         text = _description_text(bug.description)
         headings = [text.find(heading) for heading in _HEADINGS]
         if (
             bug.summary != _summary(finding)
-            or not {_SCAN_LABEL, label}.issubset(bug.labels)
             or not _has_marker(text, "Finding ID", finding.issue_id)
             or not _has_marker(text, "Run ID", run.run_id)
             or not 0 <= headings[0] < headings[1] < headings[2]

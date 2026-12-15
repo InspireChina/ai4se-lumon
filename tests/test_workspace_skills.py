@@ -14,9 +14,13 @@ from uuid import uuid4
 
 import pytest
 
+from lumon.agents.agent.runner import agent_codex_environment
+from lumon.auto_test.codex_runner import CodexTestRunner
 from lumon.errors import AgentRuntimeError, PreflightError
 from lumon.skills.manager import CodexSkillManager, workspace_skill_config
 from lumon.skills.settings import WorkspaceSkillSettings
+from lumon.tools.codex import CodexTool
+from lumon.tools.codex_mcp import CodexMcpManager
 from lumon.tools.codex_rpc import CodexRpc, CodexRpcError
 from lumon.workspace.manifest import WorkspaceManifest
 from lumon.workspace.settings import WorkspaceSettingsStore
@@ -232,3 +236,41 @@ def test_native_codex_discovery_preserves_global_and_workspace_restrictions(
         ]
 
     asyncio.run(check())
+
+
+def test_runtime_uses_selected_profile_instead_of_desktop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = WorkspaceManifest.create("test", "1.0.0")
+    (tmp_path / "lumon").mkdir()
+    manifest.write(tmp_path / "lumon" / "manifest.json")
+    state = tmp_path / "state"
+    home = state / "codex-agent"
+    environment = agent_codex_environment(home)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "desktop"))
+    disabled = str(tmp_path / "sample" / "SKILL.md")
+    WorkspaceSkillSettings(state).set_enabled(manifest.workspace_id, disabled, False)
+
+    async def config(
+        manager: CodexSkillManager, workspace: Path, paths: frozenset[str]
+    ) -> tuple[str, ...]:
+        assert manager.settings.layout.root == state
+        return tuple(paths)
+
+    async def servers(manager: CodexMcpManager, workspace: Path) -> dict[str, dict[str, object]]:
+        assert manager.environment is not None
+        assert (
+            manager.environment["CODEX_HOME"]
+            == manager.environment["CODEX_SQLITE_HOME"]
+            == str(home)
+        )
+        return {"safe": {"command": "fake"}}
+
+    monkeypatch.setattr(CodexSkillManager, "execution_config", config)
+    monkeypatch.setattr(CodexMcpManager, "configured_servers", servers)
+    assert asyncio.run(workspace_skill_config(tmp_path, "fake", environment)) == (disabled,)
+    assert asyncio.run(workspace_skill_config(tmp_path, "fake", None, state_root=state)) == (
+        disabled,
+    )
+    runner = CodexTestRunner(CodexTool(binary="/bin/echo", environment=environment))
+    assert asyncio.run(runner.available_mcp_servers(tmp_path)) == ("safe",)

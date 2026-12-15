@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -24,7 +25,7 @@ from lumon.cli.app import main
 from lumon.dashboard.routes import create_app
 from lumon.dashboard.service import DashboardService
 from lumon.delivery.control import prepare_resume, request_stop, save_checkpoint, worktree_snapshot
-from lumon.delivery.execution import DeliveryTasks, resume_delivery, run_poll
+from lumon.delivery.execution import resume_delivery, run_poll
 from lumon.delivery.model import (
     DeliveryEvent,
     DeliveryPoll,
@@ -274,10 +275,17 @@ def test_dashboard_task_resumes_session_and_acknowledges_stop_only_after_cancell
             return AgentResult(status="succeeded", final_text="unreachable")
 
     async def exercise() -> None:
-        tasks = DeliveryTasks(
-            state, runner_factory=lambda _config: cast(AgentRunner, WaitingRunner())
+        task = asyncio.create_task(
+            resume_delivery(
+                workspace,
+                workspace_id,
+                run.run_id,
+                attempt=1,
+                state_root=state,
+                runner_factory=lambda _config: cast(AgentRunner, WaitingRunner()),
+            )
         )
-        await tasks.launch(workspace, workspace_id, run.run_id, attempt=1)
+        await asyncio.sleep(0)
         with pytest.raises(
             PreflightError,
             match="already running|already active|busy|another|lock",
@@ -302,7 +310,8 @@ def test_dashboard_task_resumes_session_and_acknowledges_stop_only_after_cancell
             service.run_store.load_poll(workspace, stopped.poll_id).state
             == DeliveryPollState.STOPPED
         )
-        await tasks.close()
+        with pytest.raises(asyncio.CancelledError):
+            await task
 
     asyncio.run(exercise())
 
@@ -483,27 +492,12 @@ def test_poll_does_not_resume_without_post_terminal_jira_reentry(
 def test_http_resume_during_history_refresh_and_stop_guards(
     lab: tuple[Path, Path, UUID, DeliveryService],
     monkeypatch: pytest.MonkeyPatch,
+    offline_codex: Path,
 ) -> None:
     state, workspace, workspace_id, service = lab
     run = blocked(workspace, workspace_id, service)
     dashboard = DashboardService(state_root=state)
 
-    class WaitingRunner:
-        async def run(
-            self,
-            root: Path,
-            prompt: str,
-            *,
-            on_progress: ProgressCallback | None = None,
-            on_event: AgentEventCallback | None = None,
-        ) -> AgentResult:
-            await asyncio.Event().wait()
-            return AgentResult(status="succeeded", final_text="never")
-
-    def factory(_config: AgentConfig) -> AgentRunner:
-        return cast(AgentRunner, WaitingRunner())
-
-    dashboard.delivery_tasks.runner_factory = factory
     history_endpoint = f"/api/workspaces/{workspace_id}/deliveries"
     prefix = f"{history_endpoint}/{run.run_id}"
     history_reading = Event()
@@ -532,15 +526,25 @@ def test_http_resume_during_history_refresh_and_stop_guards(
         busy = client.post(prefix + "/resume", json={"attempt": 2})
         assert busy.status_code == 409
         assert "Another Auto Delivery poll is already running" in busy.text
+        for _ in range(200):
+            if service.run_store.load(workspace, run.run_id).attempt == 2:
+                break
+            time.sleep(0.05)
         assert client.post(prefix + "/stop", json={"attempt": 1}).status_code == 409
         history = client.get(history_endpoint).json()
         assert history["runs"][0]["attempt"] == 2 and history["runs"][0]["stopping"] is False
-        assert client.post(prefix + "/stop", json={"attempt": 2}).status_code == 202
-        foreign = client.post(
+    # Restart the HTTP service. The original worker must still own the running attempt.
+    with TestClient(create_app(DashboardService(state_root=state))) as restarted:
+        assert restarted.get(history_endpoint).json()["runs"][0]["state"] == "running"
+        assert restarted.post(prefix + "/stop", json={"attempt": 2}).status_code == 202
+        foreign = restarted.post(
             f"/api/workspaces/{uuid4()}/deliveries/{run.run_id}/stop", json={"attempt": 2}
         )
         assert foreign.status_code == 404
-    # Lifespan shutdown also awaits owned tasks; the badge cannot remain Running.
+    for _ in range(200):
+        if service.run_store.load(workspace, run.run_id).state == DeliveryState.STOPPED:
+            break
+        time.sleep(0.05)
     assert service.run_store.load(workspace, run.run_id).state == DeliveryState.STOPPED
 
 

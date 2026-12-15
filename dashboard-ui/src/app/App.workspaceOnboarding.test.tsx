@@ -16,6 +16,7 @@ vi.mock("../features/flows/FlowsPage", () => ({
 const existing: WorkspaceListItem = { workspace_id: "existing", name: "Existing project", path: "/existing", registered_at: "2026-10-30", health: "ready", detail: "" };
 const added: WorkspaceListItem = { ...existing, workspace_id: "new", name: "New project", path: "/new" };
 const agent: AgentSettings = {
+  daemon_running: false, daemon_pid: null,
   enabled: true, default_workspace_id: "existing", agent_provider: "codex", agent_model: "test", agent_reasoning_effort: "high",
   feishu_app_id: "", feishu_app_configured: false, feishu_app_secret_masked: null,
   observability: { enabled: false, provider: "langfuse", base_url: "", sample_rate: 1, public_key_configured: false, secret_key_configured: false, public_key_masked: null, secret_key_masked: null },

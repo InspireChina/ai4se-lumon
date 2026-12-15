@@ -12,7 +12,12 @@ from typing import Literal
 
 from pydantic import Field, Json, ValidationError
 
-from lumon.auto_test.codex_runner import AutoTestTool, CodexTestRunner, CodexTestSession
+from lumon.auto_test.codex_runner import (
+    AutoTestTool,
+    CodexTestRunner,
+    CodexTestSession,
+    ComputerUseRecovery,
+)
 from lumon.auto_test.config import Platform
 from lumon.auto_test.diagnostics import TestRedactor, redact_diagnostic, report_text
 from lumon.auto_test.model import (
@@ -90,7 +95,9 @@ class CoverageReview:
     summary: StorySummary | None = None
 
 
-def _actions(tools: tuple[AutoTestTool, ...]) -> AutoTestTool:
+def _actions(
+    tools: tuple[AutoTestTool, ...], recovery: ComputerUseRecovery | None = None
+) -> AutoTestTool:
     allowed = {tool.name: tool for tool in tools}
     calls: dict[str, int] = {}
 
@@ -102,6 +109,8 @@ def _actions(tools: tuple[AutoTestTool, ...]) -> AutoTestTool:
         tool = allowed.get(request.tool)
         if tool is None:
             return {"type": "inputText", "text": "Use only tools listed for this turn."}
+        if recovery and (reason := recovery.restriction(tool.name)):
+            return {"type": "inputText", "text": reason}
         count = calls.get(tool.name, 0)
         if tool.max_calls is not None and count >= tool.max_calls:
             raise PreflightError("Codex exceeded the Auto Test tool call limit.")
@@ -133,7 +142,7 @@ class StoryAgent:
         tool: AutoTestTool | None,
         schema: dict[str, object],
         instructions: str,
-        timeout: float,
+        timeout: float | None,
         screenshot: bytes | None,
     ) -> str:
         if self.thread is None:
@@ -161,7 +170,7 @@ class StoryAgent:
         task = f"{instructions}\nCurrent qa_action tools (JSON)\n{specs}\n{prompt}"
         reply = await self.thread.turn(
             task,
-            _actions(tools),
+            _actions(tools, scope.recovery),
             schema,
             instructions=self.instructions,
             timeout=timeout,

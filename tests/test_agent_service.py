@@ -2096,3 +2096,63 @@ def test_unselected_planning_output_stays_inline_and_empty_markers_fail(
             ("succeeded", None),
             ("failed", None),
         ]
+
+
+def test_reload_workspace_disable_and_replace_telemetry_between_overlapping_turns(
+    reload_runtime: ReloadRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = reload_runtime
+    registry = runtime.service.registry
+    second = tmp_path / "other"
+    WorkspaceInitializer(
+        registry=registry, skill_installer=SkillInstaller(tmp_path / "skills")
+    ).initialize(InitRequest(second, name="second-workspace"))
+    registration = registry.find_by_path(second)
+    assert registration
+    updated = replace(
+        runtime.config,
+        default_workspace_id=registration.workspace_id,
+        observability=replace(runtime.config.observability, sample_rate=0.5),
+    )
+    telemetry: list[RecordingTelemetry] = []
+
+    def create(_config: AgentConfig) -> RecordingTelemetry:
+        telemetry.append(RecordingTelemetry())
+        return telemetry[-1]
+
+    monkeypatch.setattr("lumon.agents.agent.service.create_agent_telemetry", create)
+    service = AgentService(
+        config_store=runtime.config_store,
+        registry=registry,
+        session_store=runtime.service.session_store,
+        channel=runtime.channel,
+    )
+    first = reload_message("first")
+    runtime.channel.pause_message_id = first.message_id
+
+    async def exercise() -> None:
+        try:
+            await service.handle_message(first)
+            await asyncio.wait_for(runtime.channel.typing_started.wait(), 5)
+            runtime.config_store.save(updated)
+            await service.handle_message(reload_message("next", chat_id="other"))
+            await asyncio.wait_for(runtime.channel.replied.wait(), 5)
+            assert len(telemetry) == 2 and telemetry[0].shutdown_calls == 0
+            runtime.channel.resume_typing.set()
+            await service.wait_for_idle()
+            assert telemetry[0].shutdown_calls == 1
+            assert "model-reload-test" in runtime.runners[0][1].prompts[0]
+            assert "second-workspace" in runtime.runners[1][1].prompts[0]
+            runtime.config_store.save(replace(updated, enabled=False))
+            await service.handle_message(reload_message("disabled"))
+            await service.wait_for_idle()
+            assert sum(len(runner.prompts) for _, runner in runtime.runners) == 2
+            runtime.config_store.save(updated)
+            await service.handle_message(reload_message("back"))
+            await service.wait_for_idle()
+            assert sum(len(runner.prompts) for _, runner in runtime.runners) == 3
+        finally:
+            await service.stop()
+
+    asyncio.run(exercise())
+    assert [client.shutdown_calls for client in telemetry] == [1, 1]

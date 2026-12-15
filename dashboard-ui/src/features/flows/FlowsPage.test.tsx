@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
 import { dashboardApi } from "../../app/api";
 import { I18nProvider, type Locale } from "../../shared/i18n";
-import type { FlowDocument, PlanningWorkflow } from "../../shared/types";
+import type { FlowDocument, FlowRun, PlanningWorkflow } from "../../shared/types";
 import { FlowsPage } from "./FlowsPage";
 
 const flow: FlowDocument = {
@@ -13,12 +13,13 @@ const flow: FlowDocument = {
   schedule_enabled: true, schedule_expression: "0 10 * * 1-5",
 };
 
-afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); localStorage.clear(); });
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); localStorage.clear(); });
 
 async function renderFlow(document: FlowDocument | null, locale: Locale = "en", initialDocumentId?: string) {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   localStorage.setItem("lumon.locale", locale);
   const requests = vi.fn(async (path: string) => {
+    if (path.endsWith("/runs/latest")) return new Response("null");
     if (path.endsWith("/planning-workflows")) return new Response("[]");
     if (path.endsWith("/flows")) return new Response(JSON.stringify(document ? [document] : []));
     if (path.endsWith("/flows/auto-guard")) return new Response(JSON.stringify(document));
@@ -113,7 +114,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("keeps the Schedule and Markdown tabs
     expect(container.querySelector<HTMLTextAreaElement>(".flow-editor")?.value).toBe("# Updated plan");
     expect(saveDocument.disabled).toBe(false);
     expect(onDirtyChange).toHaveBeenLastCalledWith(true);
-    expect(requests).toHaveBeenCalledTimes(3);
+    expect(requests).toHaveBeenCalledTimes(4);
   } finally {
     await act(async () => root.unmount());
   }
@@ -124,7 +125,13 @@ it.each([
   ["zh-CN", "立即运行", "运行中…"],
   ["zh-TW", "立即執行", "執行中…"],
 ] as const)("runs the saved workflow without enabling its schedule in %s", async (locale, label, runningLabel) => {
-  let finish!: (value: { flow_id: string; status: "completed" }) => void;
+  vi.useFakeTimers();
+  const receipt: FlowRun = {
+    run_id: "run-1", flow_id: "auto-guard", status: "running", started_at: new Date().toISOString(),
+    finished_at: null, diagnostic: "", output_markdown: "",
+  };
+  const latest = vi.spyOn(dashboardApi, "latestFlowRun").mockResolvedValue(null);
+  let finish!: (value: FlowRun) => void;
   const run = vi.spyOn(dashboardApi, "runFlow").mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
   const save = vi.spyOn(dashboardApi, "updateFlowSchedule");
   const { container, root, onNotice, onError } = await renderFlow({ ...flow, schedule_enabled: false }, locale);
@@ -135,16 +142,24 @@ it.each([
     expect(run).toHaveBeenCalledExactlyOnceWith("workspace-one", "auto-guard");
     expect(button.disabled).toBe(true);
     expect(button.textContent).toBe(runningLabel);
-    await act(async () => finish({ flow_id: "auto-guard", status: "completed" }));
+    latest.mockResolvedValue(receipt);
+    await act(async () => finish(receipt));
+    expect(button.disabled).toBe(true);
+    latest.mockResolvedValue({ ...receipt, status: "completed", output_markdown: "<img src=x> Draft" });
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    const output = container.querySelector(".flow-run-result")!;
+    expect(output.closest("[hidden]")).toBeNull();
+    expect(output.textContent).toContain("<img src=x> Draft");
+    expect(output.querySelector("img")).toBeNull();
     expect(button.disabled).toBe(false);
-    expect(onNotice).toHaveBeenCalledTimes(1);
+    expect(onNotice).not.toHaveBeenCalled();
     expect(save).not.toHaveBeenCalled();
     expect(container.querySelector<HTMLInputElement>('[role="switch"]')?.checked).toBe(false);
     run.mockRejectedValueOnce(new Error("This Workflow already has a run in progress."));
     await act(async () => button.click());
     expect(onError).toHaveBeenCalledWith("This Workflow already has a run in progress.");
     expect(button.disabled).toBe(false);
-    expect(onNotice).toHaveBeenCalledTimes(1);
+    expect(onNotice).not.toHaveBeenCalled();
     await act(async () => container.querySelectorAll<HTMLButtonElement>(".flow-view-toggle button")[1].click());
     const editor = container.querySelector<HTMLTextAreaElement>(".flow-editor")!;
     await act(async () => {
@@ -363,6 +378,27 @@ it("opens planning schedules from Overview and keeps saved changes per workflow"
     expect(toggle().checked).toBe(true);
     expect(cron().value).toBe("0 9 * * 1-5");
     expect(onError).not.toHaveBeenCalled();
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("shows planning results and diagnostics only for the selected workflow", async () => {
+  vi.spyOn(dashboardApi, "listPlanningWorkflows").mockResolvedValue([story, technical]);
+  vi.spyOn(dashboardApi, "latestFlowRun").mockImplementation(async (_, id) => ({
+    flow_id: id, run_id: id, status: id === story.flow_id ? "completed" : "failed",
+    started_at: new Date().toISOString(), finished_at: new Date().toISOString(),
+    output_markdown: id === story.flow_id ? "# Story draft" : "",
+    diagnostic: id === story.flow_id ? "" : "No planning input",
+  }));
+  const { container, root } = await renderFlow(flow);
+  try {
+    const rows = container.querySelectorAll<HTMLButtonElement>(".flow-row");
+    await act(async () => rows[1].click());
+    expect(container.querySelector(".flow-run-result pre")?.textContent).toBe("# Story draft");
+    await act(async () => rows[2].click());
+    expect(container.querySelector(".flow-run-result [role=alert]")?.textContent).toBe("No planning input");
+    expect(container.textContent).not.toContain("# Story draft");
   } finally {
     await act(async () => root.unmount());
   }

@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import hashlib
 import os
 import tempfile
-from collections.abc import Awaitable, Callable, Generator
-from contextlib import contextmanager
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from itertools import islice
 from pathlib import Path
@@ -22,7 +20,9 @@ from lumon.agents.agent.config import (
     AgentReasoningEffort,
     ObservabilityConfig,
 )
+from lumon.agents.agent.daemon import live_pid
 from lumon.agents.agent.planning import installed_planning_skills
+from lumon.agents.agent.runner import agent_codex_environment
 from lumon.auto_test.jira_columns import jira_columns
 from lumon.capabilities.catalog import CapabilityCatalog, CapabilityValidationError
 from lumon.capabilities.model import CapabilityDefinition
@@ -34,7 +34,7 @@ from lumon.dashboard.chat_history import (
 )
 from lumon.dashboard.folder_picker import FolderPicker
 from lumon.delivery.control import request_stop
-from lumon.delivery.execution import DeliveryTasks
+from lumon.delivery.execution import start_resume
 from lumon.delivery.model import (
     DeliveryActivity,
     DeliveryPoll,
@@ -46,6 +46,7 @@ from lumon.delivery.scheduler import (
     DeliveryScheduler,
     LaunchdDeliveryScheduler,
     delivery_receipt_lock,
+    execution_lock,
 )
 from lumon.delivery.service import DeliveryService
 from lumon.errors import (
@@ -60,6 +61,7 @@ from lumon.flows.model import FlowDefinition
 from lumon.flows.planning import PLANNING_NAMES, planning_preview, resolve_workflow
 from lumon.flows.scheduler import FlowScheduler, LaunchdFlowScheduler
 from lumon.flows.service import FlowService
+from lumon.flows.store import FlowRun
 from lumon.scan.model import ScanRun, ScanState
 from lumon.scan.scheduler import LaunchdScanScheduler, ScanScheduler
 from lumon.scan.service import ScanService
@@ -73,6 +75,7 @@ from lumon.tools.feishu_directory import FeishuDirectory
 from lumon.tools.feishu_webhook import FeishuWebhookSender, WebhookTestResult, validate_webhook_url
 from lumon.tools.github_repositories import GithubRepository, repository_spec
 from lumon.tools.setup import SetupInspector, SetupReport
+from lumon.tools.storage import transaction
 from lumon.tools.twg_jira import JiraConnectionResult, verify_jira_connection
 from lumon.visual import environment
 from lumon.workspace.config import WorkspaceConfig, load_workspace_config
@@ -102,19 +105,6 @@ from lumon.workspace.settings import (
 
 WorkspaceHealth = Literal["ready", "missing", "invalid"]
 RepositoryHealth = Literal["ready", "unhealthy"]
-
-
-@contextmanager
-def _repository_config_lock(path: Path) -> Generator[None]:
-    try:
-        descriptor = os.open(
-            path.parent / ".repository-settings.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
-        )
-        with os.fdopen(descriptor, "a+") as lock:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-            yield
-    except OSError as exc:
-        raise PreflightError("Unable to update Repository scope.") from exc
 
 
 def _read_repository_config(path: Path, expected_version: str) -> tuple[bytes, WorkspaceConfig]:
@@ -325,6 +315,8 @@ class AgentObservabilitySettingsView:
 class AgentSettingsView:
     """Display-safe global Agent settings."""
 
+    daemon_pid: int | None
+
     enabled: bool
     default_workspace_id: UUID | None
     agent_provider: str
@@ -389,17 +381,23 @@ class DashboardService:
         setup_inspector: SetupInspector | None = None,
     ) -> None:
         self.registry = registry or WorkspaceRegistry(state_root)
-        self.setup_inspector = setup_inspector or SetupInspector()
-        self.settings_store = settings_store or WorkspaceSettingsStore(state_root)
+        self.settings_store = settings_store or WorkspaceSettingsStore(
+            state_root or self.registry.layout.root
+        )
         agent_state_root = state_root or self.registry.layout.root
         self.agent_config_store = agent_config_store or AgentConfigStore(agent_state_root)
+        home = self.agent_config_store.codex_home
+        environment = agent_codex_environment(home)
+        self.setup_inspector = setup_inspector or SetupInspector(codex_home=home)
         self.chat_history = AgentChatHistory(agent_state_root)
         self.feishu_directory = feishu_directory or FeishuDirectory()
-        self._model_loader = model_loader or CodexModelCatalog().list_models
-        self._codex_update_checker = codex_update_checker or CodexCliUpdateChecker()
-        self._mcp_manager = mcp_manager or CodexMcpManager()
+        self._model_loader = model_loader or CodexModelCatalog(environment=environment).list_models
+        self._codex_update_checker = codex_update_checker or CodexCliUpdateChecker(
+            environment=environment
+        )
+        self._mcp_manager = mcp_manager or CodexMcpManager(environment=environment)
         self._skill_manager = skill_manager or CodexSkillManager(
-            settings=WorkspaceSkillSettings(self.registry.layout.root)
+            environment=environment, settings=WorkspaceSkillSettings(self.registry.layout.root)
         )
         self.initializer = initializer or WorkspaceInitializer(
             registry=self.registry,
@@ -429,7 +427,6 @@ class DashboardService:
             agent_config_store=self.agent_config_store,
         )
         self.delivery_service = DeliveryService(settings_store=self.settings_store)
-        self.delivery_tasks = DeliveryTasks(self.registry.layout.root)
 
     def setup_report(self) -> SetupReport:
         """Inspect dependencies without starting services or changing credentials."""
@@ -451,16 +448,17 @@ class DashboardService:
         canonical = path.expanduser().resolve()
         layout = WorkspaceLayout.from_root(canonical)
         manifest = load_manifest(layout.manifest)
-        registry_snapshot = self.registry.raw_snapshot()
-        profile_snapshot = self.settings_store.raw_snapshot(manifest.workspace_id)
-        try:
-            registration = self.registry.register(canonical)
-            self.settings_store.ensure(manifest.workspace_id)
-            return registration
-        except Exception:
-            self.settings_store.restore_raw(manifest.workspace_id, profile_snapshot)
-            self.registry.restore_raw(registry_snapshot)
-            raise
+        with self.registry.locked(), self.settings_store.locked(manifest.workspace_id):
+            registry_snapshot = self.registry.raw_snapshot()
+            profile_snapshot = self.settings_store.raw_snapshot(manifest.workspace_id)
+            try:
+                registration = self.registry.register(canonical)
+                self.settings_store.ensure(manifest.workspace_id)
+                return registration
+            except (LumonError, OSError):
+                self.settings_store.restore_raw(manifest.workspace_id, profile_snapshot)
+                self.registry.restore_raw(registry_snapshot)
+                raise
 
     def initialize_workspace(
         self,
@@ -493,7 +491,7 @@ class DashboardService:
             raise InvalidInputError("Select at least one Repository.")
         specs = tuple(repository_spec(item) for item in repositories)
         path = WorkspaceLayout.from_root(registration.path).workspace_config
-        with _repository_config_lock(path):
+        with transaction(path.parent / ".repository-settings.lock"):
             original, config = _read_repository_config(path, expected_version)
             preparations = self.repository_provisioner.prepare(
                 registration.path, specs, config.repositories
@@ -510,7 +508,7 @@ class DashboardService:
         scopes: tuple[tuple[str, bool, bool], ...],
     ) -> str:
         path = WorkspaceLayout.from_root(self._require(workspace_id).path).workspace_config
-        with _repository_config_lock(path):
+        with transaction(path.parent / ".repository-settings.lock"):
             original, config = _read_repository_config(path, expected_version)
             by_name = {name: (scan, delivery) for name, scan, delivery in scopes}
             if len(by_name) != len(scopes) or set(by_name) != {r.name for r in config.repositories}:
@@ -548,7 +546,7 @@ class DashboardService:
             raise InvalidInputError("Repository target branch must not be empty.")
         root = self._require(workspace_id).path
         path = WorkspaceLayout.from_root(root).workspace_config
-        with _repository_config_lock(path):
+        with transaction(path.parent / ".repository-settings.lock"):
             original, config = _read_repository_config(path, expected_version)
             record = next((item for item in config.repositories if item.name == name), None)
             if record is None:
@@ -669,12 +667,13 @@ class DashboardService:
             poll.workspace_id == workspace_id and poll.state == DeliveryPollState.RUNNING
             for poll in polls
         ):
-            with delivery_receipt_lock(
-                self.registry.layout.root, workspace_id, skip_if_busy=True
-            ) as acquired:
-                if acquired:
-                    self.delivery_service.recover_interrupted_polls(workspace, workspace_id)
-            if acquired:
+            with execution_lock(self.registry.layout.root, workspace_id, skip_if_busy=True) as fd:
+                with delivery_receipt_lock(
+                    self.registry.layout.root, workspace_id, skip_if_busy=True
+                ) as acquired:
+                    if fd is not None and acquired:
+                        self.delivery_service.recover_interrupted_polls(workspace, workspace_id)
+            if fd is not None and acquired:
                 runs, polls = store.history(workspace)
         visible_runs = (
             run
@@ -685,19 +684,24 @@ class DashboardService:
         workspace_polls = (poll for poll in polls if poll.workspace_id == workspace_id)
         return tuple(islice(visible_runs, 50)), tuple(islice(workspace_polls, 50))
 
-    async def resume_delivery(self, workspace_id: UUID, run_id: str, *, attempt: int) -> None:
-        await self.delivery_tasks.launch(
-            self._require(workspace_id).path, workspace_id, run_id, attempt=attempt
+    def resume_delivery(self, workspace_id: UUID, run_id: str, *, attempt: int) -> None:
+        start_resume(
+            state_root=self.registry.layout.root,
+            workspace=self._require(workspace_id).path,
+            workspace_id=workspace_id,
+            run_id=run_id,
+            attempt=attempt,
         )
 
     def stop_delivery(self, workspace_id: UUID, run_id: str, *, attempt: int) -> None:
-        request_stop(
-            self.delivery_service.run_store,
-            self._require(workspace_id).path,
-            workspace_id,
-            run_id,
-            attempt=attempt,
-        )
+        with delivery_receipt_lock(self.registry.layout.root, workspace_id, wait=True):
+            request_stop(
+                self.delivery_service.run_store,
+                self._require(workspace_id).path,
+                workspace_id,
+                run_id,
+                attempt=attempt,
+            )
 
     def delivery_stopping(self, workspace_id: UUID, run: DeliveryRun) -> bool | None:
         if not run.poll_id or run.state != DeliveryState.RUNNING:
@@ -785,8 +789,7 @@ class DashboardService:
     def start_scan(self, workspace_id: UUID) -> ScanRun:
         """Start a manual Auto Scan even when its schedule is disabled."""
 
-        self._require(workspace_id)
-        return self.scan_service.run(workspace_id, force=True)
+        return self.scan_service.start(self._require(workspace_id).path, workspace_id)
 
     def scan_artifact(self, workspace_id: UUID, run_id: str, kind: str) -> Path:
         """Return a safe report artifact path for the local Dashboard."""
@@ -847,11 +850,11 @@ class DashboardService:
         )
         return tuple(summaries)
 
-    async def run_flow(self, workspace_id: UUID, flow_id: str) -> None:
-        """Run the selected saved Workflow, independently of its schedule."""
+    def run_flow(self, workspace_id: UUID, flow_id: str) -> FlowRun:
+        return self.flow_service.start(self._require(workspace_id).path, workspace_id, flow_id)
 
-        self._require(workspace_id)
-        await self.flow_service.run(workspace_id, flow_id)
+    def latest_flow_run(self, workspace_id: UUID, flow_id: str) -> FlowRun | None:
+        return self.flow_service.latest(self._require(workspace_id).path, workspace_id, flow_id)
 
     def flow(self, workspace_id: UUID, flow_id: str) -> FlowDocumentView:
         """Read one flow for the Dashboard editor, including invalid source."""
@@ -888,73 +891,74 @@ class DashboardService:
 
         registration = self._require(workspace_id)
         catalog = FlowCatalog(registration.path)
-        try:
-            previous = catalog.read(flow_id)
-        except FlowValidationError:
-            previous = None
-        settings = self.settings_store.load(workspace_id)
-        previous_schedule = (
-            _flow_schedule(settings.flow_schedules, flow_id) if previous is not None else None
-        )
-        if previous_schedule and previous_schedule.skill_backed:
-            previous_schedule = None
-        snapshot = self.settings_store.raw_snapshot(workspace_id)
-        definition = catalog.save(content, expected_id=flow_id)
-        destination_schedule = _flow_schedule(settings.flow_schedules, definition.flow_id)
-        schedules = tuple(
-            item
-            for item in settings.flow_schedules
-            if item.flow_id not in {flow_id, definition.flow_id}
-        )
-        next_schedule: FlowScheduleSettings | None = previous_schedule
-        if previous_schedule is not None:
-            next_schedule = replace(
-                previous_schedule,
-                flow_id=definition.flow_id,
-                enabled=previous_schedule.enabled and definition.enabled,
+        with self.settings_store.locked(workspace_id):
+            try:
+                previous = catalog.read(flow_id)
+            except FlowValidationError:
+                previous = None
+            settings = self.settings_store.load(workspace_id)
+            previous_schedule = (
+                _flow_schedule(settings.flow_schedules, flow_id) if previous is not None else None
             )
-            schedules = (*schedules, next_schedule)
-        updated_settings = replace(settings, flow_schedules=schedules)
-        try:
-            self.settings_store.save(updated_settings)
-            if definition.flow_id != flow_id:
-                self.flow_scheduler.apply(
-                    registration.path,
-                    workspace_id,
-                    FlowScheduleSettings(flow_id, enabled=False),
-                )
-            if (
-                next_schedule is not None
-                or destination_schedule is not None
-                or definition.flow_id != flow_id
-                or not definition.enabled
-            ):
-                self.flow_scheduler.apply(
-                    registration.path,
-                    workspace_id,
-                    next_schedule or FlowScheduleSettings(definition.flow_id, enabled=False),
-                )
-        except LumonError:
-            self.settings_store.restore_raw(workspace_id, snapshot)
-            if definition.flow_id != flow_id:
-                self.flow_scheduler.apply(
-                    registration.path,
-                    workspace_id,
-                    FlowScheduleSettings(definition.flow_id, enabled=False),
-                )
-            if previous is not None:
-                _restore_flow(catalog, previous, definition.flow_id)
-                _restore_flow_schedule(
-                    self.flow_scheduler,
-                    registration.path,
-                    workspace_id,
-                    flow_id,
+            if previous_schedule and previous_schedule.skill_backed:
+                previous_schedule = None
+            snapshot = self.settings_store.raw_snapshot(workspace_id)
+            definition = catalog.save(content, expected_id=flow_id)
+            destination_schedule = _flow_schedule(settings.flow_schedules, definition.flow_id)
+            schedules = tuple(
+                item
+                for item in settings.flow_schedules
+                if item.flow_id not in {flow_id, definition.flow_id}
+            )
+            next_schedule: FlowScheduleSettings | None = previous_schedule
+            if previous_schedule is not None:
+                next_schedule = replace(
                     previous_schedule,
+                    flow_id=definition.flow_id,
+                    enabled=previous_schedule.enabled and definition.enabled,
                 )
-            else:
-                catalog.delete(definition.flow_id)
-            raise
-        return self._flow_document(definition, workspace_id)
+                schedules = (*schedules, next_schedule)
+            updated_settings = replace(settings, flow_schedules=schedules)
+            try:
+                self.settings_store.save(updated_settings)
+                if definition.flow_id != flow_id:
+                    self.flow_scheduler.apply(
+                        registration.path,
+                        workspace_id,
+                        FlowScheduleSettings(flow_id, enabled=False),
+                    )
+                if (
+                    next_schedule is not None
+                    or destination_schedule is not None
+                    or definition.flow_id != flow_id
+                    or not definition.enabled
+                ):
+                    self.flow_scheduler.apply(
+                        registration.path,
+                        workspace_id,
+                        next_schedule or FlowScheduleSettings(definition.flow_id, enabled=False),
+                    )
+            except LumonError:
+                self.settings_store.restore_raw(workspace_id, snapshot)
+                if definition.flow_id != flow_id:
+                    self.flow_scheduler.apply(
+                        registration.path,
+                        workspace_id,
+                        FlowScheduleSettings(definition.flow_id, enabled=False),
+                    )
+                if previous is not None:
+                    _restore_flow(catalog, previous, definition.flow_id)
+                    _restore_flow_schedule(
+                        self.flow_scheduler,
+                        registration.path,
+                        workspace_id,
+                        flow_id,
+                        previous_schedule,
+                    )
+                else:
+                    catalog.delete(definition.flow_id)
+                raise
+            return self._flow_document(definition, workspace_id)
 
     async def update_flow_schedule(
         self,
@@ -993,60 +997,64 @@ class DashboardService:
     ) -> None:
         workspace_id = registration.workspace_id
         flow_id = schedule.flow_id
-        current_settings = self.settings_store.load(workspace_id)
-        current_schedule = _flow_schedule(current_settings.flow_schedules, flow_id)
-        schedules = tuple(
-            item for item in current_settings.flow_schedules if item.flow_id != flow_id
-        )
-        updated_settings = replace(current_settings, flow_schedules=(*schedules, schedule))
-        snapshot = self.settings_store.raw_snapshot(workspace_id)
-        try:
-            self.settings_store.save(updated_settings)
-            self.flow_scheduler.apply(registration.path, workspace_id, schedule)
-        except LumonError:
-            self.settings_store.restore_raw(workspace_id, snapshot)
-            _restore_flow_schedule(
-                self.flow_scheduler,
-                registration.path,
-                workspace_id,
-                flow_id,
-                current_schedule,
+        with self.settings_store.locked(workspace_id):
+            current_settings = self.settings_store.load(workspace_id)
+            current_schedule = _flow_schedule(current_settings.flow_schedules, flow_id)
+            schedules = tuple(
+                item for item in current_settings.flow_schedules if item.flow_id != flow_id
             )
-            raise
+            updated_settings = replace(current_settings, flow_schedules=(*schedules, schedule))
+            snapshot = self.settings_store.raw_snapshot(workspace_id)
+            try:
+                self.settings_store.save(updated_settings)
+                self.flow_scheduler.apply(registration.path, workspace_id, schedule)
+            except LumonError:
+                self.settings_store.restore_raw(workspace_id, snapshot)
+                _restore_flow_schedule(
+                    self.flow_scheduler,
+                    registration.path,
+                    workspace_id,
+                    flow_id,
+                    current_schedule,
+                )
+                raise
 
     def delete_flow(self, workspace_id: UUID, flow_id: str) -> None:
         """Delete one user-authored flow file."""
 
         registration = self._require(workspace_id)
         catalog = FlowCatalog(registration.path)
-        current_settings = self.settings_store.load(workspace_id)
-        current_schedule = _flow_schedule(current_settings.flow_schedules, flow_id)
-        snapshot = self.settings_store.raw_snapshot(workspace_id)
-        try:
-            self.flow_scheduler.apply(
-                registration.path,
-                workspace_id,
-                FlowScheduleSettings(flow_id, enabled=False),
-            )
-            self.settings_store.save(
-                replace(
-                    current_settings,
-                    flow_schedules=tuple(
-                        item for item in current_settings.flow_schedules if item.flow_id != flow_id
-                    ),
+        with self.settings_store.locked(workspace_id):
+            current_settings = self.settings_store.load(workspace_id)
+            current_schedule = _flow_schedule(current_settings.flow_schedules, flow_id)
+            snapshot = self.settings_store.raw_snapshot(workspace_id)
+            try:
+                self.flow_scheduler.apply(
+                    registration.path,
+                    workspace_id,
+                    FlowScheduleSettings(flow_id, enabled=False),
                 )
-            )
-            catalog.delete(flow_id)
-        except LumonError:
-            self.settings_store.restore_raw(workspace_id, snapshot)
-            _restore_flow_schedule(
-                self.flow_scheduler,
-                registration.path,
-                workspace_id,
-                flow_id,
-                current_schedule,
-            )
-            raise
+                self.settings_store.save(
+                    replace(
+                        current_settings,
+                        flow_schedules=tuple(
+                            item
+                            for item in current_settings.flow_schedules
+                            if item.flow_id != flow_id
+                        ),
+                    )
+                )
+                catalog.delete(flow_id)
+            except LumonError:
+                self.settings_store.restore_raw(workspace_id, snapshot)
+                _restore_flow_schedule(
+                    self.flow_scheduler,
+                    registration.path,
+                    workspace_id,
+                    flow_id,
+                    current_schedule,
+                )
+                raise
 
     def _flow_document(self, definition: FlowDefinition, workspace_id: UUID) -> FlowDocumentView:
         schedule = _flow_schedule(
@@ -1145,7 +1153,9 @@ class DashboardService:
     def agent_settings(self) -> AgentSettingsView:
         """Read display-safe global Agent settings."""
 
-        return _agent_settings_view(self.agent_config_store.load_or_default())
+        return _agent_settings_view(
+            self.agent_config_store.load_or_default(), self.agent_config_store.layout.root
+        )
 
     async def agent_models(self) -> tuple[CodexModel, ...]:
         """Discover choices without changing saved Agent settings or running jobs."""
@@ -1260,7 +1270,7 @@ class DashboardService:
             ),
         )
         self.agent_config_store.save(config)
-        return _agent_settings_view(config)
+        return _agent_settings_view(config, self.agent_config_store.layout.root)
 
     def update_settings(
         self,
@@ -1401,31 +1411,33 @@ class DashboardService:
             options = asyncio.run(jira_columns(delivery.jira_site, delivery.jira_project))
             if not set(delivery.statuses.targets).issubset({option.status for option in options}):
                 raise InvalidInputError("Select a current Jira board column for each status.")
+        with self.settings_store.locked(workspace_id):
             if self.settings_store.load(workspace_id) != current:
                 raise PreflightError("Workspace settings changed. Reload before saving.")
-        snapshot = self.settings_store.raw_snapshot(workspace_id)
-        try:
-            self.settings_store.save(updated)
-            # Reloading launchd jobs terminates active runs; only timing changes require it.
-            if (
-                current.auto_delivery.enabled != updated.auto_delivery.enabled
-                or current.auto_delivery.schedule_expression
-                != updated.auto_delivery.schedule_expression
-            ):
-                self.delivery_scheduler.apply(
-                    registration.path,
-                    workspace_id,
-                    updated.auto_delivery,
-                )
-            if (
-                current.auto_scan.enabled != updated.auto_scan.enabled
-                or current.auto_scan.schedule_expression != updated.auto_scan.schedule_expression
-            ):
-                self.scan_scheduler.apply(registration.path, workspace_id, updated.auto_scan)
-        except LumonError:
-            self.settings_store.restore_raw(workspace_id, snapshot)
-            raise
-        return _settings_view(updated)
+            snapshot = self.settings_store.raw_snapshot(workspace_id)
+            try:
+                self.settings_store.save(updated)
+                # Reloading launchd jobs terminates active runs; only timing changes require it.
+                if (
+                    current.auto_delivery.enabled != updated.auto_delivery.enabled
+                    or current.auto_delivery.schedule_expression
+                    != updated.auto_delivery.schedule_expression
+                ):
+                    self.delivery_scheduler.apply(
+                        registration.path,
+                        workspace_id,
+                        updated.auto_delivery,
+                    )
+                if (
+                    current.auto_scan.enabled != updated.auto_scan.enabled
+                    or current.auto_scan.schedule_expression
+                    != updated.auto_scan.schedule_expression
+                ):
+                    self.scan_scheduler.apply(registration.path, workspace_id, updated.auto_scan)
+            except LumonError:
+                self.settings_store.restore_raw(workspace_id, snapshot)
+                raise
+            return _settings_view(updated)
 
     async def test_jira_connection(
         self, workspace_id: UUID, jira: JiraSettings
@@ -1655,12 +1667,13 @@ def _relative_capability_path(workspace: Path, path: Path) -> str:
         return path.name
 
 
-def _agent_settings_view(config: AgentConfig) -> AgentSettingsView:
+def _agent_settings_view(config: AgentConfig, root: Path) -> AgentSettingsView:
     observability = config.observability
     feishu_app_secret = _configured_credential(config.feishu_app_secret)
     public_key = _configured_credential(observability.public_key, "LANGFUSE_PUBLIC_KEY")
     secret_key = _configured_credential(observability.secret_key, "LANGFUSE_SECRET_KEY")
     return AgentSettingsView(
+        daemon_pid=live_pid(root),
         enabled=config.enabled,
         default_workspace_id=config.default_workspace_id,
         agent_provider=config.agent_provider,

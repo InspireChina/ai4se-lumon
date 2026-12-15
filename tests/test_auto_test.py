@@ -1101,6 +1101,7 @@ def test_ios_case_explores_the_scenario_and_reports_observed_results(
             assert tool is None and "screenshot" not in options
             assert "only the current step" not in str(options["instructions"])
             context = cast(dict[str, object], json.loads(prompt))
+            assert options["timeout"] is None
             assert "startup_stalled" in str(options["instructions"])
             assert secret not in str(context["test_data"])
             prompts.append(context)
@@ -1335,7 +1336,7 @@ def test_custom_ios_rejects_invalid_build_products_before_booting(
     asyncio.run(run())
     assert configured_command.await_args is not None
     assert configured_command.await_args.args[0] == ("/bin/zsh", "-fc", "true")
-    assert configured_command.await_args.kwargs["timeout"] == 1800
+    assert configured_command.await_args.kwargs["timeout"] == 2 * 60 * 60
     absent_boot.assert_not_called()
 
 
@@ -3067,6 +3068,30 @@ def test_retry_jira_publication_reuses_the_comment_and_reconciles_uploads(
         assert jira.comment_writes == ["create", "100"]
 
     asyncio.run(run())
+
+
+def test_auto_test_run_deadline_cancels_pending_work(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    service = _service(registry, workspace_id, FakeJira())
+    _fixture_builds(monkeypatch)
+    assert auto_test.AUTO_TEST_TIMEOUT_SECONDS == 12 * 3600
+    cleaned = asyncio.Event()
+
+    async def pending(*args: object) -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaned.set()
+
+    monkeypatch.setattr(auto_test, "AUTO_TEST_TIMEOUT_SECONDS", 0.02)
+    monkeypatch.setattr(auto_test, "_execute", pending)
+    asyncio.run(service.poll(workspace_id))
+    run = service.store(workspace_id).list()[0]
+    assert cleaned.is_set()
+    assert run.status == "blocked" and "Time limit reached" in run.detail
 
 
 def test_stop_finalizes_the_current_recording_and_cleans_owned_processes(
@@ -5242,7 +5267,7 @@ def test_dashboard_reset_archives_only_confirmed_card_and_permits_fresh_pilot(
         assert denied.status_code == 403
         stale = client.post(reset, json={"attempt_ids": [str(original.run_id)]})
         assert stale.status_code == 409
-        with worker_lock(registry.layout.root) as locked:
+        with worker_lock(registry.layout.root, workspace_id) as locked:
             assert locked
             assert client.post(reset, json=body).status_code == 409
         assert len(store.list()) == 4
@@ -6380,3 +6405,13 @@ def test_historical_published_result_keeps_its_reviewed_comment(
     for _ in range(2):
         result = asyncio.run(service.retry_publication(workspace_id, run_id))
         assert result.jira.status == "published" and not jira.comment_writes
+
+
+def test_worker_lock_excludes_only_same_workspace(tmp_path: Path) -> None:
+    first, second = uuid4(), uuid4()
+    with worker_lock(tmp_path, first) as acquired:
+        assert acquired
+        with worker_lock(tmp_path, first) as duplicate:
+            assert not duplicate
+        with worker_lock(tmp_path, second) as independent:
+            assert independent

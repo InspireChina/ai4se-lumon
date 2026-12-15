@@ -216,13 +216,14 @@ def agent_codex_environment(codex_home: Path) -> dict[str, str]:
         raise AgentConfigError(f"The Agent Codex profile must be a local directory: {codex_home}")
     return {
         **os.environ,
+        "LUMON_HOME": str(codex_home.parent),
         "CODEX_HOME": str(codex_home),
         "CODEX_SQLITE_HOME": str(codex_home),
     }
 
 
 def create_agent_runner(
-    config: AgentConfig | None = None, *, codex_home: Path | None = None
+    config: AgentConfig | None = None, *, codex_home: Path | None = None, ephemeral: bool = False
 ) -> AgentRunner:
     """Create the configured runner without leaking provider details to Agent.
 
@@ -239,7 +240,12 @@ def create_agent_runner(
         )
         environment = agent_codex_environment(codex_home) if codex_home is not None else None
         return CodexAgentRunner(
-            tool=CodexTool(environment=environment, model=model, reasoning_effort=reasoning_effort)
+            tool=CodexTool(
+                environment=environment,
+                model=model,
+                reasoning_effort=reasoning_effort,
+                ephemeral=ephemeral,
+            )
         )
     raise AgentConfigError(f"Unsupported Agent provider: {provider}")
 

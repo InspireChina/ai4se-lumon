@@ -6,7 +6,6 @@ import json
 import os
 import re
 import stat
-import tempfile
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -16,6 +15,7 @@ from threading import Lock
 from typing import cast
 from uuid import UUID
 
+from lumon.delivery.index import DeliveryIndex
 from lumon.delivery.model import (
     DeliveryActivity,
     DeliveryEvent,
@@ -24,8 +24,12 @@ from lumon.delivery.model import (
     DeliveryRun,
     DeliveryState,
 )
+from lumon.delivery.scheduler import delivery_receipt_lock
 from lumon.errors import PreflightError
+from lumon.tools.storage import atomic_write, transaction
 from lumon.workspace.layout import WorkspaceLayout
+from lumon.workspace.manifest import load_manifest
+from lumon.workspace.registry import UserStateLayout
 
 _RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _HISTORY_BATCH_SIZE = 512
@@ -107,7 +111,8 @@ def _run_directories(root: Path) -> _Directories:
 class DeliveryRunStore:
     """Persist one run and its notification receipts under the Workspace."""
 
-    def __init__(self) -> None:
+    def __init__(self, state_root: Path | None = None) -> None:
+        self.state_root = UserStateLayout.from_root(state_root).root
         self._histories: dict[Path, _WorkspaceHistory] = {}
 
     def _history(self, workspace: Path) -> tuple[Path, _WorkspaceHistory]:
@@ -169,7 +174,8 @@ class DeliveryRunStore:
             "jira_reentry_id": run.jira_reentry_id,
             "blocker_comment_id": run.blocker_comment_id,
         }
-        _atomic_write(directory / "run.json", payload)
+        with DeliveryIndex(directory.parent, self.state_root).writing(run):
+            _atomic_write(directory / "run.json", payload)
 
     def archive_attempt(self, workspace: Path, run: DeliveryRun) -> None:
         """Retain the exact previous receipt; never replace an attempt's audit trail."""
@@ -294,7 +300,55 @@ class DeliveryRunStore:
             "phase": poll.phase,
             "detail": poll.detail,
         }
-        _atomic_write(directory / "poll.json", payload)
+        index = DeliveryIndex(directory.parent, self.state_root)
+        with index.writing(poll):
+            _atomic_write(directory / "poll.json", payload)
+
+    def index(self, workspace: Path) -> DeliveryIndex:
+        root, _ = self._history(workspace)
+        index = DeliveryIndex(root, self.state_root)
+        index.prepare(lambda: self.history(workspace))
+        return index
+
+    def for_poll(self, workspace: Path, poll_id: str) -> tuple[DeliveryRun, ...]:
+        ids = self.index(workspace).claimed(poll_id)
+        return tuple(run for key in ids if (run := self.load(workspace, key)).poll_id == poll_id)
+
+    def discard_idle(
+        self, workspace: Path, workspace_id: UUID, run_id: str, *, apply: bool
+    ) -> bool:
+        """Only discard standalone idle polls with a known file layout."""
+        if not re.fullmatch(r"[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", run_id):
+            return False
+        directory = self.path_for(workspace, run_id)
+        if not directory.is_dir():
+            return False
+        files = tuple(directory.iterdir())
+        allowed = {"poll.json", "activity.json", "control.json", ".activity.lock"}
+        if any(
+            f.name not in allowed
+            or f.is_symlink()
+            or not f.is_file()
+            or f.stat().st_nlink != 1
+            or (f.name == ".activity.lock" and f.stat().st_size != 0)
+            for f in files
+        ):
+            return False
+        if not (directory / "poll.json").is_file():
+            return False
+        poll = self.load_poll(workspace, run_id)
+        if (
+            poll.state != DeliveryPollState.IDLE
+            or poll.workspace_id != workspace_id
+            or poll.finished_at is None
+            or self.stop_requested(workspace, run_id)
+        ):
+            return False
+        if apply:
+            for path in sorted(files, key=lambda item: item.name == "poll.json"):
+                path.unlink()
+            directory.rmdir()
+        return True
 
     def load_poll(self, workspace: Path, run_id: str) -> DeliveryPoll:
         path = self.path_for(workspace, run_id) / "poll.json"
@@ -356,7 +410,19 @@ class DeliveryRunStore:
         directory = self.path_for(workspace, run_id)
         directory.mkdir(parents=True, exist_ok=True)
         _secure_directory(directory)
-        # One writer per run; account for JSON escaping as well as the entry count.
+        manifest = WorkspaceLayout.from_root(workspace).manifest
+        if manifest.exists():
+            workspace_id = load_manifest(manifest).workspace_id
+            lock = delivery_receipt_lock(self.state_root, workspace_id, wait=True)
+        else:
+            # Standalone legacy receipts have no registered Workspace ID.
+            lock = transaction(directory / ".activity.lock")
+        with lock:
+            self._append_activity(workspace, run_id, activity, directory)
+
+    def _append_activity(
+        self, workspace: Path, run_id: str, activity: DeliveryActivity, directory: Path
+    ) -> None:
         recent = (*self.activity(workspace, run_id), activity)[-200:]
         entries: list[dict[str, object]] = [
             {
@@ -514,24 +580,8 @@ def _reject_symlink(path: Path) -> None:
 
 
 def _atomic_write(path: Path, payload: Mapping[str, object] | list[dict[str, object]]) -> None:
-    temporary: Path | None = None
-    try:
-        descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-        temporary = Path(temporary_name)
-        os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(payload, stream, ensure_ascii=False, indent=2, sort_keys=True)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        temporary = None
-        path.chmod(0o600)
-    except OSError as exc:
-        raise PreflightError(f"Unable to write Delivery receipt: {path}") from exc
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    content = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    atomic_write(path, content.encode())
 
 
 def _secure_directory(path: Path) -> None:

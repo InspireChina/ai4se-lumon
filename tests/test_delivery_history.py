@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -504,3 +505,20 @@ def test_delete_history_rejects_symlinks_and_preserves_row_on_write_failure(
         == run.run_id
     )
     assert store.load(workspace, run.run_id) == run
+
+
+def test_parallel_activity_updates_keep_every_receipt(
+    history_context: tuple[httpx.Client, DashboardService, Path, UUID],
+) -> None:
+    _, dashboard, workspace, _ = history_context
+
+    def append(index: int) -> None:
+        store = DeliveryRunStore(dashboard.registry.layout.root)
+        store.record_activity(
+            workspace, "parallel", DeliveryActivity(datetime.now(UTC), "claim", str(index))
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(append, range(40)))
+    activity = dashboard.delivery_service.run_store.activity(workspace, "parallel")
+    assert {entry.detail for entry in activity} == {str(i) for i in range(40)}

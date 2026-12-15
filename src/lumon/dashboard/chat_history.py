@@ -14,6 +14,7 @@ from uuid import UUID
 from lumon.agents.agent.session_store import resolve_database_path
 from lumon.errors import AgentRuntimeError
 from lumon.tools.safety import safe_trace_url, sanitize_output
+from lumon.tools.storage import connect_sqlite
 
 ChatKind = Literal["all", "group", "direct"]
 
@@ -136,9 +137,8 @@ class AgentChatHistory:
             return
         connection: sqlite3.Connection | None = None
         try:
-            connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)
+            connection = connect_sqlite(path, readonly=True)
             connection.row_factory = sqlite3.Row
-            connection.execute("PRAGMA query_only = ON")
             connection.execute("BEGIN")
             tables = connection.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table'"

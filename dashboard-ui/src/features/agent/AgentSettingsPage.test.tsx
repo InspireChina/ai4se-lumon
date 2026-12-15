@@ -7,6 +7,7 @@ import type { AgentSettings, AgentSettingsUpdate, CodexCliStatus, WorkspaceListI
 import { AgentSettingsPage } from "./AgentSettingsPage";
 
 const settings: AgentSettings = {
+  daemon_running: false, daemon_pid: null,
   enabled: true, default_workspace_id: null, agent_provider: "codex", agent_model: "gpt-5.6-luna",
   agent_reasoning_effort: "max", feishu_app_id: "", feishu_app_configured: false,
   feishu_app_secret_masked: null, observability: {
@@ -237,9 +238,9 @@ it.each(["ready", "missing", "invalid"] as const)("offers automatic sole-Workspa
 });
 
 it.each([
-  ["en", "Model and reasoning effort changes apply to the next request. Other settings require restarting Agent."],
-  ["zh-CN", "模型和 Reasoning effort 保存后从下一次请求生效；其他配置仍需重启 Agent。"],
-  ["zh-TW", "模型與 Reasoning effort 儲存後從下一次請求生效；其他設定仍需重新啟動 Agent。"],
+  ["en", "Settings apply to the next request. Restart Agent after changing Feishu credentials."],
+  ["zh-CN", "设置从下一次请求生效。更改飞书凭据后，请重启 Agent。"],
+  ["zh-TW", "設定從下一次請求生效。變更飛書憑證後，請重新啟動 Agent。"],
 ])("explains model hot reload in %s", async (locale, helpText) => {
   localStorage.setItem("lumon.locale", locale);
   const view = await mount();
@@ -481,4 +482,24 @@ it("ignores a late update result after unmounting", async () => {
   await act(async () => resolve(currentCli));
   expect(view.container.textContent).toBe("");
   expect(view.onDirtyChange).not.toHaveBeenCalledWith(true);
+});
+
+it("updates the live daemon PID independently of unsaved settings", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(dashboardApi, "getAgentSettings").mockResolvedValue({
+    ...settings, daemon_running: true, daemon_pid: 317,
+  });
+  const view = await mount();
+  try {
+    expect(view.panel("agent").textContent).toContain("Daemon stopped");
+    const toggle = view.panel("agent").querySelector<HTMLInputElement>('[role="switch"]')!;
+    await act(async () => toggle.click());
+    await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+    expect(view.panel("agent").textContent).toContain("Daemon running · PID 317");
+    expect(toggle.checked).toBe(false);
+    expect(view.onDirtyChange).toHaveBeenLastCalledWith(true);
+  } finally {
+    await view.unmount();
+    vi.useRealTimers();
+  }
 });

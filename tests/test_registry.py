@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import stat
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from lumon.skills.installer import SkillInstaller
@@ -63,3 +64,17 @@ def test_dry_run_does_not_create_user_registry_or_profile(
     initializer.initialize(InitRequest(target, dry_run=True))
 
     assert not state_root.exists()
+
+
+def test_registry_concurrent_additions_are_not_lost(tmp_path: Path) -> None:
+    registry = WorkspaceRegistry(tmp_path / "shared")
+    source = WorkspaceRegistry(tmp_path / "source")
+    initializer = WorkspaceInitializer(
+        registry=source, skill_installer=SkillInstaller(tmp_path / "skills")
+    )
+    workspaces = [tmp_path / f"workspace-{i}" for i in range(10)]
+    for root in workspaces:
+        initializer.initialize(InitRequest(root))
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        list(pool.map(registry.register, workspaces))
+    assert {entry.path for entry in registry.list()} == set(workspaces)

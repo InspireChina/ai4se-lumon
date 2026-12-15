@@ -111,12 +111,15 @@ class CodexTool:
         environment: Mapping[str, str] | None = None,
         model: str | None = None,
         reasoning_effort: str | None = None,
+        *,
+        ephemeral: bool = False,
     ) -> None:
         self.binary = binary or resolve_codex_binary()
         self.timeout_seconds = timeout_seconds
         self.environment = dict(environment) if environment is not None else None
         self.model = model or None
         self.reasoning_effort = reasoning_effort or None
+        self.ephemeral = ephemeral
 
     @property
     def executable(self) -> str:
@@ -166,6 +169,8 @@ class CodexTool:
         ]
         from lumon.tools.github_mcp_proxy import workspace_mcp_config
 
+        if self.ephemeral and not resume_session_id:
+            command.append("--ephemeral")
         for setting in (*workspace_mcp_config(workspace), *skill_config):
             command.extend(("--config", setting))
         if self.model:

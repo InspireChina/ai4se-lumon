@@ -87,7 +87,11 @@ export function AutoScanPage({
     onError(null);
     try {
       const next = await dashboardApi.startScan(workspaceId);
-      setRuns((current) => [next, ...current.filter((run) => run.run_id !== next.run_id)]);
+      setRuns((history) => {
+        // A poll can observe a later phase before the start response arrives.
+        if (next.state === "running" && history.some((run) => run.run_id === next.run_id)) return history;
+        return [next, ...history.filter((run) => run.run_id !== next.run_id)];
+      });
       setHistoryPage(0);
     } catch (reason: unknown) {
       onError(reason instanceof ApiError ? reason.message : t("app.dashboardRequestFailed"));

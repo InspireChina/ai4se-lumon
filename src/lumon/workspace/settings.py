@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import json
-import os
 import re
-import tempfile
 import tomllib
 from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
@@ -33,6 +32,7 @@ from lumon.auto_test.config import (
 )
 from lumon.errors import InvalidInputError, PreflightError
 from lumon.tools.feishu_webhook import validate_webhook_url
+from lumon.tools.storage import atomic_write, transaction
 from lumon.workspace.registry import UserStateLayout
 
 SETTINGS_SCHEMA_VERSION = 1
@@ -227,18 +227,19 @@ class WorkspaceSettingsStore:
     def save_test_platforms(self, workspace_id: UUID, settings: AutoTestPlatformSettings) -> None:
         """Save platform definitions without changing the runner's profile."""
 
-        path = self._test_platforms_path(workspace_id)
-        try:
-            if settings.platforms is None:
-                path.unlink(missing_ok=True)
-                return
-            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        except OSError as exc:
-            raise PreflightError(f"Unable to save Auto Test platforms: {path}") from exc
-        for directory in (self.layout.root, self.layout.profiles, path.parent):
-            _secure_directory(directory)
-        content = settings.model_dump_json(context=PLATFORM_CREDENTIALS_STORAGE)
-        _atomic_write(path, content.encode(), mode=0o600)
+        with self.locked(workspace_id):
+            path = self._test_platforms_path(workspace_id)
+            try:
+                if settings.platforms is None:
+                    path.unlink(missing_ok=True)
+                    return
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            except OSError as exc:
+                raise PreflightError(f"Unable to save Auto Test platforms: {path}") from exc
+            for directory in (self.layout.root, self.layout.profiles, path.parent):
+                _secure_directory(directory)
+            content = settings.model_dump_json(context=PLATFORM_CREDENTIALS_STORAGE)
+            atomic_write(path, content.encode(), mode=0o600)
 
     def load(self, workspace_id: UUID) -> WorkspaceSettings:
         """Load a profile, returning safe defaults when it has not been created."""
@@ -252,16 +253,26 @@ class WorkspaceSettingsStore:
             raise PreflightError(f"Unable to read Workspace settings: {path}") from exc
         return _parse_settings(payload, path, workspace_id)
 
+    def locked(self, workspace_id: UUID) -> AbstractContextManager[bool]:
+        # Reuse existing lock files. A cleanup of thousands of legacy profiles
+        # must not leave thousands of new, permanent locks in their place.
+        directory = self.layout.root / "locks"
+        legacy = directory / f"settings-{workspace_id}.lock"
+        if legacy.exists():
+            return transaction(legacy)
+        return transaction(directory / f"settings-bucket-{workspace_id.hex[:2]}.lock")
+
     def ensure(self, workspace_id: UUID) -> WorkspaceSettings:
         """Create a default profile only when the Workspace has no profile yet."""
 
-        path = self.path_for(workspace_id)
-        if path.exists():
-            _secure_file(path)
-            return self.load(workspace_id)
-        settings = WorkspaceSettings(workspace_id)
-        self.save(settings)
-        return settings
+        with self.locked(workspace_id):
+            path = self.path_for(workspace_id)
+            if path.exists():
+                _secure_file(path)
+                return self.load(workspace_id)
+            settings = WorkspaceSettings(workspace_id)
+            self.save(settings)
+            return settings
 
     def save(self, settings: WorkspaceSettings) -> None:
         """Validate and atomically write one profile with owner-only permissions."""
@@ -280,32 +291,45 @@ class WorkspaceSettingsStore:
             )
         _validate_flow_schedules(settings.flow_schedules)
         validate_auto_test_settings(settings.auto_test)
-        path = self.path_for(settings.workspace_id)
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            raise PreflightError(
-                f"Unable to create Lumon Workspace profile directory: {path.parent}"
-            ) from exc
-        _secure_directory(self.layout.root)
-        _secure_directory(self.layout.profiles)
-        _secure_directory(path.parent)
-        _atomic_write(path, _render(settings).encode("utf-8"), mode=0o600)
+        with self.locked(settings.workspace_id):
+            path = self.path_for(settings.workspace_id)
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise PreflightError(
+                    f"Unable to create Lumon Workspace profile directory: {path.parent}"
+                ) from exc
+            _secure_directory(self.layout.root)
+            _secure_directory(self.layout.profiles)
+            _secure_directory(path.parent)
+            atomic_write(path, _render(settings).encode("utf-8"), mode=0o600)
+
+    def is_default_profile(self, workspace_id: UUID) -> bool:
+        """Exact bytes only. Parsing could silently discard unknown secret fields."""
+        path = self.path_for(workspace_id)
+        expected = _render(WorkspaceSettings(workspace_id)).encode()
+        return (
+            path.resolve() == path
+            and path.is_file()
+            and path.stat().st_size == len(expected)
+            and path.read_bytes() == expected
+        )
 
     def remove(self, workspace_id: UUID) -> None:
         """Remove one user-level profile and any empty profile directories."""
 
-        path = self.path_for(workspace_id)
-        try:
-            path.unlink(missing_ok=True)
-            path.with_name("skills.json").unlink(missing_ok=True)
-            self._test_platforms_path(workspace_id).unlink(missing_ok=True)
-            if path.parent.is_dir() and not any(path.parent.iterdir()):
-                path.parent.rmdir()
-            if self.layout.profiles.is_dir() and not any(self.layout.profiles.iterdir()):
-                self.layout.profiles.rmdir()
-        except OSError as exc:
-            raise PreflightError(f"Unable to remove Workspace settings: {path}") from exc
+        with self.locked(workspace_id):
+            path = self.path_for(workspace_id)
+            try:
+                path.unlink(missing_ok=True)
+                path.with_name("skills.json").unlink(missing_ok=True)
+                self._test_platforms_path(workspace_id).unlink(missing_ok=True)
+                if path.parent.is_dir() and not any(path.parent.iterdir()):
+                    path.parent.rmdir()
+                if self.layout.profiles.is_dir() and not any(self.layout.profiles.iterdir()):
+                    self.layout.profiles.rmdir()
+            except OSError as exc:
+                raise PreflightError(f"Unable to remove Workspace settings: {path}") from exc
 
     def raw_snapshot(self, workspace_id: UUID) -> bytes | None:
         """Capture one profile's exact bytes for a surrounding transaction."""
@@ -321,14 +345,15 @@ class WorkspaceSettingsStore:
     def restore_raw(self, workspace_id: UUID, snapshot: bytes | None) -> None:
         """Restore or remove one profile after a failed transaction."""
 
-        path = self.path_for(workspace_id)
-        if snapshot is None:
-            try:
-                path.unlink(missing_ok=True)
-            except OSError as exc:
-                raise PreflightError(f"Unable to roll back Workspace settings: {path}") from exc
-            return
-        _atomic_write(path, snapshot, mode=0o600)
+        with self.locked(workspace_id):
+            path = self.path_for(workspace_id)
+            if snapshot is None:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as exc:
+                    raise PreflightError(f"Unable to roll back Workspace settings: {path}") from exc
+                return
+            atomic_write(path, snapshot, mode=0o600)
 
 
 def _with_saved_password(account: LoginProfile, saved: Mapping[UUID, SecretStr]) -> LoginProfile:
@@ -881,23 +906,3 @@ def _secure_file(path: Path) -> None:
         path.chmod(0o600)
     except OSError as exc:
         raise PreflightError(f"Unable to secure Workspace settings: {path}") from exc
-
-
-def _atomic_write(path: Path, content: bytes, mode: int) -> None:
-    temporary: Path | None = None
-    try:
-        descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-        temporary = Path(temporary_name)
-        os.fchmod(descriptor, mode)
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        temporary = None
-        path.chmod(mode)
-    except OSError as exc:
-        raise PreflightError(f"Unable to write Workspace settings: {path}") from exc
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)

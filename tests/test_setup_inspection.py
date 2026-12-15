@@ -35,11 +35,14 @@ class Commands:
         self.lark = subprocess.CompletedProcess(
             [], 0, json.dumps({"identities": {"user": {"available": True}}}), ""
         )
+        self.codex_environment: object = None
         self.calls: list[list[str]] = []
         self.failure: OSError | subprocess.TimeoutExpired | None = None
 
     def run(self, command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
         self.calls.append(command)
+        if command[0] == "/test/codex":
+            self.codex_environment = _options.get("env")
         if self.failure:
             raise self.failure
         if command[0] == "lark-cli":
@@ -133,9 +136,13 @@ def test_json_exit_zero_does_not_prove_valid_auth(commands: Commands, state: str
     assert SetupInspector(commands.run).inspect().checks[1].state == "needs_login"
 
 
-def test_codex_needs_login_differs_from_command_error(commands: Commands) -> None:
+def test_codex_needs_login_differs_from_command_error(commands: Commands, tmp_path: Path) -> None:
     commands.codex = subprocess.CompletedProcess([], 1, "", "Not logged in")
-    assert SetupInspector(commands.run).inspect().checks[2].state == "needs_login"
+    home = tmp_path / "state" / "codex-agent"
+    check = SetupInspector(commands.run, codex_home=home).inspect().checks[2]
+    assert check.state == "needs_login" and check.action == "lumon agent codex-login"
+    env = commands.codex_environment
+    assert isinstance(env, dict) and env["CODEX_HOME"] == env["CODEX_SQLITE_HOME"] == str(home)
     commands.codex.stderr = "private-upstream-error"
     report = SetupInspector(commands.run).inspect()
     assert report.checks[2].state == "error"

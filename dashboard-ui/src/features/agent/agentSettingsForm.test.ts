@@ -52,6 +52,7 @@ describe("Agent settings form", () => {
   });
 
   const saved: AgentSettings = {
+  daemon_running: false, daemon_pid: null,
     enabled: false, default_workspace_id: null, agent_provider: "codex",
     agent_model: "saved-model", agent_reasoning_effort: "medium", feishu_app_id: "cli_saved",
     feishu_app_configured: true, feishu_app_secret_masked: "masked-app-secret",

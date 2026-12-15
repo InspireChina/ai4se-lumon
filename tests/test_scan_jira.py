@@ -51,7 +51,7 @@ def _reply(data: object, **metadata: object) -> tuple[int, bytes]:
     return 0, json.dumps({"data": data, **metadata}).encode()
 
 
-def _fields() -> dict[str, object]:
+def _fields() -> dict[str, list[dict[str, object]]]:
     return {
         "fields": [
             {"fieldId": "summary", "required": True, "schema": {}, "operations": ["set"]},
@@ -163,10 +163,16 @@ class _Twg:
             }.get(self.outcome, [{"id": 20, "state": "active"}])
             return _reply({"sprints": sprints, "startAt": 0, "isLast": True})
         if args[:2] == ("field", "create-metadata"):
-            return _reply({"fields": []} if self.outcome == "no-field" else _fields())
+            fields = _fields()
+            if self.outcome == "labels-required":
+                fields["fields"].append({"key": "labels", "required": True, "schema": {}})
+            return _reply({"fields": []} if self.outcome == "no-field" else fields)
         if args[0] == "query":
             assert "project = TEST AND issuetype = Bug" in args[2]
             assert "SCAN-APP-COUNTER" in args[2]
+            if self.created:
+                assert "text ~" in args[2]
+                return _reply({"issues": [self.created]}, pageInfo={"hasNextPage": False})
             issues = (
                 [
                     {
@@ -185,12 +191,14 @@ class _Twg:
         if args[0] == "create":
             return self.create(args)
         assert args[:3] == ("get", "TEST-10", "--fields")
+        assert "labels" not in args[3].split(",")
         assert _SPRINT_FIELD in args[3]
         return _reply([self.created])
 
     def create(self, args: tuple[str, ...]) -> tuple[int, bytes]:
         assert self.records[-1].status == "unknown"
         assert args[1:5] == ("--space", "TEST", "--type", "Bug")
+        assert "--labels" not in args
         assert json.loads(args[args.index("--fields-json") + 1]) == {_SPRINT_FIELD: 20}
         assert args[args.index("--description-format") + 1] == "markdown"
         self.description_path = Path(args[args.index("--description-file") + 1])
@@ -207,7 +215,6 @@ class _Twg:
             "issuetype": {"name": "Bug"},
             "summary": args[args.index("--summary") + 1],
             "description": {"type": "doc", "content": [{"type": "text", "text": description}]},
-            "labels": args[args.index("--labels") + 1].split(","),
             _SPRINT_FIELD: [{"id": 19, "state": "closed"}]
             if self.outcome == "wrong-sprint"
             else [{"id": 20, "state": "active"}],
@@ -253,6 +260,14 @@ def test_auto_scan_creates_bug_in_the_discovered_sprint_and_verifies_readback(
     assert twg.description_path and not twg.description_path.exists()
 
 
+def test_auto_scan_reuses_a_bug_created_without_labels(monkeypatch: pytest.MonkeyPatch) -> None:
+    twg = _Twg()
+    assert twg.publish(monkeypatch).status == "created"
+    result = twg.publish(monkeypatch)
+    assert result.status == "existing" and result.jira_key == "TEST-10"
+    assert sum(call[:2] == ("workitem", "create") for call in twg.calls) == 1
+
+
 def test_auto_scan_reuses_a_legacy_bug_with_the_same_finding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -290,6 +305,7 @@ def test_auto_scan_does_not_publish_ambiguous_finding_ids(monkeypatch: pytest.Mo
         ("multiple", "2 active sprints"),
         ("incomplete", "incomplete board or sprint list"),
         ("no-field", "does not offer a Sprint field"),
+        ("labels-required", "requires an additional field"),
     ],
 )
 def test_auto_scan_does_not_create_a_backlog_bug_without_an_active_sprint(

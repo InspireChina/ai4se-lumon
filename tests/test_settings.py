@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import stat
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -345,3 +347,19 @@ def test_settings_reject_credentials_and_mask_webhook_token(tmp_path: Path) -> N
         masked_webhook_url("https://user:secret@open.feishu.cn/open-apis/bot/v2/hook/token")
         == "https://open.feishu.cn/open-apis/bot/v2/hook/t***n"
     )
+
+
+def test_profile_transactions_preserve_concurrent_schedule_edits(tmp_path: Path) -> None:
+    workspace_id = uuid4()
+
+    def add_schedule(index: int) -> None:
+        store = WorkspaceSettingsStore(tmp_path)
+        with store.locked(workspace_id):
+            current = store.load(workspace_id)
+            schedule = FlowScheduleSettings(f"example-{index}")
+            store.save(replace(current, flow_schedules=(*current.flow_schedules, schedule)))
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        list(pool.map(add_schedule, range(12)))
+    schedules = WorkspaceSettingsStore(tmp_path).load(workspace_id).flow_schedules
+    assert {s.flow_id for s in schedules} == {f"example-{i}" for i in range(12)}

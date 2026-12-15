@@ -26,24 +26,43 @@ class JiraDeliveryCandidate:
     blocker_reply_ids: tuple[str, ...] = ()
 
 
-class _Issue(BaseModel):
+PAGE_SIZE = 50
+
+
+class JiraMatch(BaseModel):
     model_config = ConfigDict(strict=True)
 
     key: str = Field(pattern=r"^[A-Z][A-Z0-9_]*-[1-9][0-9]*$", max_length=128)
     summary: str = Field(min_length=1, max_length=500)
+    updated: AwareDatetime | None = None
+
+
+class _PageInfo(BaseModel):
+    hasNextPage: bool
+    nextCursor: str | None = None
 
 
 class _Page(BaseModel):
     model_config = ConfigDict(strict=True)
 
-    issues: list[_Issue] = Field(max_length=1)
+    issues: list[JiraMatch] = Field(max_length=PAGE_SIZE)
+    isLast: bool | None = None
 
 
 class _Response(BaseModel):
     model_config = ConfigDict(strict=True)
 
     data: _Page
+    pageInfo: _PageInfo | None = None
+    ok: bool = True
     errors: list[object] = Field(default_factory=list[object], max_length=0)
+
+    def matches(self, limit: int) -> list[JiraMatch]:
+        issues = self.data.issues
+        more = self.data.isLast is False or (self.pageInfo and self.pageInfo.hasNextPage)
+        if not self.ok or len(issues) > limit or (more and len(issues) < limit):
+            raise ValueError("Invalid or incomplete Jira search.")
+        return issues
 
 
 class _Status(BaseModel):
@@ -75,11 +94,6 @@ class _History(BaseModel):
     created: datetime
     items: list[_Change]
     author: _Author | None = None
-
-
-class _PageInfo(BaseModel):
-    hasNextPage: bool
-    nextCursor: str | None = None
 
 
 class _HistoryResponse(BaseModel):
@@ -125,11 +139,14 @@ def scope_delivery_query(jql: str, project: str) -> str:
 def _exclude_claimed(jql: str, keys: frozenset[str]) -> str:
     if not keys:
         return jql
+    if len(keys) > 32:
+        return jql
     if any(not re.fullmatch(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*", key) for key in keys):
         raise ValueError("Invalid receipt key")
     clause, sorting = split_jql(jql)
     excluded = ", ".join(sorted(keys))
-    return validate_delivery_jql(f"({clause}) AND key NOT IN ({excluded}) {sorting}".strip())
+    filtered = f"({clause}) AND key NOT IN ({excluded}) {sorting}".strip()
+    return filtered if len(filtered) <= 8000 else jql
 
 
 class JiraDeliveryTrigger:
@@ -161,7 +178,7 @@ class JiraDeliveryTrigger:
             raise PreflightError("Configure Auto Delivery's Jira site and trigger JQL in Settings.")
         try:
             return await asyncio.wait_for(
-                self._find(site, _exclude_claimed(jql, excluded_keys), excluded_keys),
+                self._find(site, jql, excluded_keys),
                 timeout=self.timeout_seconds,
             )
         except TimeoutError as exc:
@@ -180,7 +197,18 @@ class JiraDeliveryTrigger:
     async def _find(
         self, site: str, jql: str, excluded_keys: frozenset[str]
     ) -> JiraDeliveryCandidate | None:
-        page = await self._search(site, jql)
+        filtered = _exclude_claimed(jql, excluded_keys)
+        if excluded_keys and filtered == jql:
+            matches = await self.search_page(site, jql)
+            for match in matches:
+                if match.key not in excluded_keys:
+                    return JiraDeliveryCandidate(
+                        match.key, match.summary, f"https://{site}/browse/{match.key}"
+                    )
+            if len(matches) == PAGE_SIZE:
+                raise PreflightError("Jira search needs another page.")
+            return None
+        page = await self._search(site, filtered)
         if not page.issues:
             return None
         issue = page.issues[0]
@@ -192,7 +220,43 @@ class JiraDeliveryTrigger:
         payload = await self._read(
             "query", "--jql", jql, "--fields", "summary", "--first", "1", site=site
         )
-        return _Response.model_validate_json(payload).data
+        reply = _Response.model_validate_json(payload)
+        reply.matches(1)
+        return reply.data
+
+    async def search_page(
+        self, jira_site: str, trigger_jql: str, *, ordered: bool = False, after: str | None = None
+    ) -> tuple[JiraMatch, ...]:
+        """TWG may omit paging metadata. Seek by key in a separate ordered sweep."""
+        site = validate_delivery_jira_site(jira_site)
+        jql = validate_delivery_jql(trigger_jql)
+        if not site or not jql:
+            raise PreflightError("Configure Auto Delivery's Jira site and trigger JQL in Settings.")
+        if ordered:
+            predicate, _ = split_jql(jql)
+            if after is not None:
+                if not re.fullmatch(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*", after):
+                    raise PreflightError("Invalid Delivery search position.")
+                predicate = f"({predicate}) AND key > {after}"
+            jql = validate_delivery_jql(f"{predicate} ORDER BY key ASC")
+        try:
+            payload = await self._read(
+                "query",
+                "--jql",
+                jql,
+                "--fields",
+                "summary,updated",
+                "--first",
+                str(PAGE_SIZE),
+                site=site,
+            )
+            issues = _Response.model_validate_json(payload).matches(PAGE_SIZE)
+            keys = {issue.key for issue in issues}
+            if len(keys) != len(issues) or after in keys:
+                raise ValueError("Jira search did not advance.")
+            return tuple(issues)
+        except (OSError, ValueError) as exc:
+            raise PreflightError("Unable to read the Jira candidate page.") from exc
 
     async def reentered(
         self,
@@ -211,20 +275,15 @@ class JiraDeliveryTrigger:
         site = validate_delivery_jira_site(jira_site)
         if not re.fullmatch(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*", key):
             raise PreflightError("Invalid Delivery Jira key.")
-        clause = _exclude_claimed(validate_delivery_jql(trigger_jql), frozenset())
+        clause = validate_delivery_jql(trigger_jql)
         predicate = re.sub(r"'[^'\\]*(?:\\.[^'\\]*)*'|\"[^\"\\]*(?:\\.[^\"\\]*)*\"", "?", clause)
         if re.search(r"\bstatus\s*(?:=|in\s*\()", predicate, re.I) is None:
             return None  # No explicit entry state: a move to Block must not authorize a retry.
-        # Nest the predicate without ORDER BY; a key-specific query needs no sorting.
-        tokens = re.finditer(
-            r"'[^'\\]*(?:\\.[^'\\]*)*'|\"[^\"\\]*(?:\\.[^\"\\]*)*\"|\border\s+by\b", clause, re.I
-        )
-        order = next(
-            (token.start() for token in tokens if token.group()[0] not in "'\""), len(clause)
-        )
+        query, _ = split_jql(clause)
+        scoped = f"({query}) AND key = {key}"
         try:
             async with asyncio.timeout(self.timeout_seconds):
-                match = await self._search(site, f"({clause[:order].strip()}) AND key = {key}")
+                match = await self._search(site, validate_delivery_jql(scoped))
                 if not match.issues:
                     return None
                 if match.issues[0].key != key:

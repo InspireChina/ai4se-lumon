@@ -16,7 +16,9 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from lumon.errors import PreflightError
 from lumon.scenarios import Feature as Feature
+from lumon.tools.storage import connect_sqlite
 
 _logger = logging.getLogger(__name__)
 
@@ -195,7 +197,7 @@ def _save(root: Path, record: UsageRecord) -> None:
     try:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         path.touch(mode=0o600, exist_ok=True)
-        with closing(sqlite3.connect(path, timeout=0.25)) as connection, connection:
+        with closing(connect_sqlite(path)) as connection, connection:
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS executions (
                      id INTEGER PRIMARY KEY, workspace TEXT NOT NULL, started TEXT NOT NULL,
@@ -207,7 +209,7 @@ def _save(root: Path, record: UsageRecord) -> None:
                 "INSERT INTO executions (workspace, started, payload) VALUES (?, ?, ?)",
                 (str(record.workspace_id), record.started_at.isoformat(), record.model_dump_json()),
             )
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error, PreflightError):
         # An unavailable metrics store must never interrupt the user's actual work.
         _logger.warning("Could not persist Lumon token usage.")
 
@@ -236,7 +238,7 @@ def usage_page(
         before if before is not None else 2**63 - 1,
         limit + 1,
     )
-    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as connection:
+    with closing(connect_sqlite(path, readonly=True)) as connection:
         rows = connection.execute(query, params).fetchall()
     for _, payload in rows[:limit]:
         try:

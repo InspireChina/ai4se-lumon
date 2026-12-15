@@ -49,7 +49,7 @@ def workspace(
     def forbidden_runner(_config: AgentConfig) -> NoReturn:
         pytest.fail("No Codex runner may be created for this trigger check.")
 
-    monkeypatch.setattr("lumon.cli.commands.delivery.create_agent_runner", forbidden_runner)
+    monkeypatch.setattr("lumon.delivery.execution.create_agent_runner", forbidden_runner)
     return root, workspace_id, store
 
 

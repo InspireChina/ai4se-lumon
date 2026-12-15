@@ -51,7 +51,7 @@ class DeliveryService:
     ) -> None:
         self.settings_store = settings_store or WorkspaceSettingsStore()
         self.webhook_sender = webhook_sender or FeishuWebhookSender()
-        self.run_store = run_store or DeliveryRunStore()
+        self.run_store = run_store or DeliveryRunStore(self.settings_store.layout.root)
         self.now = now or (lambda: datetime.now(UTC))
 
     def start(self, workspace: Path, workspace_id: UUID, run: DeliveryRun) -> DeliveryNotification:
@@ -69,6 +69,11 @@ class DeliveryService:
             poll = self.run_store.load_poll(workspace, run.poll_id)
             if poll.workspace_id != workspace_id or poll.state != DeliveryPollState.RUNNING:
                 raise PreflightError("Delivery poll is not active for this Workspace.")
+            claims = self.run_store.index(workspace).lookup(
+                workspace_id, settings.auto_delivery, [run.story_key.upper()]
+            )
+            if claims:
+                raise PreflightError("This Story already has a Delivery receipt.")
             run = replace(run, agent_session_id=self.run_store.load_session(workspace, run.poll_id))
         self.run_store.save(workspace, run)
         self.run_store.record_activity(
@@ -95,25 +100,21 @@ class DeliveryService:
     def recover_interrupted_polls(self, workspace: Path, workspace_id: UUID) -> None:
         """Recover under the receipt lock without retrying work or sending notifications."""
 
-        abandoned: set[str] = set()
         detail = "Auto Delivery was interrupted; no active poll holds the Workspace lock."
-        for poll in self.run_store.list_polls(workspace):
+        for poll_id in self.run_store.index(workspace).running(workspace_id):
+            poll = self.run_store.load_poll(workspace, poll_id)
             if poll.state != DeliveryPollState.RUNNING or poll.workspace_id != workspace_id:
                 continue
-            abandoned.add(poll.run_id)
+            for run in self.run_store.for_poll(workspace, poll_id):
+                if run.state == DeliveryState.RUNNING and run.workspace_id == workspace_id:
+                    self.run_store.save(
+                        workspace,
+                        replace(run, state=DeliveryState.FAILED, reason=detail, detail=detail),
+                    )
+            # Keep the parent discoverable until all its interrupted claims are safe.
             self.run_store.save_poll(
                 workspace, replace(poll, state=DeliveryPollState.FAILED, detail=detail)
             )
-        for run in self.run_store.list(workspace):
-            if (
-                run.state == DeliveryState.RUNNING
-                and run.poll_id in abandoned
-                and run.workspace_id == workspace_id
-            ):
-                self.run_store.save(
-                    workspace,
-                    replace(run, state=DeliveryState.FAILED, reason=detail, detail=detail),
-                )
 
     def complete(
         self,

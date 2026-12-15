@@ -20,18 +20,20 @@ from pydantic import ValidationError
 from lumon.agents.agent.config import AgentConfig
 from lumon.agents.agent.runner import agent_codex_environment
 from lumon.auto_test.config import IDENTIFIER_PATTERN
+from lumon.auto_test.diagnostics import RunLog
 from lumon.auto_test.ios_host import IosHost
 from lumon.auto_test.process import build_environment
 from lumon.errors import LumonError, PreflightError
 from lumon.tools.codex import CodexTool
 from lumon.tools.codex_mcp import CodexMcpManager
 from lumon.tools.codex_rpc import CodexRpc, CodexRpcError
-from lumon.version import __version__
 
 if TYPE_CHECKING:
     from lumon.auto_test.story import StoryAgent
 
 COMPUTER_USE_SERVER = "computer-use"
+_COMPUTER_UNRESPONSIVE_SECONDS = 90
+_MAX_RECONNECTIONS = 2
 _COMPUTER_USE_CLIENT = Path(
     "Codex Computer Use.app/Contents/SharedSupport/SkyComputerUseClient.app/"
     "Contents/MacOS/SkyComputerUseClient"
@@ -64,6 +66,31 @@ class AutoTestTool:
     handle: Callable[[object], Awaitable[dict[str, str]]]
     max_calls: int | None
     describe: Callable[[], Awaitable[str]] | None = None
+
+
+@dataclass(slots=True)
+class ComputerUseRecovery:
+    """One simulator attempt. Keep the story alive when its tool transport stalls."""
+
+    reconnect: Callable[[], Awaitable[None]]
+    read_only: bool
+    log: RunLog | None
+    reconnections: int = 0
+    needs_screen: bool = False
+    uncertain_action: bool = False
+
+    def restriction(self, tool: str) -> str | None:
+        if tool == f"{COMPUTER_USE_SERVER}/get_app_state":
+            return None
+        if self.needs_screen:
+            return "Call get_app_state on the original simulator before any further action."
+        if self.uncertain_action and not self.read_only:
+            return "An action may have taken effect. Only inspect the screen. Never resubmit."
+        return None
+
+    def note(self, message: str) -> None:
+        if self.log is not None:
+            self.log.append(f"Computer Use · {message}\n")
 
 
 class CommandEvidence:
@@ -106,7 +133,7 @@ class CodexTestRunner:
         output_schema: dict[str, object],
         *,
         instructions: str,
-        timeout: float,
+        timeout: float | None,
         screenshot: bytes | None = None,
     ) -> str:
         async with self.session() as session:
@@ -135,8 +162,10 @@ class CodexTestRunner:
 
     async def _workspace_mcp_configs(self, workspace: Path) -> dict[str, dict[str, object]]:
         environment = build_environment()
-        if codex_home := os.environ.get("CODEX_HOME"):
-            environment["CODEX_HOME"] = codex_home
+        profile = self.cli.environment or os.environ
+        for key in ("CODEX_HOME", "CODEX_SQLITE_HOME"):
+            if location := profile.get(key):
+                environment[key] = location
         manager = CodexMcpManager(self.cli.binary, environment=environment)
         return await manager.configured_servers(workspace)
 
@@ -196,6 +225,7 @@ class CodexTestSession:
         self.workspace_mcp_configs = workspace_mcp_configs
         self.workspace = workspace
         self.computer_use = computer_use
+        self.recovery: ComputerUseRecovery | None = None
         self.shell = shell
         self.commands = CommandEvidence()
         self._mcp_tools: dict[str, frozenset[str]] = {}
@@ -229,7 +259,7 @@ class CodexTestSession:
         output_schema: dict[str, object],
         *,
         instructions: str,
-        timeout: float,
+        timeout: float | None,
         screenshot: bytes | None = None,
     ) -> str:
         inputs: list[dict[str, str]] = [{"type": "text", "text": prompt}]
@@ -329,22 +359,35 @@ class CodexTestSession:
         self, thread: str, server: str, name: str, descriptor: dict[str, object]
     ) -> AutoTestTool:
         async def call(arguments: object) -> dict[str, str]:
-            params = {"threadId": thread, "server": server, "tool": name, "arguments": arguments}
+            # A reconnect replaces the helper thread, not the story or its tool catalog.
+            params = {
+                "threadId": self.thread_id or thread,
+                "server": server,
+                "tool": name,
+                "arguments": arguments,
+            }
             # Check scope before dispatch, including the host app on Computer Use calls.
             self._record_call(params)
-            response = await self.rpc.request("mcpServer/tool/call", params)
+            if self.recovery is not None and server == COMPUTER_USE_SERVER:
+                response = await self._computer_request(self.recovery, name, params)
+                if response is None:
+                    return {
+                        "type": "inputText",
+                        "text": (
+                            f"No reply from {name}. The operation may have taken effect. "
+                            "Call get_app_state on the same simulator now. Do not repeat the "
+                            "action. Verify the result on the fresh screen or report review."
+                        ),
+                    }
+            else:
+                response = await self.rpc.request("mcpServer/tool/call", params)
             self._record_call({**params, "status": "completed", "result": response})
             content = response.get("content")
-            if self.computer_use and isinstance(content, list):
-                for item in cast(list[object], content):
-                    block = _fields(item)
-                    mime, image = block.get("mimeType"), block.get("data")
-                    if (
-                        block.get("type") == "image"
-                        and mime in ("image/png", "image/jpeg")
-                        and isinstance(image, str)
-                    ):
-                        return {"type": "inputImage", "imageUrl": f"data:{mime};base64,{image}"}
+            if self.computer_use and not response.get("isError"):
+                if image := _computer_image(content):
+                    if self.recovery and name == "get_app_state":
+                        self.recovery.needs_screen = False
+                    return {"type": "inputImage", "imageUrl": image}
             payload = response.get("structuredContent") or response.get("content")
             report = {"isError": response.get("isError") is True, "content": payload}
             text = json.dumps(report, ensure_ascii=False)[:65536]
@@ -359,6 +402,50 @@ class CodexTestSession:
             call,
             None,
         )
+
+    async def _computer_request(
+        self, recovery: ComputerUseRecovery, name: str, params: dict[str, object]
+    ) -> dict[str, object] | None:
+        started = asyncio.get_running_loop().time()
+        try:
+            response = await self.rpc.request(
+                "mcpServer/tool/call", params, timeout=_COMPUTER_UNRESPONSIVE_SECONDS
+            )
+        except TimeoutError:
+            recovery.note(f"{name} did not respond in {_COMPUTER_UNRESPONSIVE_SECONDS}s")
+        except CodexRpcError as exc:
+            if exc.code is not None:
+                raise
+            recovery.note(f"{name} lost the Computer Use connection")
+        else:
+            elapsed = asyncio.get_running_loop().time() - started
+            state = "error" if response.get("isError") else "returned"
+            recovery.note(f"{name} {state} in {elapsed:.1f}s")
+            return response
+        await self._recover_computer(recovery, name)
+        return None
+
+    async def _recover_computer(self, recovery: ComputerUseRecovery, name: str) -> None:
+        if recovery.reconnections >= _MAX_RECONNECTIONS:
+            raise PreflightError("Computer Use stopped responding after two reconnections.")
+        recovery.reconnections += 1
+        recovery.needs_screen = True
+        if name not in {"list_apps", "get_app_state"}:
+            recovery.uncertain_action = True
+        self.successful_mcp_servers.clear()
+        # Stop the old helper before reconnecting. A lost reply does not undo a click.
+        await self.rpc.close()
+        self.rpc = CodexRpc(allow_tool_calls=True)
+        self.thread_id = None
+        try:
+            await recovery.reconnect()
+            thread = await self._thread(None, "")
+            tools = await self._server_tools(thread, COMPUTER_USE_SERVER)
+            if "get_app_state" not in tools:
+                raise PreflightError("Computer Use cannot inspect the reconnected simulator.")
+        except (TimeoutError, CodexRpcError, OSError) as exc:
+            raise PreflightError("Computer Use could not reconnect to the simulator.") from exc
+        recovery.note(f"Reconnected to the same simulator ({recovery.reconnections})")
 
     def _record_call(self, item: dict[str, object]) -> None:
         _record_mcp_call(
@@ -390,14 +477,7 @@ class CodexTestSession:
         return self.thread_id
 
     async def _start_thread(self, tool: AutoTestTool | None, instructions: str) -> str:
-        await self.rpc.request(
-            "initialize",
-            {
-                "clientInfo": {"name": "lumon", "title": "Lumon", "version": __version__},
-                "capabilities": {"experimentalApi": True},
-            },
-        )
-        await self.rpc.send({"method": "initialized", "params": {}})
+        await self.rpc.initialize(experimental=True)
         settings = await self.rpc.request("config/read", {"cwd": str(self.scratch)})
         config = _fields(settings.get("config"))
         if not config:
@@ -542,6 +622,19 @@ class CodexTestSession:
             for descriptor in _fields(server.get("tools")).values()
             if isinstance(tool := _fields(descriptor).get("name"), str) and tool
         }
+
+
+def _computer_image(content: object) -> str | None:
+    if not isinstance(content, list):
+        return None
+    for item in cast(list[object], content):
+        block = _fields(item)
+        mime, image = block.get("mimeType"), block.get("data")
+        if block.get("type") != "image" or mime not in ("image/png", "image/jpeg"):
+            continue
+        if isinstance(image, str) and image:
+            return f"data:{mime};base64,{image}"
+    return None
 
 
 def _qa_mcp_config(name: str, config: dict[str, object]) -> bool:

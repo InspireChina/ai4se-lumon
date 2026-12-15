@@ -8,8 +8,11 @@ import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import cast
 
+from lumon.agents.agent.config import AgentConfigStore
+from lumon.agents.agent.runner import agent_codex_environment
 from lumon.tools.codex import resolve_codex_binary
 from lumon.tools.github_auth import CommandRunner, DependencyState, github_authentication
 from lumon.tools.github_repositories import resolve_github_binary
@@ -87,7 +90,10 @@ def _lark_cli_state(run: CommandRunner) -> DependencyState:
 class SetupInspector:
     """Inspect executable and login boundaries without starting an Agent."""
 
-    def __init__(self, runner: CommandRunner | None = None) -> None:
+    def __init__(
+        self, runner: CommandRunner | None = None, *, codex_home: Path | None = None
+    ) -> None:
+        self.codex_home = codex_home or AgentConfigStore().codex_home
         self._run = runner or subprocess.run
 
     def inspect(self) -> SetupReport:
@@ -133,16 +139,17 @@ class SetupInspector:
         try:
             result = self._run(
                 [binary, "login", "status"],
+                env=agent_codex_environment(self.codex_home),
                 capture_output=True,
                 text=True,
                 check=False,
                 timeout=10,
             )
         except (OSError, subprocess.TimeoutExpired):
-            return DependencyCheck("codex", "error", "codex login status", documentation)
+            return DependencyCheck("codex", "error", "lumon agent doctor", documentation)
         if result.returncode == 0:
             return DependencyCheck("codex", "ready", documentation_url=documentation)
         # A non-zero status can be a CLI failure, not only a missing login.
         if "not logged in" in (result.stdout + result.stderr).lower():
-            return DependencyCheck("codex", "needs_login", "codex login", documentation)
-        return DependencyCheck("codex", "error", "codex login status", documentation)
+            return DependencyCheck("codex", "needs_login", "lumon agent codex-login", documentation)
+        return DependencyCheck("codex", "error", "lumon agent doctor", documentation)

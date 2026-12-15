@@ -329,6 +329,7 @@ class TestRun(Record):
     total_steps: int | None = None
     blocked_origins: tuple[str, ...] = ()
     has_log: bool = False
+    evidence_expired: bool = Field(default=False, exclude=True)
     revisions: tuple[Revision, ...] = ()
     builds: dict[str, str] = Field(default_factory=dict)
     plan: CasePlan | None = None

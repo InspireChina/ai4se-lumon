@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 import tempfile
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
 from importlib.resources import files
@@ -14,6 +15,7 @@ from uuid import UUID
 
 from lumon.errors import InitializationError, InvalidInputError, PreflightError
 from lumon.skills.installer import SkillInstaller, SkillInstallResult, SkillPreview
+from lumon.tools.storage import transaction
 from lumon.version import __version__
 from lumon.workspace.config import WorkspaceConfig, load_workspace_config
 from lumon.workspace.layout import WorkspaceLayout
@@ -92,7 +94,7 @@ class WorkspaceInitializer:
         self.skill_installer = skill_installer or SkillInstaller()
         self.repository_provisioner = repository_provisioner or RepositoryProvisioner()
         self.registry = registry or WorkspaceRegistry()
-        self.settings_store = settings_store or WorkspaceSettingsStore()
+        self.settings_store = settings_store or WorkspaceSettingsStore(self.registry.layout.root)
         self.now = now
         self.lumon_version = lumon_version
 
@@ -150,34 +152,33 @@ class WorkspaceInitializer:
         )
 
     def _execute(self, plan: _InitializationPlan) -> InitResult:
-        state = _InitializationState(registry_snapshot=self.registry.raw_snapshot())
-        try:
-            if plan.refresh_only:
-                return self._refresh_existing(plan, state)
-            preparations = self._prepare_workspace(plan, state)
-            state.skill_result = self.skill_installer.install()
-            self._commit_workspace(plan, state)
-            self._verify_workspace(plan.layout, plan.name)
-            self._capture_user_state(plan, state)
-            self._register_workspace(plan.layout)
-            return self._initialization_result(plan, state, preparations)
-        except Exception as exc:
-            self._rollback(plan, state)
-            if isinstance(exc, _PRESERVED_ERRORS):
-                raise
-            raise InitializationError(f"Unable to initialize Workspace: {plan.target}") from exc
-        finally:
-            self._cleanup_stage(state)
-
-    def _refresh_existing(
-        self, plan: _InitializationPlan, state: _InitializationState
-    ) -> InitResult:
-        """Refresh Skills and user registration for an existing Workspace."""
-
-        state.skill_result = self.skill_installer.install()
-        self._capture_user_state(plan, state)
-        self._register_workspace(plan.layout)
-        return self._result_for_existing(plan.layout, self._require_skill_result(state))
+        state = _InitializationState(registry_snapshot=None)
+        with ExitStack() as locks:
+            try:
+                preparations = () if plan.refresh_only else self._prepare_workspace(plan, state)
+                state.skill_result = self.skill_installer.install()
+                if not plan.refresh_only:
+                    if plan.state == "managed":
+                        directory = plan.layout.workspace_config.parent
+                        locks.enter_context(transaction(directory / ".repository-settings.lock"))
+                    self._commit_workspace(plan, state)
+                    self._verify_workspace(plan.layout, plan.name)
+                workspace_id = load_manifest(plan.layout.manifest).workspace_id
+                locks.enter_context(self.registry.locked())
+                locks.enter_context(self.settings_store.locked(workspace_id))
+                state.registry_snapshot = self.registry.raw_snapshot()
+                self._capture_user_state(plan, state)
+                self._register_workspace(plan.layout)
+                if plan.refresh_only:
+                    return self._result_for_existing(plan.layout, state.skill_result)
+                return self._initialization_result(plan, state, preparations)
+            except Exception as exc:
+                self._rollback(plan, state)
+                if isinstance(exc, _PRESERVED_ERRORS):
+                    raise
+                raise InitializationError(f"Unable to initialize Workspace: {plan.target}") from exc
+            finally:
+                self._cleanup_stage(state)
 
     def _prepare_workspace(
         self, plan: _InitializationPlan, state: _InitializationState
@@ -227,6 +228,9 @@ class WorkspaceInitializer:
 
         stage = self._require_stage(state)
         if plan.state == "managed":
+            current = load_workspace_config(plan.layout.workspace_config)
+            if current.repositories != plan.existing_records or current.name != plan.name:
+                raise PreflightError("Repository settings changed. Retry initialization.")
             previous_config = plan.layout.workspace_config.read_bytes()
             committed_paths, parent_created = self._commit_staged_repositories(stage, plan.layout)
             commit_state = _CommitState(

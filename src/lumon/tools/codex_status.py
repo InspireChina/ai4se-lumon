@@ -8,9 +8,10 @@ import re
 import subprocess
 import time
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import partial
 
 from pydantic import BaseModel, Field
 
@@ -54,12 +55,13 @@ class CodexCliUpdateChecker:
         self,
         binary: str | None = None,
         *,
+        environment: Mapping[str, str] | None = None,
         version_reader: Callable[[str], str] | None = None,
         latest_reader: Callable[[], str] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.binary = binary or resolve_codex_binary()
-        self._version_reader = version_reader or _read_cli_version
+        self._version_reader = version_reader or partial(_read_cli_version, environment=environment)
         self._latest_reader = latest_reader or _read_latest_version
         self._clock = clock
         self._cached_release: tuple[float, str | None] | None = None
@@ -108,9 +110,10 @@ def _version_order(version: str) -> tuple[int, int, int, bool]:
     return int(major), int(minor), int(patch), match[2] is None
 
 
-def _read_cli_version(binary: str) -> str:
+def _read_cli_version(binary: str, *, environment: Mapping[str, str] | None = None) -> str:
     completed = subprocess.run(
         [binary, "--version"],
+        env=environment,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         text=True,

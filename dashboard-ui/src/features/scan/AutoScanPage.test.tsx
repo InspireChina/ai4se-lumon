@@ -200,7 +200,10 @@ it("discovers a newly requested scan while the start request is still pending", 
     await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
     expect(container.querySelector(".scan-progress-panel .is-running")).not.toBeNull();
     expect(scan.disabled).toBe(true);
-    await act(async () => finish({ ...active, state: "completed", phase: "completed", duration_seconds: 4 }));
+    await act(async () => finish({ ...active, phase: "prepare" }));
+    expect(scan.disabled).toBe(true);
+    list.mockResolvedValue([{ ...active, state: "completed", phase: "completed", duration_seconds: 4 }]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
     expect(container.querySelector(".scan-progress-duration")?.textContent).toBe("0m4s");
     expect(container.querySelector(".scan-progress-panel .is-running")).toBeNull();
     expect(scan.disabled).toBe(false);

@@ -116,7 +116,10 @@ def test_flow_poll_rejects_an_overlapping_run(
             await asyncio.to_thread(release.wait, 5)
             return AgentResult(status="succeeded", final_text="done")
 
-    def create_blocking_runner(_config: AgentConfig | None) -> _BlockingRunner:
+    def create_blocking_runner(
+        _config: AgentConfig | None, *, codex_home: Path, ephemeral: bool
+    ) -> _BlockingRunner:
+        assert ephemeral
         return _BlockingRunner()
 
     monkeypatch.setattr(flow_service, "create_agent_runner", create_blocking_runner)

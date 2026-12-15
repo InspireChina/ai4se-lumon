@@ -21,7 +21,6 @@ from lumon.tools.github_mcp_proxy import (
     workspace_github_hosts,
     workspace_mcp_config,
 )
-from lumon.version import __version__
 
 _NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
@@ -258,12 +257,7 @@ class CodexMcpManager:
                 await rpc.start(self.binary, workspace, self.environment, config=config)
             else:
                 await rpc.start(self.binary, workspace, self.environment)
-            await rpc.request(
-                "initialize",
-                {"clientInfo": {"name": "lumon", "title": "Lumon", "version": __version__}},
-                timeout=15,
-            )
-            await rpc.send({"method": "initialized"})
+            await rpc.initialize(timeout=15)
             yield rpc
         except (OSError, TimeoutError, CodexRpcError, ValidationError, ValueError) as exc:
             raise AgentRuntimeError(

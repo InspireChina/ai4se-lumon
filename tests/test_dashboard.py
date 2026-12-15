@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import os
 import socket
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
@@ -651,6 +652,8 @@ def test_agent_settings_are_available_with_safe_defaults(
 
     assert response.status_code == 200
     assert response.json() == {
+        "daemon_pid": None,
+        "daemon_running": False,
         "enabled": False,
         "default_workspace_id": None,
         "agent_provider": "codex",
@@ -2520,3 +2523,17 @@ def test_auto_test_detail_and_log_support_old_receipts_and_block_unsafe_paths(
     assert not client.get(path).json()["has_log"]
     store.save(run.model_copy(update={"workspace_id": uuid4()}))
     assert client.get(path + "/log").is_error
+
+
+def test_dashboard_reports_live_and_stale_daemon_without_modifying_pid(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    pid = service.registry.layout.root / "agent.pid"
+    pid.parent.mkdir(exist_ok=True)
+    client = _client(service)
+    pid.write_text(str(os.getpid()))
+    live = client.get("/api/agent/settings").json()
+    assert live["daemon_running"] and live["daemon_pid"] == os.getpid()
+    pid.write_text("2147483647")
+    stopped = client.get("/api/agent/settings").json()
+    assert not stopped["daemon_running"] and stopped["daemon_pid"] is None
+    assert pid.exists()

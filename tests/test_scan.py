@@ -22,6 +22,7 @@ from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi.testclient import TestClient
 
 from lumon.agents.agent.config import AgentConfig, AgentConfigStore
 from lumon.agents.agent.model import AgentResult
@@ -31,6 +32,8 @@ from lumon.agents.agent.runner import (
     CodexAgentRunner,
     ProgressCallback,
 )
+from lumon.dashboard.routes import create_app
+from lumon.dashboard.service import DashboardService
 from lumon.errors import AgentRuntimeError, InvalidInputError, PreflightError
 from lumon.scan.jira import ScanJiraPublisher
 from lumon.scan.model import IssueReviewStatus, ScanFinding, ScanJiraResult, ScanRun, ScanState
@@ -70,9 +73,9 @@ def test_scan_launch_agent_adds_tool_directories_to_minimal_path(
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
     monkeypatch.setattr(
-        "lumon.scan.scheduler.sys", SimpleNamespace(platform="darwin", executable=sys.executable)
+        "lumon.tools.launchd.sys", SimpleNamespace(platform="darwin", executable=sys.executable)
     )
-    monkeypatch.setattr("lumon.scan.scheduler._launchctl", skip_launchctl)
+    monkeypatch.setattr("lumon.tools.launchd._launchctl", skip_launchctl)
     scheduler = LaunchdScanScheduler(tmp_path / "state")
     workspace_id = uuid4()
 
@@ -379,7 +382,8 @@ def test_scan_service_keeps_review_provider_neutral_and_publishes_jira_bugs(
 
     monkeypatch.setattr(FeishuWebhookSender, "send_card", send_card)
 
-    def create_runner(config: AgentConfig) -> AgentRunner:
+    def create_runner(config: AgentConfig, *, codex_home: Path, ephemeral: bool) -> AgentRunner:
+        assert ephemeral
         assert (config.agent_model, config.agent_reasoning_effort) == ("scan-model", "low")
         return cast(AgentRunner, runner)
 
@@ -1195,7 +1199,7 @@ def test_scan_history_recovers_only_unlocked_running_receipts(tmp_path: Path, ph
     receipt_path = store.path_for(workspace, interrupted.run_id) / "run.json"
     original_receipt = receipt_path.read_bytes()
     lock_path = service.state_root / "locks" / f"scan-{workspace_id}.lock"
-    lock_path.parent.mkdir(parents=True)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+") as stream:
         fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         assert interrupted in service.list_runs(workspace)
@@ -1229,7 +1233,7 @@ def test_scan_history_recovers_after_process_is_killed(tmp_path: Path) -> None:
     run = ScanRun.start("killed", 7)
     service.run_store.save(workspace, run)
     lock_path = service.state_root / "locks" / f"scan-{workspace_id}.lock"
-    lock_path.parent.mkdir(parents=True)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
     process = subprocess.Popen(
         [
             sys.executable,
@@ -1627,6 +1631,32 @@ def test_lock_errors_do_not_reclassify_running_scans(
         raise PermissionError("Lock access denied.")
 
     monkeypatch.setattr(fcntl, "flock", deny_lock)
-    with pytest.raises(PermissionError):
+    with pytest.raises(PreflightError) as caught:
         service.list_runs(workspace)
+    assert isinstance(caught.value.__cause__, PermissionError)
     assert service.run_store.load(workspace, run.run_id) == run
+
+
+def test_dashboard_starts_detached_scan_and_honors_early_stop(
+    tmp_path: Path, offline_codex: Path
+) -> None:
+    service, workspace, workspace_id = _scan_service(tmp_path)
+    url = f"/api/workspaces/{workspace_id}/scans"
+    with TestClient(create_app(DashboardService(state_root=service.state_root))) as client:
+        response = client.post(url)
+        assert response.status_code == 202
+        assert response.json()["state"] == "running"
+        assert response.json()["stopping"] is False
+        assert client.post(url).status_code == 409
+        run_id = response.json()["run_id"]
+        assert client.get(url).json()[0]["state"] == "running"
+        assert client.post(f"{url}/{run_id}/stop").status_code == 202
+    for _ in range(200):
+        run = service.list_runs(workspace)[0]
+        if run.state != ScanState.RUNNING:
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail("Scan worker did not stop")
+    assert run.run_id == run_id
+    assert run.state == ScanState.STOPPED

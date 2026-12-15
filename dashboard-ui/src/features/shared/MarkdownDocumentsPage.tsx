@@ -103,6 +103,7 @@ interface MarkdownDocumentsPageProps<
       onDirtyChange: (dirty: boolean) => void,
       executionBlocked: boolean,
       headerActions: HTMLElement | null,
+      resultContainer: HTMLElement | null,
     ) => ReactNode;
   };
 }
@@ -137,6 +138,7 @@ export function MarkdownDocumentsPage<
   const [viewMode, setViewMode] = useState<DocumentViewMode>("preview");
   const [detailsDirty, setDetailsDirty] = useState(false);
   const [detailsRevision, setDetailsRevision] = useState(0);
+  const [resultContainer, setResultContainer] = useState<HTMLDivElement | null>(null);
   const [headerActions, setHeaderActions] = useState<HTMLDivElement | null>(null);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("all");
@@ -461,6 +463,7 @@ export function MarkdownDocumentsPage<
               </div>
             )}
           </div>
+          {documentDetails && <div ref={setResultContainer} />}
           {builtIn?.warning && <p className="flow-editor-error">{builtIn.warning}</p>}
           {selected && !builtIn?.unavailable && (
             <div className="flow-view-toggle" role="group" aria-label={labels.viewMode}>
@@ -474,7 +477,7 @@ export function MarkdownDocumentsPage<
               {documentDetails.render(selected, (value) => {
                 setDetailsDirty(value);
                 onDirtyChange(value || contentDirty);
-              }, loadingDocument || contentDirty || saving || deleting, headerActions)}
+              }, loadingDocument || contentDirty || saving || deleting, headerActions, resultContainer)}
             </div>
           )}
           {builtIn?.unavailable ? (

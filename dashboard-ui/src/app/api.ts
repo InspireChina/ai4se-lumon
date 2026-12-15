@@ -19,6 +19,7 @@ import type {
   DeliveryActivity,
   DeliveryHistory,
   FlowDocument,
+  FlowRun,
   FlowSummary,
   PlanningWorkflow,
   JiraColumn,
@@ -344,7 +345,11 @@ export const dashboardApi = {
     });
   },
 
-  runFlow(workspaceId: string, flowId: string): Promise<{ flow_id: string; status: "completed" }> {
+  latestFlowRun(workspaceId: string, flowId: string): Promise<FlowRun | null> {
+    return request(`/api/workspaces/${workspaceId}/flows/${encodeURIComponent(flowId)}/runs/latest`);
+  },
+
+  runFlow(workspaceId: string, flowId: string): Promise<FlowRun> {
     return request(`/api/workspaces/${workspaceId}/flows/${encodeURIComponent(flowId)}/run`, {
       method: "POST",
     });

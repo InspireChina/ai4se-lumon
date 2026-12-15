@@ -12,21 +12,20 @@ from uuid import UUID, uuid4
 import typer
 
 from lumon.agents.agent.model import AgentResult
-from lumon.agents.agent.runner import create_agent_runner
 from lumon.delivery.control import request_stop, save_checkpoint
 from lumon.delivery.execution import resume_delivery, run_poll
 from lumon.delivery.model import (
     DeliveryEvent,
     DeliveryRun,
 )
-from lumon.delivery.scheduler import delivery_lock
+from lumon.delivery.scheduler import delivery_lock, delivery_receipt_lock
 from lumon.delivery.service import DeliveryNotification, DeliveryService
 from lumon.errors import LumonError, PreflightError
 from lumon.observability import redact_text
 from lumon.tools.safety import sanitize_output
 from lumon.workspace.layout import WorkspaceLayout
 from lumon.workspace.manifest import load_manifest
-from lumon.workspace.registry import UserStateLayout
+from lumon.workspace.registry import UserStateLayout, WorkspaceRegistry
 from lumon.workspace.settings import AutoDeliverySettings, WorkspaceSettingsStore
 
 delivery_app = typer.Typer(
@@ -66,7 +65,8 @@ def start(
             jira_url=jira_url.strip() if jira_url else None,
             poll_id=poll_id,
         )
-        notification = DeliveryService().start(root, workspace_id, run)
+        with delivery_receipt_lock(UserStateLayout.from_root().root, workspace_id, wait=True):
+            notification = DeliveryService().start(root, workspace_id, run)
         _emit(run, notification, json_output)
     except LumonError as exc:
         typer.echo(f"Error: {exc}", err=True)
@@ -83,10 +83,11 @@ def progress(
     """Publish a safe phase summary for the Dashboard's live progress view."""
 
     try:
-        root, _workspace_id = _workspace_identity(workspace)
+        root, workspace_id = _workspace_identity(workspace)
         service = DeliveryService()
-        run = service.run_store.load(root, run_id)
-        updated = service.progress(root, run, phase=phase, detail=redact_text(detail)[:500])
+        with delivery_receipt_lock(UserStateLayout.from_root().root, workspace_id, wait=True):
+            run = service.run_store.load(root, run_id)
+            updated = service.progress(root, run, phase=phase, detail=redact_text(detail)[:500])
         typer.echo(f"Delivery {updated.run_id}: {updated.phase}")
     except LumonError as exc:
         typer.echo(f"Error: {exc}", err=True)
@@ -106,8 +107,9 @@ def notify(
         root, workspace_id = _workspace_identity(workspace)
         selected = _event(event)
         service = DeliveryService()
-        run = service.run_store.load(root, run_id)
-        result = service.notify(root, workspace_id, run, selected)
+        with delivery_receipt_lock(UserStateLayout.from_root().root, workspace_id, wait=True):
+            run = service.run_store.load(root, run_id)
+            result = service.notify(root, workspace_id, run, selected)
         _emit(run, result, json_output)
     except (LumonError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)
@@ -134,18 +136,19 @@ def complete(
     try:
         root, workspace_id = _workspace_identity(workspace)
         service = DeliveryService()
-        run = service.run_store.load(root, run_id)
-        updated, notification = service.complete(
-            root,
-            workspace_id,
-            run,
-            detail,
-            phase=phase,
-            repository=repository,
-            branch=branch,
-            pull_request_url=pull_request_url,
-            verification_summary=verification_summary,
-        )
+        with delivery_receipt_lock(UserStateLayout.from_root().root, workspace_id, wait=True):
+            run = service.run_store.load(root, run_id)
+            updated, notification = service.complete(
+                root,
+                workspace_id,
+                run,
+                detail,
+                phase=phase,
+                repository=repository,
+                branch=branch,
+                pull_request_url=pull_request_url,
+                verification_summary=verification_summary,
+            )
         _emit(updated, notification, json_output)
     except LumonError as exc:
         typer.echo(f"Error: {exc}", err=True)
@@ -240,11 +243,17 @@ def resume(
     run_id: Annotated[str, typer.Option("--run-id")],
     attempt: Annotated[int, typer.Option("--attempt", min=1)],
     workspace: Annotated[Path, typer.Option("--workspace")] = Path("."),
+    expected_id: Annotated[UUID | None, typer.Option("--workspace-id")] = None,
+    lock_fd: Annotated[int | None, typer.Option("--lock-fd", hidden=True)] = None,
 ) -> None:
     """Continue one failed/blocked/stopped receipt without discarding its work."""
     try:
         root, workspace_id = _workspace_identity(workspace)
-        asyncio.run(resume_delivery(root, workspace_id, run_id, attempt=attempt))
+        if expected_id is not None:
+            registration = WorkspaceRegistry().find(expected_id)
+            if workspace_id != expected_id or not registration or registration.path != root:
+                raise PreflightError("The requested Workspace does not match its registration.")
+        asyncio.run(resume_delivery(root, workspace_id, run_id, attempt=attempt, lock_fd=lock_fd))
     except asyncio.CancelledError:
         typer.echo("Delivery stopped; work and checkpoint preserved.")
     except LumonError as exc:
@@ -261,7 +270,8 @@ def stop(
     """Request interruption; Stopped is acknowledged only after the Agent exits."""
     try:
         root, workspace_id = _workspace_identity(workspace)
-        request_stop(DeliveryService().run_store, root, workspace_id, run_id, attempt=attempt)
+        with delivery_receipt_lock(UserStateLayout.from_root().root, workspace_id, wait=True):
+            request_stop(DeliveryService().run_store, root, workspace_id, run_id, attempt=attempt)
         typer.echo("Stop requested; waiting for the owning worker to stop.")
     except LumonError as exc:
         typer.echo(f"Error: {exc}", err=True)
@@ -278,15 +288,16 @@ def checkpoint(
 ) -> None:
     """Save a handoff, source fingerprint and any verified Jira comment IDs."""
     try:
-        root, _ = _workspace_identity(workspace)
-        save_checkpoint(
-            DeliveryService().run_store,
-            root,
-            run_id,
-            detail=detail,
-            comment_id=result_comment_id,
-            blocker_comment_id=blocker_comment_id,
-        )
+        root, workspace_id = _workspace_identity(workspace)
+        with delivery_receipt_lock(UserStateLayout.from_root().root, workspace_id, wait=True):
+            save_checkpoint(
+                DeliveryService().run_store,
+                root,
+                run_id,
+                detail=detail,
+                comment_id=result_comment_id,
+                blocker_comment_id=blocker_comment_id,
+            )
         typer.echo("Delivery checkpoint saved.")
     except (LumonError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)
@@ -302,7 +313,6 @@ async def _run_poll(
             workspace_id,
             settings,
             state_root=state_root,
-            runner_factory=create_agent_runner,
         )
 
 
@@ -337,8 +347,9 @@ def _finish(
     try:
         root, workspace_id = _workspace_identity(workspace)
         service = DeliveryService()
-        run = service.run_store.load(root, run_id)
-        updated, notification = operation(service, root, workspace_id, run)
+        with delivery_receipt_lock(UserStateLayout.from_root().root, workspace_id, wait=True):
+            run = service.run_store.load(root, run_id)
+            updated, notification = operation(service, root, workspace_id, run)
         _emit(updated, notification, json_output)
     except LumonError as exc:
         typer.echo(f"Error: {exc}", err=True)

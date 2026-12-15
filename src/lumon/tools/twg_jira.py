@@ -106,6 +106,7 @@ async def run_twg_jira(
     *arguments: str,
     site: str,
     environment: Mapping[str, str] | None = None,
+    max_bytes: int = 1024 * 1024,
 ) -> tuple[int, bytes]:
     executable = resolve_twg_binary(binary, environment=environment)
     process = await asyncio.create_subprocess_exec(
@@ -129,7 +130,7 @@ async def run_twg_jira(
         payload = bytearray()
         while chunk := await process.stdout.read(64 * 1024):
             payload.extend(chunk)
-            if len(payload) > 1024 * 1024:
+            if len(payload) > max_bytes:
                 raise ValueError("Jira response is too large.")
         return await process.wait(), bytes(payload)
     finally:

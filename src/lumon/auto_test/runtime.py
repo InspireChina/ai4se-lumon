@@ -33,6 +33,7 @@ from lumon.auto_test.android_screen import (
     android_video,
 )
 from lumon.auto_test.config import (
+    BUILD_TIMEOUT_SECONDS,
     IDENTIFIER_PATTERN,
     AutoTestSettings,
     IosTarget,
@@ -291,7 +292,7 @@ class TestRuntime:
             (*shell, environment.build_command),
             label="Custom Android APK build",
             cwd=checkout,
-            timeout=1800,
+            timeout=BUILD_TIMEOUT_SECONDS,
             log=self.log,
             redact=self.redactor,
         )
@@ -388,7 +389,7 @@ class TestRuntime:
                 arguments,
                 label=f"{platform} build step {number}",
                 cwd=directory,
-                timeout=1800,
+                timeout=BUILD_TIMEOUT_SECONDS,
                 log=self.log,
             )
 
@@ -431,7 +432,7 @@ class TestRuntime:
                         startup.install,
                         label="Install locked Web dependencies",
                         cwd=checkout,
-                        timeout=1200,
+                        timeout=BUILD_TIMEOUT_SECONDS,
                         log=self.log,
                         redact=self.redactor,
                     )
@@ -535,7 +536,7 @@ class TestRuntime:
             ("/bin/zsh", "-fc", environment.build_command),
             label="Custom iOS simulator build",
             cwd=checkout,
-            timeout=1800,
+            timeout=BUILD_TIMEOUT_SECONDS,
             log=self.log,
             redact=self.redactor,
         )
@@ -570,7 +571,7 @@ class TestRuntime:
             ),
             label="Xcode simulator build",
             cwd=checkout,
-            timeout=1800,
+            timeout=BUILD_TIMEOUT_SECONDS,
             log=self.log,
         )
         app = _inside(

@@ -61,14 +61,13 @@ def scheduled_definition(
     )
 
 
-async def resolve_workflow(
+def local_workflow(
     workspace: Path,
     workspace_id: UUID,
     flow_id: str,
     *,
     skills_root: Path,
     state_root: Path,
-    manager: CodexSkillManager,
     skill_backed: bool | None = None,
 ) -> tuple[FlowDefinition, bool]:
     if skill_backed is None:
@@ -82,6 +81,27 @@ async def resolve_workflow(
         skill_backed=skill_backed,
         skills_root=skills_root,
         state_root=state_root,
+    )
+    return definition, skill_backed
+
+
+async def resolve_workflow(
+    workspace: Path,
+    workspace_id: UUID,
+    flow_id: str,
+    *,
+    skills_root: Path,
+    state_root: Path,
+    manager: CodexSkillManager,
+    skill_backed: bool | None = None,
+) -> tuple[FlowDefinition, bool]:
+    definition, skill_backed = local_workflow(
+        workspace,
+        workspace_id,
+        flow_id,
+        skills_root=skills_root,
+        state_root=state_root,
+        skill_backed=skill_backed,
     )
     if skill_backed and definition.enabled:
         inventory = await manager.inventory(workspace, workspace_id)

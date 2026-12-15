@@ -15,6 +15,7 @@ const workspaces: WorkspaceListItem[] = ["workspace-one", "workspace-two"].map((
   workspace_id, name: workspace_id, path: "/test", registered_at: "2026-09-30T04:00:00Z", health: "ready", detail: "",
 }));
 const agent: AgentSettings = {
+  daemon_running: false, daemon_pid: null,
   enabled: true, default_workspace_id: "workspace-one", agent_provider: "codex", agent_model: "gpt-5.6-luna",
   agent_reasoning_effort: "max", feishu_app_id: "cli_test", feishu_app_configured: true,
   feishu_app_secret_masked: "abcd…wxyz", observability: {

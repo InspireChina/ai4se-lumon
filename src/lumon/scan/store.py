@@ -90,7 +90,10 @@ class ScanRunStore:
         path = self.path_for(workspace, run_id) / "run.json"
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-            return ScanRun.from_payload(payload)
+            run = ScanRun.from_payload(payload)
+            if (path.parent / "reports.expired").is_file():
+                return replace(run, html_path=None, pdf_path=None)
+            return run
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             raise PreflightError(f"Unable to read Auto Scan run: {path}") from exc
 

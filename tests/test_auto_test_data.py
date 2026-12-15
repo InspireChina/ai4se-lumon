@@ -748,8 +748,6 @@ def test_story_mcp_grants_expire_and_evidence_is_per_turn(tmp_path: Path) -> Non
     threads = iter(("discovery", "qa-transport"))
 
     async def request(method: str, params: dict[str, object]) -> dict[str, object]:
-        if method == "initialize":
-            return {}
         if method == "config/read":
             return {"config": {"mcp_servers": {"qa-db": {"command": "fixture"}}}}
         if method == "thread/start":
@@ -769,7 +767,7 @@ def test_story_mcp_grants_expire_and_evidence_is_per_turn(tmp_path: Path) -> Non
         calls.append(params)
         return {"structuredContent": {"record": "QA-731"}, "_meta": {"internal": "do-not-forward"}}
 
-    rpc = Mock(request=request, start=AsyncMock(), send=AsyncMock(), close=AsyncMock())
+    rpc = Mock(request=request, start=AsyncMock(), initialize=AsyncMock(), close=AsyncMock())
 
     async def model(prompt: str, tool: AutoTestTool, *args: object, **kwargs: object) -> str:
         async def invoke(name: str) -> str:
@@ -795,6 +793,7 @@ def test_story_mcp_grants_expire_and_evidence_is_per_turn(tmp_path: Path) -> Non
             async with runner.session(allowed_mcp_servers=("qa-db",)) as scope:
                 scope.rpc = rpc
                 await scope.turn("Read the record", None, {}, instructions="Check", timeout=5)
+                rpc.initialize.assert_awaited_once_with(experimental=True)
                 assert scope.observed_reference("QA-731")
                 assert scope.successful_mcp_servers == {"qa-db"}
             async with runner.session() as closed:

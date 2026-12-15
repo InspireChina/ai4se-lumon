@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -21,6 +23,7 @@ from lumon.skills.installer import SkillInstaller
 from lumon.tools.codex import CodexTool
 from lumon.tools.codex_rpc import CodexRpc
 from lumon.tools.codex_usage import RpcUsage, cli_usage
+from lumon.tools.storage import connect_sqlite
 from lumon.usage import Tokens, UsagePage, record_usage, start_turn, usage_page
 from lumon.workspace.initializer import WorkspaceInitializer
 from lumon.workspace.model import InitRequest
@@ -229,3 +232,19 @@ def test_tool_time_excludes_overlapping_calls_and_unwritable_store(
     (record,) = usage_page(tmp_path, {key: "A"}, *_window()).records
     assert record.turns[0].active_ms == 5000
     _sample(tmp_path / "usage.sqlite3", key, "cannot-write")
+
+
+def test_concurrent_usage_writers_and_read_only_wal(tmp_path: Path) -> None:
+    workspace_id = uuid4()
+
+    def finish(index: int) -> None:
+        _sample(tmp_path, workspace_id, str(index))
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        list(pool.map(finish, range(60)))
+    page = usage_page(tmp_path, {workspace_id: "local"}, *_window())
+    assert {r.run_id for r in page.records} == {str(i) for i in range(60)}
+    with closing(connect_sqlite(tmp_path / "usage.sqlite3", readonly=True)) as db:
+        assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert db.execute("PRAGMA busy_timeout").fetchone() == (5000,)
+        assert db.execute("PRAGMA query_only").fetchone() == (1,)

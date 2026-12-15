@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, cast
@@ -129,14 +127,7 @@ def create_app(service: DashboardService | None = None) -> FastAPI:
     from lumon.auto_test.service import AutoTestService
     from lumon.dashboard.auto_test_routes import add_auto_test_routes
 
-    @asynccontextmanager
-    async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
-        try:
-            yield
-        finally:
-            await dashboard_service.delivery_tasks.close()
-
-    app = FastAPI(title="Lumon Dashboard", version=__version__, lifespan=lifespan)
+    app = FastAPI(title="Lumon Dashboard", version=__version__)
     app.state.dashboard_service = dashboard_service
     router = APIRouter(prefix="/api")
 
@@ -207,7 +198,8 @@ def create_app(service: DashboardService | None = None) -> FastAPI:
         ]
 
     @router.get("/agent/settings", response_model=AgentSettingsResponse)
-    def agent_settings(request: Request) -> AgentSettingsResponse:
+    def agent_settings(request: Request, response: Response) -> AgentSettingsResponse:
+        response.headers["Cache-Control"] = "no-store"
         return _agent_settings_response(_service(request).agent_settings())
 
     @router.put("/agent/settings", response_model=AgentSettingsResponse)
@@ -582,10 +574,10 @@ def create_app(service: DashboardService | None = None) -> FastAPI:
         )
 
     @router.post("/workspaces/{workspace_id}/deliveries/{run_id}/resume", status_code=202)
-    async def resume_delivery(
+    def resume_delivery(
         request: Request, workspace_id: UUID, run_id: str, command: DeliveryControlRequest
     ) -> dict[str, bool]:
-        await _service(request).resume_delivery(workspace_id, run_id, attempt=command.attempt)
+        _service(request).resume_delivery(workspace_id, run_id, attempt=command.attempt)
         return {"accepted": True}
 
     @router.post("/workspaces/{workspace_id}/deliveries/{run_id}/stop", status_code=202)
@@ -616,7 +608,10 @@ def create_app(service: DashboardService | None = None) -> FastAPI:
         "/workspaces/{workspace_id}/scans",
         response_model=list[ScanRunResponse],
     )
-    def list_scans(request: Request, workspace_id: UUID) -> list[ScanRunResponse]:
+    def list_scans(
+        request: Request, workspace_id: UUID, response: Response
+    ) -> list[ScanRunResponse]:
+        response.headers["Cache-Control"] = "no-store"
         service = _service(request)
         return [
             _scan_response(item, service.scan_stopping(workspace_id, item))
@@ -626,10 +621,10 @@ def create_app(service: DashboardService | None = None) -> FastAPI:
     @router.post(
         "/workspaces/{workspace_id}/scans",
         response_model=ScanRunResponse,
-        status_code=201,
+        status_code=202,
     )
     def start_scan(request: Request, workspace_id: UUID) -> ScanRunResponse:
-        return _scan_response(_service(request).start_scan(workspace_id))
+        return _scan_response(_service(request).start_scan(workspace_id), False)
 
     @router.post("/workspaces/{workspace_id}/scans/{run_id}/stop", status_code=202)
     def stop_scan(request: Request, workspace_id: UUID, run_id: str) -> dict[str, bool]:
@@ -737,10 +732,16 @@ def create_app(service: DashboardService | None = None) -> FastAPI:
             )
         )
 
-    @router.post("/workspaces/{workspace_id}/flows/{flow_id}/run", response_model=FlowRunResponse)
-    async def run_flow(request: Request, workspace_id: UUID, flow_id: str) -> FlowRunResponse:
-        await _service(request).run_flow(workspace_id, flow_id)
-        return FlowRunResponse(flow_id=flow_id)
+    @router.post("/workspaces/{workspace_id}/flows/{flow_id}/run", status_code=202)
+    def run_flow(request: Request, workspace_id: UUID, flow_id: str) -> FlowRunResponse:
+        return _service(request).run_flow(workspace_id, flow_id)
+
+    @router.get("/workspaces/{workspace_id}/flows/{flow_id}/runs/latest")
+    def latest_flow_run(
+        request: Request, workspace_id: UUID, flow_id: str, response: Response
+    ) -> FlowRunResponse | None:
+        response.headers["Cache-Control"] = "no-store"
+        return _service(request).latest_flow_run(workspace_id, flow_id)
 
     @router.delete("/workspaces/{workspace_id}/flows/{flow_id}", status_code=204)
     def delete_flow(request: Request, workspace_id: UUID, flow_id: str) -> None:
@@ -1063,6 +1064,8 @@ def _agent_settings_response(settings: AgentSettingsView) -> AgentSettingsRespon
     # HTTP response never grows a path to credential values by accident.
     observability = settings.observability
     return AgentSettingsResponse(
+        daemon_running=settings.daemon_pid is not None,
+        daemon_pid=settings.daemon_pid,
         enabled=settings.enabled,
         default_workspace_id=settings.default_workspace_id,
         agent_provider=settings.agent_provider,

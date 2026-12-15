@@ -1436,6 +1436,26 @@ code {
   min-width: 0;
 }
 
+.flow-run-result {
+  margin: 0 18px 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fcfbf8;
+}
+.flow-run-result summary { cursor: pointer; font-weight: 600; }
+.flow-run-result time { margin-left: 12px; color: var(--muted); font-size: 12px; font-weight: 400; }
+.flow-run-result pre {
+  margin: 12px 0 0;
+  max-height: 45vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 1.65;
+}
+.flow-run-result [role="alert"] { color: #a43d36; }
+
 .flow-schedule-panel {
   padding: 18px;
   border-bottom: 1px solid var(--line-soft);

@@ -391,13 +391,23 @@ When enabled on macOS, saving its timing settings installs or updates an owner-l
 LaunchAgent named `com.lumon.delivery.<workspace-id>`. Each scheduled run
 executes `lumon delivery poll`. Under the existing Workspace lock, it performs a
 read-only Jira search through the authenticated local TWG CLI (no Codex turn).
-Search uses `twg jira workitem query` with full JSON output, not an Agent
-interpretation of a CLI summary or the removed `twg api` command. Existing
-receipts in any state are excluded in the server-side JQL before requesting one
-candidate, preserving the configured filter precedence and ordering. Failed or
-blocked/stopped cards are not blindly retried. They can be continued explicitly
-using Dashboard **Continue**, `lumon delivery resume`, or a post-terminal Jira
-status transition back into the configured entry conditions. The stored JQL is unchanged.
+Lumon keeps a private SQLite index of Story keys and active polls. It builds
+the index from JSON receipts on first use and rebuilds it after an interrupted
+write. A hidden Story still counts as claimed. A scheduled claim checks the
+index again before creating a receipt.
+
+With at most one prior Story, Lumon can exclude its key in JQL. For larger
+histories, Lumon checks the first 50 matches in the configured order against
+the local index. If that page is full and has no new Story, a second search
+advances through matching keys in ascending order. The next poll starts with
+the configured order again. The saved JQL never changes. On a large backlog,
+a match beyond the first page can take several polls to reach.
+
+Each poll verifies at most one potential retry. Lumon skips unchanged cards
+and remembers a negative verification for up to one hour at the same Jira
+update timestamp. A changed revision, receipt or query triggers a fresh
+check. A failed check does not enter the cache. The search position moves
+before verification so that one slow card cannot block the rest.
 
 ### Continue and stop a Delivery
 
@@ -484,11 +494,9 @@ with TWG before completing the handoff. If it cannot embed the images, it retain
 files and records the handoff blocker. On resume, it repairs the same result comment
 and reconciles ambiguous writes before retrying.
 
-An empty check records an idle poll and makes no Delivery changes. Incomplete,
-denied, invalid or timed-out searches record failure, never idle, and never fall
-back to Codex. Search is bounded to 30 seconds and one result. If receipt exclusions
-exceed the JQL length limit, detection fails instead of silently dropping exclusions. Empty
-checks still use Jira API requests, but consume no Codex tokens or Agent quota.
+An empty check records an idle poll. The activity shows when another batch
+remains. Denied, malformed and timed-out searches record a failure. Discovery
+has a 30-second budget and starts no Codex turn when it finds no work.
 The disabled switch prevents both Jira queries and Agent execution.
 
 Only a new candidate starts a bounded Agent turn with the Workspace's flows and
@@ -706,3 +714,26 @@ Workspace has been registered. The selected language is stored in the current
 browser's local preferences and applies to the Dashboard UI, status messages,
 confirmation prompts, and date formatting; it is not Workspace business
 configuration.
+
+
+## Local retention
+
+Run `lumon cleanup` to preview maintenance of user state. Use
+`lumon cleanup --workspace-id <UUID>` to preview one registered Workspace.
+Each command prints counts. Add `--apply` to remove eligible data permanently.
+The command checks ownership and worker locks again. If a step fails, preview
+again before retrying. The command does not contact Jira.
+
+| Scope | Retention |
+| --- | --- |
+| Delivery | Keep the latest 50 standalone idle polls. Each new idle poll removes up to 64 older ones. Workspace cleanup processes the remaining backlog and trims activity logs of completed Stories after 90 days. Story receipts, attempts, notifications and checkpoints stay available. |
+| Auto Scan | Remove reports of successful scans after 90 days. Keep findings, triage and review history. |
+| Auto Test | After 90 days remove recorded evidence and logs of completed tests with confirmed Jira publication and Done transition, including reset archives. Keep receipts and unfinished publication data. |
+| Workflow | Retain the latest 50 finished drafts per workflow and all drafts from the last 90 days. Keep running receipts. |
+| Profiles | After 30 days remove unregistered UUID directories only if empty or containing exactly the generated default profile. A valid registry is required. |
+| Logs and cache | Remove scheduler logs, Codex model cache, shell snapshots and Codex TUI logs after 30 days. Keep the last 1 MiB of newer scheduler logs larger than 8 MiB. Workspace Agent error logs expire after 90 days. |
+| Agent | After 180 days compact request payloads and diagnostics of detached, inactive sessions. Keep chat history, event IDs, pending requests and write controls. SQLite can reuse the freed space. |
+
+Auto Scan and Workflow use ephemeral Codex sessions. Delivery and chat keep
+resumable sessions. Cleanup leaves native Codex sessions, credentials,
+repositories, worktrees and files of unknown ownership in place.

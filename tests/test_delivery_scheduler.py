@@ -135,12 +135,13 @@ def test_scheduled_poll_runs_saved_statuses_and_loads_edits_on_next_poll(
                 failure_diagnostic="Agent poll failed" if status == "failed" else None,
             )
 
-    def create_runner(config: AgentConfig) -> PollRunner:
+    def create_runner(config: AgentConfig, *, codex_home: Path) -> PollRunner:
+        assert codex_home == state_root / "codex-agent"
         assert config.enabled
         assert (config.agent_model, config.agent_reasoning_effort) == ("delivery", "high")
         return PollRunner()
 
-    monkeypatch.setattr("lumon.cli.commands.delivery.create_agent_runner", create_runner)
+    monkeypatch.setattr("lumon.delivery.execution.create_agent_runner", create_runner)
     _candidate(monkeypatch)
     for statuses in (None, DeliveryStatuses(start="Active", done="Delivered", blocked="Blocked")):
         settings_store.save(
@@ -250,11 +251,11 @@ def test_poll_requires_a_durable_story_outcome(
                 failure_diagnostic="Agent exited." if outcome == "runner-failed" else None,
             )
 
-    def create_runner(config: AgentConfig) -> StoryRunner:
+    def create_runner(config: AgentConfig, *, codex_home: Path) -> StoryRunner:
         assert config.enabled
         return StoryRunner()
 
-    monkeypatch.setattr("lumon.cli.commands.delivery.create_agent_runner", create_runner)
+    monkeypatch.setattr("lumon.delivery.execution.create_agent_runner", create_runner)
     _candidate(monkeypatch)
     exit_code = main(["delivery", "poll", "--workspace", str(workspace), "--json"])
     output = capsys.readouterr()
@@ -277,7 +278,7 @@ def test_poll_requires_a_durable_story_outcome(
         def unexpected_runner(_config: AgentConfig) -> StoryRunner:
             pytest.fail("A Story with an existing receipt must not start Codex again.")
 
-        monkeypatch.setattr("lumon.cli.commands.delivery.create_agent_runner", unexpected_runner)
+        monkeypatch.setattr("lumon.delivery.execution.create_agent_runner", unexpected_runner)
         assert main(["delivery", "poll", "--workspace", str(workspace), "--json"]) == 0
         assert '"status": "idle"' in capsys.readouterr().out
         assert service.run_store.list_polls(workspace)[0].state == "idle"

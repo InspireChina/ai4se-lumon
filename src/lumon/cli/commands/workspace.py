@@ -15,6 +15,7 @@ import typer
 from lumon.agents.agent.config import AgentConfig, AgentConfigStore
 from lumon.auto_test.scheduler import AutoTestScheduler
 from lumon.cli.output import emit_error
+from lumon.delivery.scheduler import LaunchdDeliveryScheduler
 from lumon.errors import (
     AgentConfigError,
     InvalidInputError,
@@ -22,6 +23,8 @@ from lumon.errors import (
     PreflightError,
     WorkspaceNotFoundError,
 )
+from lumon.flows.scheduler import LaunchdFlowScheduler
+from lumon.scan.scheduler import LaunchdScanScheduler
 from lumon.workspace.config import load_workspace_config
 from lumon.workspace.layout import WorkspaceLayout
 from lumon.workspace.manifest import load_manifest
@@ -242,13 +245,19 @@ def remove(
         if not yes:
             typer.confirm(question, abort=True)
 
-        AutoTestScheduler(registry.layout.root).remove(registration.workspace_id)
-        if default_cleared:
-            if config is None:  # pragma: no cover - guarded by default_cleared
-                raise AgentConfigError("Agent configuration is unavailable.")
-            config_store.save(replace(config, default_workspace_id=None))
-        registry.unregister(registration.workspace_id)
-        settings.remove(registration.workspace_id)
+        workspace_id = registration.workspace_id
+        root = registry.layout.root
+        with registry.locked(), settings.locked(workspace_id):
+            LaunchdDeliveryScheduler(root).remove(workspace_id)
+            LaunchdScanScheduler(root).remove(workspace_id)
+            AutoTestScheduler(root).remove(workspace_id)
+            LaunchdFlowScheduler(root).remove_all(workspace_id)
+            if default_cleared:
+                if config is None:  # pragma: no cover - guarded by default_cleared
+                    raise AgentConfigError("Agent configuration is unavailable.")
+                config_store.save(replace(config, default_workspace_id=None))
+            registry.unregister(registration.workspace_id)
+            settings.remove(registration.workspace_id)
         deleted = _delete_directory(registration.path) if delete else False
     except LumonError as exc:
         _fail(exc, json_output)
