@@ -1217,6 +1217,8 @@ def test_ios_build_command_overrides_legacy_build_and_detects_the_simulator_app(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _, _, root, _, sha = workspace
+    monkeypatch.delenv("LANG", raising=False)
+    monkeypatch.delenv("LC_ALL", raising=False)
     build_command = "node scripts/ios-dev.cjs --build-only"
     dev = PlatformEnvironment(
         name="DEV", kind="development", startup_command="yarn ios", build_command=build_command
@@ -1238,6 +1240,8 @@ def test_ios_build_command_overrides_legacy_build_and_detects_the_simulator_app(
             installs.append(Path(arguments[-1]))
         else:
             assert arguments == ("/bin/zsh", "-fc", build_command)
+            environment = cast(dict[str, str], options["environment"])
+            assert environment["LANG"].endswith("UTF-8")
             checkout = cast(Path, options["cwd"])
             assert checkout.is_relative_to(root / "scratch")
             _fixture_app(checkout / "ios/build/Dev.app")
@@ -4334,6 +4338,23 @@ sys.exit(7)
             secret not in text
             for secret in ("sample qa pass", "sample different pass", "private launch")
         )
+
+
+def test_build_failure_retains_encoding_cause_before_long_stack_trace() -> None:
+    script = """
+import sys
+print("WARNING: CocoaPods requires your terminal to be using UTF-8 encoding.")
+print("Encoding::CompatibilityError: Unicode Normalization not appropriate for ASCII-8BIT")
+for i in range(60):
+    print(f"trace {i} in report_error")
+print("CocoaPods installation failed")
+print("Command failed: yarn ios:prepare")
+sys.exit(1)
+"""
+    with pytest.raises(PreflightError) as failed:
+        asyncio.run(command((sys.executable, "-c", script), label="Custom iOS simulator build"))
+    detail = str(failed.value)
+    assert "UTF-8" in detail and "ASCII-8BIT" in detail and "yarn ios:prepare" in detail
 
 
 def test_command_can_read_stdout_and_log_both_streams(tmp_path: Path) -> None:

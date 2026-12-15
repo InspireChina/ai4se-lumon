@@ -79,7 +79,13 @@ from lumon.auto_test.model import (
     TestRun,
     platform_label,
 )
-from lumon.auto_test.planning import CasePlanner, PlannedTest, redact_plan, validate_follow_up
+from lumon.auto_test.planning import (
+    CasePlanner,
+    PlannedTest,
+    PlanValidationError,
+    redact_plan,
+    validate_follow_up,
+)
 from lumon.auto_test.platforms import (
     PlatformLogin,
     ios_environment,
@@ -579,6 +585,7 @@ async def execute_plan(
             stack,
             log=progress.log,
             redactor=redactor,
+            advise_build=agent.advise_build,
         )
         builds = _CaseBuilds(runtime, planned, progress, fixture_root, len(planned.plan.cases))
         await _execute_cases(builds, codex, evidence, start=0)
@@ -596,10 +603,17 @@ async def _review_story(
     while True:
         plan = progress.run.plan
         assert plan is not None
+        if builds.blockers and all(
+            target in builds.blockers for case in plan.cases for target in case.targets()
+        ):
+            remaining = 0
         progress.log.append("Review acceptance coverage against recorded results.\n")
         try:
             review = await agent.review(
-                progress.run, planning_gaps=planning_gaps, remaining=remaining
+                progress.run,
+                planning_gaps=planning_gaps,
+                remaining=remaining,
+                unavailable=tuple(builds.blockers),
             )
         except (LumonError, TimeoutError, ValidationError, OSError):
             note = "Story coverage review unavailable. Check the recorded results."
@@ -617,33 +631,62 @@ async def _review_story(
         await _execute_cases(builds, codex, evidence, start=start)
 
 
+def _draft_error(error: ValidationError) -> str:
+    issue = error.errors(include_input=False, include_context=False)[0]
+    field = ".".join(
+        str(part) for part in issue["loc"] if isinstance(part, int) or part in Case.model_fields
+    )
+    return f"{field or 'case'} ({issue['type']})"
+
+
+async def _follow_up_draft(
+    builds: _CaseBuilds, agent: StoryAgent, goal: str, receipt: CasePlan
+) -> CasePlan | None:
+    runtime, progress = builds.runtime, builds.progress
+    correction = ""
+    for attempt in range(2):
+        try:
+            case = await agent.plan_follow_up(progress.run, goal, correction=correction)
+            if case is None:
+                progress.log.append("Follow-up planning returned no case. Gap retained.\n")
+                return None
+            single = receipt.model_copy(update={"cases": (case,), "gaps": ()})
+            sanitized = redact_plan(single, runtime.redactor)
+            if any(target in builds.blockers for target in case.targets()):
+                raise PlanValidationError("This target still needs an unavailable build.")
+            await validate_follow_up(
+                sanitized.cases[0],
+                builds.planned.plan,
+                runtime.sources,
+                runtime.settings,
+                runtime.redactor,
+            )
+            return sanitized
+        except (PlanValidationError, ValidationError) as exc:
+            if attempt:
+                raise
+            if isinstance(exc, ValidationError):
+                correction = f"Invalid case structure: {_draft_error(exc)}. Check the case schema."
+            else:
+                correction = diagnostic_detail("Invalid draft", exc, runtime.redactor)[:500]
+            progress.log.append("Follow-up draft rejected. Request one correction.\n")
+    return None
+
+
 async def _append_follow_up(builds: _CaseBuilds, agent: StoryAgent, goal: str) -> bool:
     runtime, progress = builds.runtime, builds.progress
     original = builds.planned.plan
     receipt = progress.run.plan
     assert receipt is not None
-    stage = "planning"
     try:
-        case = await agent.plan_follow_up(progress.run, goal)
-        if case is None:
-            progress.log.append("Follow-up planning returned no case. Gap retained.\n")
+        sanitized = await _follow_up_draft(builds, agent, goal, receipt)
+        if sanitized is None:
             return False
-        stage = "validation"
-        single = receipt.model_copy(update={"cases": (case,), "gaps": ()})
-        sanitized = redact_plan(single, runtime.redactor)
         case = sanitized.cases[0]
-        await validate_follow_up(
-            case, original, runtime.sources, runtime.settings, runtime.redactor
-        )
     except (LumonError, TimeoutError, ValidationError, OSError) as exc:
+        stage = "planning" if isinstance(exc, ValidationError) else "validation"
         if isinstance(exc, ValidationError):
-            issue = exc.errors(include_input=False, include_context=False)[0]
-            field = ".".join(
-                str(part)
-                for part in issue["loc"]
-                if isinstance(part, int) or part in Case.model_fields
-            )
-            detail = f"{field or 'case'} ({issue['type']})"
+            detail = _draft_error(exc)
         elif isinstance(exc, OSError) and not isinstance(exc, TimeoutError):
             detail = type(exc).__name__
         else:

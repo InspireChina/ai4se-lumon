@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -31,6 +32,7 @@ from lumon.auto_test.config import (
     PlatformEnvironment,
     PlatformProfile,
     SavedLoginProfile,
+    WebTarget,
 )
 from lumon.auto_test.diagnostics import TestRedactor as Redactor
 from lumon.auto_test.drivers import WebScreen, browser_tool
@@ -1216,7 +1218,9 @@ def test_reconsider_keeps_offline_and_real_data_separate(tmp_path: Path) -> None
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("missing_reference", [False, True])
 def test_blocked_login_can_add_independent_ios_preview_without_clearing_blocker(
+    missing_reference: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1248,10 +1252,18 @@ def test_blocked_login_can_add_independent_ios_preview_without_clearing_blocker(
     attempt = AsyncMock(return_value=())
     monkeypatch.setattr(service, "_attempt", attempt)
     runner = CodexTestRunner(CodexTool(binary="fixture"))
+    rejected = ui.model_copy(
+        update={
+            "test_data": "Expired",
+            "steps": (Step(platform="ios", target="App", action="Open"),),
+        }
+    )
+    correction = [json.dumps({"case": rejected.model_dump()})] if missing_reference else []
     replies = AsyncMock(
         side_effect=[
             '{"options":[]}',
             '{"gaps":["Account not verified"],"follow_up":"AC-1 UI only"}',
+            *correction,
             json.dumps({"case": ui.model_dump()}),
             '{"gaps":[]}',
         ]
@@ -1273,7 +1285,14 @@ def test_blocked_login_can_add_independent_ios_preview_without_clearing_blocker(
     assert "UI only" in run.results[1].detail
     attempt.assert_awaited_once()
     assert attempt.await_args_list[0].args[-1] is preview
-    recovery, review, follow_up, final = [call.args[0] for call in replies.await_args_list]
+    recovery, review, follow_up, *revisions, final = [
+        call.args[0] for call in replies.await_args_list
+    ]
+    assert "use {{fixture}}" in follow_up
+    if missing_reference:
+        assert len(revisions) == 1
+        assert "Use {{fixture}} in the steps or test data" in revisions[0]
+        assert "{{fixture}}" not in run.model_dump_json()
     assert "Do not substitute mocks" in recovery and '"read_only_ui":true' in recovery
     assert "one separate mock per" in review and '"targets":[["ios","App"]]' in review
     assert "ios_screen without login" in follow_up and '"AC-1":"Expired"' in follow_up
@@ -1356,6 +1375,8 @@ def test_unavailable_follow_up_retains_gap_and_original_receipt(
         review,
         "invalid" if invalid == "invalid" else json.dumps({"case": extra.model_dump()}),
     ]
+    if invalid == "invalid":
+        responses.append("invalid")
     if invalid == "limit":
         responses = [review]
         for index in range(3):
@@ -1402,3 +1423,95 @@ def test_unavailable_follow_up_retains_gap_and_original_receipt(
         assert "Follow-up duplicates an existing case." in log
     if invalid == "invalid":
         assert "Follow-up planning failed" in log and "json_invalid" in log
+
+
+@pytest.mark.parametrize(
+    ("problem", "actions", "attempts", "success"),
+    [
+        ("no_locale", (), 1, True),
+        ("encoding", (), 2, True),
+        ("cache", ("fresh_cache",), 2, True),
+        ("persistent", ("serial", "serial"), 2, False),
+        ("persistent", ("serial", "fresh_tmp"), 3, False),
+        ("persistent", ("stop",), 1, False),
+        ("persistent", ("arbitrary_shell",), 1, False),
+    ],
+)
+def test_recover_only_failed_build_step(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    problem: str,
+    actions: tuple[str, ...],
+    attempts: int,
+    success: bool,
+) -> None:
+    monkeypatch.delenv("LANG", raising=False)
+    monkeypatch.delenv("LC_ALL", raising=False)
+    if problem == "encoding":
+        monkeypatch.setenv("LC_ALL", "C")
+    monkeypatch.setenv("LUMON_QA_PASSWORD", "not-for-build")
+    root = _install(tmp_path)
+    script = """
+import os, sys
+from pathlib import Path
+assert "LUMON_QA_PASSWORD" not in os.environ
+with open("tries", "a") as out:
+    out.write("1")
+locale = os.environ.get("LC_ALL") or os.environ.get("LANG", "")
+if sys.argv[1] in ("encoding", "no_locale") and "UTF-8" in locale:
+    sys.exit(0)
+if sys.argv[1] == "cache" and "YARN_CACHE_FOLDER" in os.environ:
+    sys.exit(0)
+print("Encoding::CompatibilityError: Unicode Normalization not appropriate for ASCII-8BIT"
+      if sys.argv[1] == "encoding" else "Error: broken cache")
+print('password="sensitive-build-value"')
+for i in range(40):
+    print("trace", i)
+sys.exit(1)
+"""
+    settings = AutoTestSettings(
+        web=WebTarget(
+            repository="app",
+            environment="development",
+            output="dist",
+            build=(
+                (sys.executable, "-c", "open('first', 'a').write('1')"),
+                (sys.executable, "-c", script, problem),
+            ),
+        )
+    )
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    source = Mock(copy_for_build=AsyncMock(return_value=checkout), revision=Mock(sha="pinned"))
+    monkeypatch.setattr(Sources, "pin", AsyncMock(return_value=source))
+    monkeypatch.setattr(Runtime, "_build_web", AsyncMock(return_value=(Mock(), "built")))
+    execute = AsyncMock(return_value=())
+    monkeypatch.setattr(service, "_attempt", execute)
+    runner = CodexTestRunner(CodexTool(binary="fixture"))
+    replies = AsyncMock(
+        side_effect=[*(json.dumps({"action": action}) for action in actions), '{"gaps":[]}']
+    )
+
+    async def exercise() -> Receipt:
+        async with story_session(runner, tmp_path, Redactor()) as agent:
+            agent.thread = Mock(
+                spec=CodexTestSession, commands=CommandEvidence(), turn=replies, close=AsyncMock()
+            )
+            return await _execute(tmp_path, settings, runner, _case(_FIXTURE))
+
+    run = asyncio.run(exercise())
+    assert (checkout / "first").read_text() == "1"
+    assert (checkout / "tries").read_text() == "1" * attempts
+    assert [event.split()[0] for event in _events(root)] == ["prepare", "cleanup"]
+    assert execute.await_count == int(success)
+    assert bool(run.builds) == success
+    prompts = [call.args[0] for call in replies.await_args_list]
+    assert len(prompts) == len(actions) + 1
+    assert all("sensitive-build-value" not in prompt for prompt in prompts)
+    assert "sensitive-build-value" not in RunStore(tmp_path).log(run.run_id).read()
+    if actions:
+        assert "Error: broken cache" in prompts[0]
+    if not success:
+        assert run.results[0].status == "blocked"
+        assert '"remaining_follow_ups":0' in prompts[-1]
+        assert "Error: broken cache" in run.results[0].detail

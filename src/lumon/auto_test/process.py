@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import signal
 from collections import deque
 from collections.abc import AsyncGenerator, Mapping, Sequence
@@ -16,13 +17,26 @@ from lumon.errors import PreflightError
 
 _MAX_LOG_LINE = 64 * 1024
 _STOP_TIMEOUT = 5
+_DIAGNOSTIC = re.compile(
+    r"error:|exception:|fatal:|warning:|timed out|ENOTFOUND|ECONNRESET|EAI_AGAIN", re.I
+)
+
+
+class CommandFailed(PreflightError):
+    """A completed command with a nonzero exit, distinct from cancellation or timeout."""
+
+    def __init__(self, detail: str, code: int, diagnostics: str) -> None:
+        super().__init__(detail)
+        self.code = code
+        self.diagnostics = diagnostics
 
 
 class ProcessOutput:
     def __init__(self, log: RunLog | None = None, *, redact: Redact | None = None) -> None:
         self.log = log
         self.redact = redact or (log.redact if log is not None else TestRedactor())
-        self.tail: deque[str] = deque(maxlen=4)
+        self.tail: deque[str] = deque(maxlen=24)
+        self.diagnostics: deque[str] = deque(maxlen=12)
         self.log_error: OSError | PreflightError | None = None
 
     async def drain(self, stream: asyncio.StreamReader, *, max_output: int | None = None) -> bytes:
@@ -69,7 +83,11 @@ class ProcessOutput:
         return safe, False
 
     def _write(self, lines: list[str]) -> None:
-        self.tail.extend(line.strip()[-400:] for line in lines if line.strip())
+        for line in lines:
+            if text := line.strip():
+                self.tail.append(text[-400:])
+                if _DIAGNOSTIC.search(text):
+                    self.diagnostics.append(text[:400])
         if lines and self.log is not None and self.log_error is None:
             try:
                 self.log.append("\n".join(lines) + "\n")
@@ -78,8 +96,13 @@ class ProcessOutput:
                 self.log_error = exc
 
     def detail(self, label: str) -> str:
-        text = "\n".join(self.tail)
+        # Keep the cause ahead of stack frames and the final wrapper error.
+        highlights = [line[:240] for line in list(self.diagnostics)[-4:]]
+        text = "\n".join(dict.fromkeys([*highlights, *list(self.tail)[-4:]]))
         return f"{label}\n{text}" if text else label
+
+    def evidence(self) -> str:
+        return "\n".join(dict.fromkeys([*self.diagnostics, *self.tail]))
 
 
 def build_environment() -> dict[str, str]:
@@ -187,6 +210,7 @@ async def command(
     max_output: int = 1024 * 1024,
     log: RunLog | None = None,
     redact: Redact | None = None,
+    environment: Mapping[str, str] | None = None,
 ) -> bytes:
     output = ProcessOutput(log, redact=redact)
     if log is not None:
@@ -198,7 +222,7 @@ async def command(
                 argv,
                 cwd=cwd,
                 read=read,
-                environment=build_environment(),
+                environment=build_environment() if environment is None else environment,
                 output=output,
             ) as process,
         ):
@@ -213,7 +237,7 @@ async def command(
     except PreflightError as exc:
         raise PreflightError(f"{label}: {exc}") from exc
     if code != 0:
-        raise PreflightError(output.detail(f"{label} failed (exit {code})"))
+        raise CommandFailed(output.detail(f"{label} failed (exit {code})"), code, output.evidence())
     if output.log_error is not None:
         raise PreflightError(f"{label}: Could not write the Auto Test log.") from output.log_error
     return captured

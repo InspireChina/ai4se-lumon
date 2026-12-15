@@ -119,8 +119,8 @@ class PlannedTest(Record):
         return self
 
 
-class _PlanValidationError(PreflightError):
-    """The planner can correct a citation or criterion ID using the supplied evidence."""
+class PlanValidationError(PreflightError):
+    """A draft can be corrected without widening access or executing a case."""
 
 
 class CasePlanner:
@@ -259,12 +259,12 @@ async def _review_preparation(
         if not case.preparation:
             continue
         if not case.preparation.options:
-            raise _PlanValidationError(
+            raise PlanValidationError(
                 f"{case.title}: no data route proposed. Check authorized real data sources."
             )
         if all(isinstance(item, (MockData, ScreenData)) for item in case.preparation.options):
             if not (case.preparation.fallback_reason or "").strip():
-                raise _PlanValidationError(
+                raise PlanValidationError(
                     f"{case.title}: investigate real entry and QA routes, including CLI "
                     "Capabilities without MCP. Supply a real option or explain fallback_reason."
                 )
@@ -272,7 +272,7 @@ async def _review_preparation(
             if isinstance(option, ScreenData):
                 selected = select_ios_environment(settings, None, target_name=option.target)
                 if not selected or case.targets() != (("ios", option.target),):
-                    raise _PlanValidationError("Match the preview to its single iOS target.")
+                    raise PlanValidationError("Match the preview to its single iOS target.")
                 source = await sources.pin(selected[0].repository)
                 validate_preview(source.path, option, redact)
 
@@ -428,10 +428,10 @@ def validate_plan(plan: CasePlan, issue: JiraIssue) -> CasePlan:
     requirements = {item.id: item for item in plan.criteria}
     evidence = tuple(_normalize_quote(source) for source in (issue.evidence, *issue.references))
     if len(requirements) != len(plan.criteria):
-        raise _PlanValidationError("Each acceptance criterion needs a unique ID.")
+        raise PlanValidationError("Each acceptance criterion needs a unique ID.")
     for item in plan.criteria:
         if not _has_quote(item.quote, evidence):
-            raise _PlanValidationError(
+            raise PlanValidationError(
                 f"{item.id} is unsupported by Jira evidence. Quote the source text exactly."
             )
     titles: set[str] = set()
@@ -439,9 +439,7 @@ def validate_plan(plan: CasePlan, issue: JiraIssue) -> CasePlan:
     for case in plan.cases:
         title = case.title.strip().casefold()
         if title in titles or not set(case.ac_refs) <= requirements.keys():
-            raise _PlanValidationError(
-                "The Auto Test plan contains duplicate or untraceable cases."
-            )
+            raise PlanValidationError("The Auto Test plan contains duplicate or untraceable cases.")
         _validate_checks(case)
         covered.update(case.ac_refs)
         titles.add(title)
@@ -475,43 +473,41 @@ def _validate_checks(case: Case) -> None:
     if case.preparation:
         _validate_data_options(case)
     if case.preparation is None and "{{fixture}}" in case.model_dump_json():
-        raise _PlanValidationError("Provide preparation for the required {{fixture}} reference.")
+        raise PlanValidationError("Provide preparation for the required {{fixture}} reference.")
     if (
         case.preparation
         and "{{fixture}}" not in case.test_data
         and not any("{{fixture}}" in step.action for step in case.steps)
     ):
-        raise _PlanValidationError("Use {{fixture}} in the steps or test data for this case.")
+        raise PlanValidationError("Use {{fixture}} in the steps or test data for this case.")
     if case.primary_platform not in case.platforms:
-        raise _PlanValidationError("An Auto Test case needs a step on its primary platform.")
+        raise PlanValidationError("An Auto Test case needs a step on its primary platform.")
     if any(check.platform == "android" for check in case.checks):
-        raise _PlanValidationError(
+        raise PlanValidationError(
             "Put Android expectations in the scenario and leave checks empty."
         )
     web_checks = tuple(check for check in case.checks if check.platform == "web")
     if any(check.operator.startswith("text") and not check.expected for check in web_checks):
-        raise _PlanValidationError("An Auto Test text check must have an expected value.")
+        raise PlanValidationError("An Auto Test text check must have an expected value.")
 
     anchored = {check.target for check in web_checks if check.operator != "not_visible"}
     for check in web_checks:
         if check.target not in anchored:
             target = check.target or check.platform
-            raise _PlanValidationError(
-                f"Case {case.title}: {target} checks need a positive anchor."
-            )
+            raise PlanValidationError(f"Case {case.title}: {target} checks need a positive anchor.")
 
 
 def _validate_data_options(case: Case) -> None:
     assert case.preparation is not None
     for option in case.preparation.options:
         if isinstance(option, LookupData) and option.capability_id in case.capability_checks:
-            raise _PlanValidationError(
+            raise PlanValidationError(
                 "Use capability_id only in lookup. Give capability_checks a concrete outcome "
                 "only if backend verification is required after UI actions."
             )
         if isinstance(option, (ScreenData, MockData)) and case.requires_backend:
-            raise _PlanValidationError(
+            raise PlanValidationError(
                 "A mock cannot satisfy required backend checks. Keep only real data routes."
             )
         if isinstance(option, ScreenData) and case.read_only and (option.mutation or option.after):
-            raise _PlanValidationError("Read-only previews cannot submit data.")
+            raise PlanValidationError("Read-only previews cannot submit data.")

@@ -6,25 +6,24 @@ participant "測試 Agent" as Agent
 participant "測試環境" as QA
 
 Lumon -> Agent: 提供需求、原始碼與 Capabilities 摘要
-Agent -> Agent: 依驗收條件與排除項規劃必要情境。不同初始狀態和提交操作分案驗證
+Agent -> Agent: 依驗收範圍規劃情境。不同初始狀態或提交操作分案驗證
 loop 每個測試情境
-  Agent -> QA: 確認入口、角色與資料狀態。準備資料的查詢與操作後的驗證分開
-  opt 前提不符
-    Agent -> Agent: 查閱 Capabilities，依證據嘗試其他授權途徑
-  end
+  Agent -> QA: 確認入口、角色與資料狀態。分開查詢前提與驗證結果
+  Agent -> Agent: 前提不符時，查閱 Capabilities 並嘗試其他授權途徑
+  Lumon -> Agent: 建置失敗時診斷環境，僅重試該步驟，最多兩次
   alt 真實測試條件具備
     Agent -> QA: 操作應用，按需核對後端
   else 獨立的 Mock 用例
-    Agent -> QA: 只驗證介面，標記待複核，保留真實驗收缺口
+    Agent -> QA: 僅驗介面，標記待複核，保留驗收缺口
   else 無法安全執行
     Agent --> Lumon: 回報本案阻塞，繼續其他情境
   end
-  Lumon -> Lumon: 保存證據，清理本輪建立的臨時資料
+  Lumon -> Lumon: 保存證據，清理本輪臨時資料
 end
 Agent -> Agent: 逐項複核驗收條件
 loop 能為驗收條件取得新證據
-  Agent -> Lumon: 提出一個唯讀情境。真實途徑受阻時，同一介面結果最多補一次 Mock
-  Lumon -> Agent: 校驗通過後補測並再次複核
+  Agent -> Lumon: 提出唯讀情境。真實途徑受阻時，每個介面結果最多補一次 Mock
+  Lumon -> Agent: 格式可修正一次，校驗後補測並複核
 end
 Agent --> Lumon: 回報驗收結果與剩餘缺口
 @enduml

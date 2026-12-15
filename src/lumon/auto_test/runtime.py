@@ -9,7 +9,7 @@ import re
 import shutil
 import signal
 import time
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -32,6 +32,7 @@ from lumon.auto_test.android_screen import (
     android_recording,
     android_video,
 )
+from lumon.auto_test.build_recovery import BuildAdvisor, BuildRecovery
 from lumon.auto_test.config import (
     BUILD_TIMEOUT_SECONDS,
     IDENTIFIER_PATTERN,
@@ -61,7 +62,13 @@ from lumon.auto_test.platforms import (
     select_web_environment,
 )
 from lumon.auto_test.probes import backend_probes
-from lumon.auto_test.process import ProcessOutput, build_environment, command, owned_process
+from lumon.auto_test.process import (
+    CommandFailed,
+    ProcessOutput,
+    build_environment,
+    command,
+    owned_process,
+)
 from lumon.auto_test.sources import Sources
 from lumon.auto_test.targets import (
     IosChoice,
@@ -164,7 +171,9 @@ class TestRuntime:
         *,
         log: RunLog | None = None,
         redactor: TestRedactor | None = None,
+        advise_build: BuildAdvisor | None = None,
     ) -> None:
+        self.advise_build = advise_build
         self.settings = settings
         self.sources = sources
         self.directory = directory
@@ -288,13 +297,10 @@ class TestRuntime:
         directory = Path(mkdtemp(prefix="android-", dir=self.directory))
         checkout = await source.copy_for_build(directory / "source")
         shell = ("/bin/zsh", "-fc") if Path("/bin/zsh").exists() else ("/bin/sh", "-c")
-        await command(
+        await self._build_command(
             (*shell, environment.build_command),
             label="Custom Android APK build",
             cwd=checkout,
-            timeout=BUILD_TIMEOUT_SECONDS,
-            log=self.log,
-            redact=self.redactor,
         )
         app = await verify_apk(sdk, checkout)
         async with AsyncExitStack() as provision:
@@ -381,16 +387,41 @@ class TestRuntime:
             )
         return identity
 
+    async def _build_command(self, argv: Sequence[str], *, label: str, cwd: Path) -> None:
+        recovery = BuildRecovery(self.directory, self.advise_build)
+        async with asyncio.timeout(BUILD_TIMEOUT_SECONDS):
+            while True:
+                try:
+                    await command(
+                        argv,
+                        label=label,
+                        cwd=cwd,
+                        timeout=BUILD_TIMEOUT_SECONDS,
+                        log=self.log,
+                        redact=self.redactor,
+                        environment=recovery.environment,
+                    )
+                except CommandFailed as failure:
+                    action = await recovery.recover(label, failure)
+                    if action == "stop":
+                        if self.log:
+                            self.log.append(f"{label}: no further safe build retry.\n")
+                        raise
+                    if self.log:
+                        self.log.append(f"{label}: retry {len(recovery.tried)} with {action}.\n")
+                else:
+                    if recovery.tried and self.log:
+                        self.log.append(f"{label}: retry succeeded.\n")
+                    return
+
     async def _build_steps(
         self, platform: Platform, target: WebTarget | IosTarget, directory: Path
     ) -> None:
         for number, arguments in enumerate(target.build, 1):
-            await command(
+            await self._build_command(
                 arguments,
                 label=f"{platform} build step {number}",
                 cwd=directory,
-                timeout=BUILD_TIMEOUT_SECONDS,
-                log=self.log,
             )
 
     async def _build_web(self, target: WebTarget, checkout: Path, sha: str) -> tuple[WebBuild, str]:
@@ -428,13 +459,10 @@ class TestRuntime:
                 checkout = await provision.enter_async_context(self.sources.build_worktree(source))
                 startup = prepare_startup(env, checkout)
                 if startup.install:
-                    await command(
+                    await self._build_command(
                         startup.install,
                         label="Install locked Web dependencies",
                         cwd=checkout,
-                        timeout=BUILD_TIMEOUT_SECONDS,
-                        log=self.log,
-                        redact=self.redactor,
                     )
                 if self.log is not None:
                     self.log.append(f"Local Web server: {origin(startup.url)}\n")
@@ -532,13 +560,10 @@ class TestRuntime:
         return build, identity
 
     async def _custom_ios(self, environment: PlatformEnvironment, checkout: Path) -> _SimulatorApp:
-        await command(
+        await self._build_command(
             ("/bin/zsh", "-fc", environment.build_command),
             label="Custom iOS simulator build",
             cwd=checkout,
-            timeout=BUILD_TIMEOUT_SECONDS,
-            log=self.log,
-            redact=self.redactor,
         )
         if environment.app_path:
             app = _inside(checkout, environment.app_path)
@@ -551,7 +576,7 @@ class TestRuntime:
         if not project.is_dir():
             raise PreflightError("The configured Xcode project is unavailable after preparation.")
         project_flag = "-workspace" if project.suffix == ".xcworkspace" else "-project"
-        await command(
+        await self._build_command(
             (
                 "xcodebuild",
                 project_flag,
@@ -571,8 +596,6 @@ class TestRuntime:
             ),
             label="Xcode simulator build",
             cwd=checkout,
-            timeout=BUILD_TIMEOUT_SECONDS,
-            log=self.log,
         )
         app = _inside(
             products, f"Build/Products/{target.configuration}-iphonesimulator/{target.app}"
