@@ -14,7 +14,7 @@ from lumon.auto_test.config import Identifier, Platform, ProfileName
 
 ISSUE_PATTERN = r"^[A-Z][A-Z0-9_]*-[1-9][0-9]*$"
 CaseStatus = Literal["passed", "failed", "review", "blocked", "not_run"]
-MobileStatus = Literal["passed", "failed", "review"]
+VisualStatus = Literal["passed", "failed", "review"]
 RunStatus = Literal["running", "completed", "blocked", "stopped", "interrupted"]
 Text = Annotated[str, Field(min_length=1, max_length=1200)]
 LoginAccountRef = Annotated[str, Field(pattern=r"^QA-[1-9][0-9]?-[1-9][0-9]?-[1-9][0-9]?$")]
@@ -34,14 +34,6 @@ class AcceptanceCriterion(Record):
 class Step(Record):
     platform: Platform
     action: Text
-    target: ProfileName | None = None
-
-
-class Check(Record):
-    platform: Platform
-    selector: Annotated[str, Field(min_length=1, max_length=500)]
-    operator: Literal["visible", "not_visible", "text_equals", "text_contains"]
-    expected: str
     target: ProfileName | None = None
 
 
@@ -125,9 +117,6 @@ class Case(Record):
     ios_login_account: LoginAccountRef | Literal["unavailable"] | None = None
     steps: tuple[Step, ...] = Field(min_length=1, max_length=12)
     expected: Text
-    checks: tuple[Check, ...] = Field(
-        default=(), max_length=12, description="Web only. Include a visible anchor per target."
-    )
     backend_repositories: tuple[str, ...] = Field(
         max_length=12,
         description="Only required deployment proofs. Use reference_repositories for context.",
@@ -160,9 +149,7 @@ class Case(Record):
         return tuple(dict.fromkeys(step.platform for step in self.steps))
 
     def targets(self) -> tuple[PlatformTarget, ...]:
-        return tuple(
-            dict.fromkeys((item.platform, item.target) for item in (*self.steps, *self.checks))
-        )
+        return tuple(dict.fromkeys((item.platform, item.target) for item in self.steps))
 
 
 def case_schema(
@@ -195,11 +182,6 @@ def case_schema(
     if case:
         case["primary_platform"]["enum"] = sorted(platforms)
         definitions["Step"]["properties"]["platform"]["enum"] = sorted(platforms)
-        if "web" not in platforms:
-            case.pop("checks")
-            definitions.pop("Check")
-        else:
-            definitions["Check"]["properties"]["platform"]["enum"] = ["web"]
     else:
         # Prerequisite recovery proposes alternatives without rerunning fixture scripts.
         definitions.pop("FixtureData")
@@ -261,7 +243,7 @@ class Observation(Record):
     attempt: int
     recording: str | None
     target: str | None = None
-    status: MobileStatus | None = None
+    status: VisualStatus | None = None
     startup_stalled: bool = Field(default=False, exclude=True)
 
 
@@ -339,13 +321,13 @@ class TestRun(Record):
     @field_validator("plan", mode="before")
     @classmethod
     def _load_legacy_plan(cls, plan: JsonValue | CasePlan) -> object:
-        # Discard only the obsolete flag in saved JSON. New plans remain strict.
+        # Discard obsolete case fields in saved JSON. New plans remain strict.
         if not isinstance(plan, dict) or not isinstance(cases := plan.get("cases"), list):
             return plan
         return {
             **plan,
             "cases": [
-                {k: v for k, v in case.items() if k != "read_only"}
+                {k: v for k, v in case.items() if k not in {"read_only", "checks"}}
                 if isinstance(case, dict)
                 else case
                 for case in cases

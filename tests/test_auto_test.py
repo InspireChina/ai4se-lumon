@@ -67,17 +67,10 @@ from lumon.auto_test.config import (
 )
 from lumon.auto_test.diagnostics import MAX_LOG_BYTES, Redact, RunLog
 from lumon.auto_test.diagnostics import TestRedactor as Redactor
-from lumon.auto_test.drivers import (
-    PointerAction,
-    Screen,
-    ScreenRequest,
-    UiAction,
-    WebScreen,
-    origin,
-)
+from lumon.auto_test.drivers import SetupTarget, origin
 from lumon.auto_test.ios_computer import IosComputerUse, IosScreen, prepare_ios_computer_use
 from lumon.auto_test.ios_host import IosHost, simulator_host
-from lumon.auto_test.isolation import local_chromium
+from lumon.auto_test.isolation import ChromiumHost, local_chromium
 from lumon.auto_test.jira import JiraError, JiraIssue, allow_status_retest
 from lumon.auto_test.jira import TestJira as Jira
 from lumon.auto_test.model import (
@@ -86,7 +79,6 @@ from lumon.auto_test.model import (
     Case,
     CasePlan,
     CaseResult,
-    Check,
     ClarificationQuestion,
     JiraReceipt,
     PollResult,
@@ -124,6 +116,7 @@ from lumon.auto_test.targets import (
     ios_target,
     web_target,
 )
+from lumon.auto_test.web_computer import WebReply, WebWindow
 from lumon.auto_test.web_startup import prepare_startup, wait_for_web
 from lumon.auto_test.workbook import export_workbook, read_workbook_preview
 from lumon.capabilities.catalog import CapabilityCatalog
@@ -311,20 +304,23 @@ class FakeJira(Jira):
                 raise AssertionError(arguments)
 
 
-class FixtureScreen(Screen):
+_HOST = ChromiumHost("org.chromium.Test")
+_PASS = '{"status":"passed","detail":"Saved"}'
+
+
+def _window() -> WebWindow:
+    page = Mock(spec=Page, frames=[], url="https://qa.example.test")
+    page.is_closed.return_value = False
+    page.evaluate = AsyncMock(return_value=True)
+    page.bring_to_front = AsyncMock()
+    page.context.new_cdp_session = AsyncMock(return_value=Mock(send=AsyncMock()))
+    page.screenshot = AsyncMock(return_value=_PNG)
+    return WebWindow(page, _HOST, page.url, Redactor())
+
+
+class FixtureScreen(SetupTarget):
     async def require_target(self) -> None:
         pass
-
-    async def capture(self) -> bytes:
-        return _PNG
-
-    async def apply(self, action: UiAction) -> None:
-        assert action == PointerAction(type="click", x=0, y=0)
-
-    async def element(
-        self, selector: str, *, read_text: bool, wait: bool = True
-    ) -> tuple[bool, str]:
-        return True, {"#saved": "Saved", "draft-status": "Draft", "#absent": ""}[selector]
 
     async def setup_step(self, step: object, value: str) -> None:
         raise AssertionError((step, value))
@@ -395,13 +391,8 @@ def _case(
     title: str,
     platform: Platform = "web",
     *,
-    selector: str = "#saved",
-    checked: bool = True,
     backends: tuple[str, ...] = (),
 ) -> Case:
-    assertion = Check(
-        platform=platform, selector=selector, operator="text_equals", expected="Saved"
-    )
     return Case(
         title=title,
         ac_refs=("AC-1",),
@@ -410,7 +401,6 @@ def _case(
         preconditions="Signed in with a QA account.",
         steps=(Step(platform=platform, action="Save the QA draft."),),
         expected="Saved status is visible.",
-        checks=(assertion,) if checked else (),
         backend_repositories=backends,
     )
 
@@ -592,31 +582,25 @@ def test_agent_discovers_web_build_from_pinned_source_without_a_profile(
                       dict(scope, turn={"id": scope["turnId"], "status": "completed"})})
 
             finish(result)
-            paths = set()
-            for number in (1, 2):
-                step = read("turn/start")
-                assert step["params"]["threadId"] == scope["threadId"]
-                text = step["params"]["input"][0]["text"]
-                assert f"Step {number} of 2" in text
-                assert "test_screen" in text
-                image = step["params"]["input"][1]
-                assert image["type"] == "localImage" and Path(image["path"]).is_file()
-                assert image["path"] not in paths
-                paths.add(image["path"])
-                scope["turnId"] = f"turn-{number + 1}"
-                reply(step, {"turn": {"id": scope["turnId"]}})
-                assert "only tools" in call("expired", {})["text"]
-                updated = call("click", {"action": {"type": "click", "x": 0, "y": 0}},
-                               "test_screen")
-                assert updated["type"] == "inputImage"
-                assert updated["imageUrl"].startswith("data:image/png;base64,")
-                finish('{"status":"performed"}')
+            step = read("turn/start")
+            assert step["params"]["threadId"] == scope["threadId"]
+            text = step["params"]["input"][0]["text"]
+            assert "Save the QA draft." in text and "Check save" in text
+            assert "test_screen" not in text and "computer-use/get_app_state" in text
+            assert len(step["params"]["input"]) == 1
+            scope["turnId"] = "turn-2"
+            reply(step, {"turn": {"id": scope["turnId"]}})
+            assert "only tools" in call("expired", {})["text"]
+            updated = call("observe", {"app": "org.chromium.Test"}, "computer-use/get_app_state")
+            assert updated["type"] == "inputImage"
+            assert updated["imageUrl"].startswith("data:image/png;base64,")
+            finish('{"status":"passed","detail":"Saved"}')
             review = read("turn/start")
             assert review["params"]["threadId"] == scope["threadId"]
             assert "TC-001" in review["params"]["input"][0]["text"]
             scope["turnId"] = "turn-4"
             reply(review, {"turn": {"id": scope["turnId"]}})
-            assert "only tools" in call("expired-screen", {}, "test_screen")["text"]
+            assert "only tools" in call("expired-screen", {}, "computer-use/get_app_state")["text"]
             finish('{"gaps":["AC-1: extra coverage gap"]}')
             """)
     )
@@ -644,6 +628,23 @@ def test_agent_discovers_web_build_from_pinned_source_without_a_profile(
         assert (checkout / target.output / "index.html").is_file()
         return WebBuild(Mock(spec=Browser), "http://localhost:8080", (), "uat"), sha
 
+    async def tools(session: CodexTestSession) -> tuple[AutoTestTool, ...]:
+        if not session.computer_use:
+            return ()
+        assert session.computer_use == _HOST
+
+        async def observe(arguments: object) -> dict[str, str]:
+            assert arguments == {"app": _HOST.value} and session.recovery
+            session.recovery.needs_screen = False
+            session.successful_mcp_servers.add(COMPUTER_USE_SERVER)
+            return {
+                "type": "inputImage",
+                "imageUrl": "data:image/png;base64," + base64.b64encode(_PNG).decode(),
+            }
+
+        return (AutoTestTool("computer-use/get_app_state", "", {}, observe, None),)
+
+    monkeypatch.setattr(CodexTestSession, "scoped_tools", tools)
     monkeypatch.setattr("lumon.auto_test.runtime.command", build_step)
     monkeypatch.setattr(Runtime, "_build_web", build_web)
     monkeypatch.setattr(Runtime, "record", _record)
@@ -817,14 +818,13 @@ def test_web_and_ios_mesh_builds_and_records_the_selected_custom_app(
             ),
         )
     )
-    case = _case("Set up a draft and verify it in the app", "ios", checked=False)
+    case = _case("Set up a draft and verify it in the app", "ios")
     case = case.model_copy(
         update={
             "steps": (
                 Step(platform="web", target=admin, action="Save the draft in Admin."),
                 Step(platform="ios", target=mobile, action="Open the draft in the app."),
             ),
-            "checks": (_case("Admin").checks[0].model_copy(update={"target": admin}),),
         }
     )
     plan = PlannedTest(
@@ -906,13 +906,7 @@ def test_web_and_ios_mesh_builds_and_records_the_selected_custom_app(
     async def web_video(
         build: WebBuild, path: Path, **options: object
     ) -> AsyncGenerator[Recording]:
-        class AdminScreen(FixtureScreen):
-            async def observe(self, check: Check) -> tuple[bool, bool, str]:
-                assert check.platform == "web" and check.target == admin
-                events.append("Web check")
-                return await super().observe(check)
-
-        yield Recording(AdminScreen(), path, time.monotonic())
+        yield Recording(_window(), path, time.monotonic())
         events.append("finish Web video")
         path.write_bytes(b"fixture web video" * 10)
 
@@ -920,21 +914,21 @@ def test_web_and_ios_mesh_builds_and_records_the_selected_custom_app(
     async def session(
         self: CodexTestRunner,
         *,
-        computer_use: bool = False,
+        computer_use: IosHost | ChromiumHost,
         workspace: Path | None = None,
         **kwargs: object,
     ) -> AsyncGenerator[CodexTestSession]:
         async def turn(
             prompt: str, tool: AutoTestTool | None, schema: dict[str, object], **options: object
         ) -> str:
-            if not computer_use:
-                assert tool is not None and tool.name == "test_screen"
-                assert (
-                    "Save the draft in Admin." in prompt
-                    and "Open the draft in the app." not in prompt
-                )
+            if computer_use == _HOST:
+                assert tool is None and workspace == root
+                assert json.loads(prompt)["web_scenario"] == ["Save the draft in Admin."]
+                assert "Open the draft in the app." not in prompt
+                assert "screenshot" not in options
+                scope.recovery.needs_screen = False
                 events.append("Web step")
-                return '{"status":"performed"}'
+                return _PASS
             assert workspace == root and tool and tool.name == "ios_device"
             assert secret not in prompt
             assert "only the current step" not in str(options["instructions"])
@@ -942,20 +936,15 @@ def test_web_and_ios_mesh_builds_and_records_the_selected_custom_app(
             assert context["simulator"] == "Lumon Auto Test"
             assert context["bundle_id"] == "com.example.fixture"
             assert context["ios_scenario"] == ["Open the draft in the app."]
-            assert context["completed_web_steps"] == [f"web [{admin}] · Save the draft in Admin."]
-            assert context["completed_web_checks"] == [
-                {"expected": "text_equals: Saved", "actual": "Saved", "matched": True},
+            assert context["prior_observations"] == [
+                {"target": admin, "actual": "Saved", "status": "passed"},
             ]
             events.append("Explore iOS")
             observed = "Saved" if ios_status == "passed" else "Draft"
             return json.dumps({"status": ios_status, "detail": f"The app shows {observed}."})
 
-        yield cast(
-            CodexTestSession,
-            Mock(
-                turn=turn, successful_mcp_servers={COMPUTER_USE_SERVER} if computer_use else set()
-            ),
-        )
+        scope = Mock(turn=turn, successful_mcp_servers={COMPUTER_USE_SERVER})
+        yield scope
 
     monkeypatch.setattr("lumon.auto_test.runtime.command", run_tool)
     monkeypatch.setattr("lumon.auto_test.ios_computer.command", run_tool)
@@ -990,7 +979,6 @@ def test_web_and_ios_mesh_builds_and_records_the_selected_custom_app(
     assert result.observations[1].expected == case.expected
     web_execution = [
         "Web step",
-        "Web check",
         "finish Web video",
     ]
     ios_execution = [
@@ -1052,7 +1040,7 @@ def test_ios_case_explores_the_scenario_and_reports_observed_results(
     jira = FakeJira()
     service = _service(registry, workspace_id, jira)
     secret = 'fixture"ios-sensitive'
-    case = _case("Check draft status on iOS", "ios", checked=False)
+    case = _case("Check draft status on iOS", "ios")
     case = case.model_copy(
         update={
             "steps": (
@@ -1146,7 +1134,7 @@ def test_ios_stall_evidence_ends_before_login(
 ) -> None:
     registry, workspace_id, root, _, _ = workspace
     service = _service(registry, workspace_id, FakeJira())
-    _fixture_builds(monkeypatch, _plan(_case("Sign in", "ios", checked=False)))
+    _fixture_builds(monkeypatch, _plan(_case("Sign in", "ios")))
 
     @asynccontextmanager
     async def record(
@@ -1772,14 +1760,13 @@ def test_mesh_dispatches_steps_and_checks_with_scoped_recordings_and_probes(
                 Step(platform="web", target=user, action="Open the article."),
                 Step(platform="web", target=admin, action="Return to the list."),
             ),
-            "checks": (_case("Fixture").checks[0].model_copy(update={"target": user}),),
         }
     )
     missing = _case("Unknown profile").model_copy(
         update={"steps": (Step(platform="web", target="Unconfigured", action="Open"),)}
     )
     assert case.targets() == (("web", admin), ("web", user))
-    assert missing.targets() == (("web", "Unconfigured"), ("web", None))
+    assert missing.targets() == (("web", "Unconfigured"),)
     jira = FakeJira()
     service = _service(registry, workspace_id, jira)
     saved = service.settings_store.load(workspace_id)
@@ -1800,33 +1787,22 @@ def test_mesh_dispatches_steps_and_checks_with_scoped_recordings_and_probes(
     async def record(build: WebBuild, path: Path, **options: object) -> AsyncGenerator[Recording]:
         name = names[build.start_url]
         assert build.setup == ((setup,) if name == admin else ())
-        screen = Mock(spec=Screen, redact=Redactor(), capture_png=AsyncMock(return_value=_PNG))
-
-        async def observe(check: Check) -> tuple[bool, bool, str]:
-            assert check.target == name and active == {admin, user}
-            events.append((name, "check"))
-            return True, True, "Saved"
-
-        screen.observe = AsyncMock(side_effect=observe)
+        window = _window()
         active.add(name)
         try:
-            yield Recording(screen, path, time.monotonic())
+            yield Recording(window, path, time.monotonic())
         finally:
             active.remove(name)
             path.write_bytes(b"fixture recording" * 20)
 
-    async def operate(
-        runner: CodexTestRunner | CodexTestSession,
-        recording: Recording,
-        action: str,
-        case: Case,
-        step_index: int,
-    ) -> None:
-        assert active == {admin, user}
-        target = case.steps[step_index - 1].target
-        assert target is not None
-        assert f"-web-{1 if target == admin else 2}-1.webm" in recording.path.name
-        events.append((target, action))
+    async def explore(self: WebWindow, *args: object, prompt: str, **kwargs: object) -> WebReply:
+        context = json.loads(prompt)
+        target = context["target"]
+        assert target in active
+        if events:
+            assert active == {admin, user}
+        events.append((target, context["web_scenario"][0]))
+        return WebReply(_PASS, True, False)
 
     probes: list[str] = []
 
@@ -1844,7 +1820,7 @@ def test_mesh_dispatches_steps_and_checks_with_scoped_recordings_and_probes(
 
     monkeypatch.setattr("lumon.auto_test.runtime.httpx.AsyncClient", scoped_client)
     monkeypatch.setattr("lumon.auto_test.runtime._web_recording", record)
-    monkeypatch.setattr(auto_test, "_operate", operate)
+    monkeypatch.setattr(WebWindow, "explore", explore)
     poll = asyncio.run(service.poll(workspace_id))
     assert poll.run_id is not None
     store = service.store(workspace_id)
@@ -1856,7 +1832,6 @@ def test_mesh_dispatches_steps_and_checks_with_scoped_recordings_and_probes(
         (admin, "Publish the QA draft."),
         (user, "Open the article."),
         (admin, "Return to the list."),
-        (user, "check"),
     ]
     assert not active and probes == [backend.version_url for backend in settings.backends]
     artifacts = run.results[0].artifacts
@@ -1874,7 +1849,7 @@ def test_mesh_dispatches_steps_and_checks_with_scoped_recordings_and_probes(
     with TestClient(create_app(dashboard)) as client:
         detail = client.get(f"/api/workspaces/{workspace_id}/auto-test/runs/{run.run_id}").json()
     assert detail["cases"][0]["steps"][0]["target"] == admin
-    assert detail["cases"][0]["observations"][0]["target"] == user
+    assert [item["target"] for item in detail["cases"][0]["observations"]] == [admin, user, admin]
 
 
 def test_named_local_web_choices_use_separate_builds_and_preserve_the_default(
@@ -1952,7 +1927,7 @@ async def _record(
     login_account: str | None = None,
 ) -> AsyncGenerator[Recording]:
     try:
-        yield Recording(FixtureScreen(), path, time.monotonic())
+        yield Recording(_window(), path, time.monotonic())
     finally:
         path.write_bytes(b"fixture recording" * 20)
 
@@ -2069,8 +2044,9 @@ def test_business_gap_does_not_stop_a_supported_case_or_publish_a_question(
             assert evidence["configured_web_environment"] == "uat"
             assert "registered_test_environments" not in prompt
             return PlannedTest(plan=plan, web=None, ios=None).model_dump_json()
-        return '{"status":"performed"}'
+        raise AssertionError("Unexpected planning tool")
 
+    monkeypatch.setattr(WebWindow, "explore", AsyncMock(return_value=WebReply(_PASS, True, False)))
     runner = SimpleNamespace(
         turn=respond, require_ready=AsyncMock(), available_mcp_servers=AsyncMock(return_value=())
     )
@@ -2243,16 +2219,17 @@ def test_legacy_question_during_execution_preserves_results_and_continues(
     _fixture_builds(monkeypatch, _plan(_case("First"), _case("Second"), _case("Third")))
     replies = iter(
         (
-            '{"status":"performed"}',
+            _PASS,
             '{"status":"needs_answer","question":"What outcome should a duplicate draft show?"}',
-            '{"status":"performed"}',
+            _PASS,
         )
     )
 
-    async def respond(*args: object, **kwargs: object) -> str:
-        return next(replies)
+    async def respond(*args: object, **kwargs: object) -> WebReply:
+        return WebReply(next(replies), True, False)
 
-    runner = SimpleNamespace(turn=respond, require_ready=AsyncMock())
+    monkeypatch.setattr(WebWindow, "explore", respond)
+    runner = SimpleNamespace(require_ready=AsyncMock())
     monkeypatch.setattr(auto_test, "agent_test_runner", Mock(return_value=runner))
     monkeypatch.setattr(Runtime, "record", _record)
 
@@ -2353,10 +2330,7 @@ def test_retest_recovers_an_unconfirmed_in_qa_transition(
     builds = _fixture_builds(monkeypatch, _plan(_case("Save draft")))
     monkeypatch.setattr(Runtime, "record", _record)
 
-    async def operate(*args: object) -> None:
-        pass
-
-    monkeypatch.setattr(auto_test, "_operate", operate)
+    monkeypatch.setattr(WebWindow, "explore", AsyncMock(return_value=WebReply(_PASS, True, False)))
 
     async def run() -> None:
         first = await service.poll(workspace_id)
@@ -2931,26 +2905,26 @@ def test_poll_pins_latest_branch_and_tests_once_until_an_eligible_retest(
             _case("=1+1").model_copy(
                 update={"test_data": "Synthetic account", "reference_repositories": ("backend",)}
             ),
-            _case("Repeatable Web issue", selector="draft-status").model_copy(
+            _case("Repeatable Web issue").model_copy(
                 update={
                     "steps": (Step(platform="web", action="Inspect draft."),),
                 }
             ),
-            _case("Visual outcome", checked=False),
+            _case("Visual outcome"),
             _case("Needs a deployment probe", backends=("backend",)),
         ),
     )
     monkeypatch.setattr(Runtime, "record", _record)
 
-    operations = AsyncMock()
-    monkeypatch.setattr(auto_test, "_operate", operations)
-    checks: list[str] = []
-
-    async def observe(self: FixtureScreen, check: Check) -> tuple[bool, bool, str]:
-        checks.append(check.selector)
-        return await Screen.observe(self, check)
-
-    monkeypatch.setattr(FixtureScreen, "observe", observe)
+    operations = AsyncMock(
+        side_effect=[
+            WebReply(_PASS, True, False),
+            WebReply('{"status":"failed","detail":"Draft"}', True, False),
+            WebReply(_PASS, False, False),
+        ]
+        * 2
+    )
+    monkeypatch.setattr(WebWindow, "explore", operations)
 
     async def run() -> None:
         first = await service.poll(workspace_id)
@@ -2962,8 +2936,10 @@ def test_poll_pins_latest_branch_and_tests_once_until_an_eligible_retest(
         assert (root / "repos" / "app" / "index.html").read_text() == "installed revision"
         assert builds == [("web", "latest registered branch")]
         assert [case.status for case in result.results] == ["passed", "failed", "review", "blocked"]
-        assert checks.count("draft-status") == 2
-        assert sum(call.args[2] == "Inspect draft." for call in operations.await_args_list) == 1
+        assert (
+            sum("Inspect draft." in call.kwargs["prompt"] for call in operations.await_args_list)
+            == 1
+        )
         assert [(file.kind, file.attempt) for file in result.results[1].artifacts] == [
             ("video", 1),
             ("screenshot", 1),
@@ -3054,10 +3030,7 @@ def test_retry_jira_publication_reuses_the_comment_and_reconciles_uploads(
     _fixture_builds(monkeypatch, _plan(_case("Save draft")))
     monkeypatch.setattr(Runtime, "record", _record)
 
-    async def operate(*args: object) -> None:
-        pass
-
-    monkeypatch.setattr(auto_test, "_operate", operate)
+    monkeypatch.setattr(WebWindow, "explore", AsyncMock(return_value=WebReply(_PASS, True, False)))
 
     async def run() -> None:
         poll = await service.poll(workspace_id)
@@ -3127,12 +3100,12 @@ def test_stop_finalizes_the_current_recording_and_cleans_owned_processes(
                 children.append(proc)
                 yield recording
 
-    async def operate(*args: object) -> None:
+    async def operate(*args: object, **kwargs: object) -> None:
         reached.set()
         await asyncio.sleep(60)
 
     monkeypatch.setattr(Runtime, "record", record)
-    monkeypatch.setattr(auto_test, "_operate", operate)
+    monkeypatch.setattr(WebWindow, "explore", operate)
 
     async def run() -> None:
         pending = asyncio.create_task(service.poll(workspace_id))
@@ -3146,7 +3119,7 @@ def test_stop_finalizes_the_current_recording_and_cleans_owned_processes(
         await asyncio.wait_for(pending, 10)
         completed = store.load(active.run_id)
         assert completed.status == "stopped" and completed.results[0].status == "not_run"
-        assert {item.kind for item in completed.artifacts} == {"workbook", "video"}
+        assert {item.kind for item in completed.artifacts} == {"workbook", "video", "screenshot"}
         assert builds == [("web", "latest registered branch")]
         assert not jira.posts
         assert not tuple(store.directory(active.run_id).glob("build-*"))
@@ -3183,13 +3156,12 @@ def test_retest_query_preserves_other_conditions_and_quoted_text() -> None:
     assert allow_status_retest("status != Done", "IN QA") == "status != Done"
 
 
-def test_case_plan_requires_jira_criteria_and_a_nonempty_text_check() -> None:
+def test_case_plan_requires_jira_criteria_and_a_primary_step() -> None:
     plan = _plan(_case("Save draft"))
     with pytest.raises(PreflightError, match="unsupported by Jira"):
         validate_plan(plan, JiraIssue(_KEY, "Save draft", "Unrelated text"))
-    empty = plan.cases[0].checks[0].model_copy(update={"expected": ""})
-    invalid = plan.cases[0].model_copy(update={"checks": (empty,)})
-    with pytest.raises(PreflightError, match="expected value"):
+    invalid = plan.cases[0].model_copy(update={"primary_platform": "ios"})
+    with pytest.raises(PreflightError, match="primary platform"):
         validate_plan(_plan(invalid), JiraIssue(_KEY, "Save draft", _REQUIREMENT))
 
 
@@ -3523,33 +3495,12 @@ def test_workflow_reset_checks_revision(
     assert restored.json() == default
 
 
-def test_plan_rejects_unanchored_negative_checks() -> None:
+def test_new_plans_reject_legacy_selector_checks() -> None:
     case = _case("Save draft")
-    negative = case.checks[0].model_copy(update={"operator": "not_visible"})
-    with pytest.raises(PreflightError, match="positive anchor"):
-        validate_plan(
-            _plan(case.model_copy(update={"checks": (negative,)})),
-            JiraIssue(_KEY, "Save draft", _REQUIREMENT),
-        )
-
-
-def test_planner_corrects_unanchored_checks(
-    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
-) -> None:
-    _, _, root, _, _ = workspace
-    case = _case("Save draft")
-    good = PlannedTest(plan=_plan(case), web=None, ios=None)
-    negative = case.checks[0].model_copy(update={"operator": "not_visible"})
-    bad = good.model_copy(update={"plan": _plan(case.model_copy(update={"checks": (negative,)}))})
-    runner = Mock(spec=CodexTestRunner)
-    runner.turn = AsyncMock(side_effect=[bad.model_dump_json(), good.model_dump_json()])
-    planned = asyncio.run(
-        CasePlanner(runner).generate(
-            root, _settings(), JiraIssue(_KEY, "Save draft", _REQUIREMENT), Sources(root, "anchor")
-        )
-    )
-    assert planned.plan == good.plan
-    assert "positive anchor" in runner.turn.await_args_list[1].args[0]
+    with pytest.raises(ValidationError):
+        Case.model_validate({**case.model_dump(), "checks": []})
+    assert "checks" not in Case.model_json_schema()["properties"]
+    assert "Check" not in PlannedTest.model_json_schema()["$defs"]
 
 
 def test_planner_platform_context_omits_credentials_and_commands(
@@ -3643,9 +3594,7 @@ def test_planner_platform_context_omits_credentials_and_commands(
             "name": "UAT",
             "kind": "uat",
             "description": "Acceptance",
-            "login_accounts": [
-                {"id": "QA-1-2-1", "note": "Tester", "username": "fixture.uat.user"}
-            ],
+            "login_accounts": [{"id": "QA-1-2-1", "note": "Tester"}],
             "deployed": False,
             "app_url": "https://uat.example.test/login",
             "has_startup_command": True,
@@ -3654,7 +3603,7 @@ def test_planner_platform_context_omits_credentials_and_commands(
     ]
     assert "LUMON_QA_" not in str(context)
     assert "do not run" not in str(context)
-    assert "fixture-uat-password" not in prompt
+    assert "fixture-uat-password" not in prompt and "fixture.uat.user" not in prompt
     assert context[1]["environments"][0]["has_custom_build"] is True
     instructions = runner.turn.await_args_list[0].kwargs["instructions"]
     assert "Use ios_targets for named iOS choices" not in instructions
@@ -3873,9 +3822,9 @@ def test_codex_mcp_is_disabled_except_for_approved_read_only_tools(
 @pytest.mark.parametrize(
     "source", ["inherited", "workspace", "desktop", "worker", "inherited-filter"]
 )
-@pytest.mark.parametrize("host", tuple(IosHost))
-def test_ios_codex_session_loads_native_interaction_tools(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, host: IosHost
+@pytest.mark.parametrize("host", (*IosHost, _HOST))
+def test_codex_session_loads_native_interaction_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, host: IosHost | ChromiumHost
 ) -> None:
     home = tmp_path / "home"
     desktop = home / ".codex"
@@ -4073,7 +4022,7 @@ def test_capability_checks_follow_ui_and_export_redacted_evidence(
     @asynccontextmanager
     async def record(build: WebBuild, path: Path, **kwargs: object) -> AsyncGenerator[Recording]:
         try:
-            yield Recording(FixtureScreen(), path, time.monotonic())
+            yield Recording(_window(), path, time.monotonic())
         finally:
             events.append("ui recorded")
             path.write_bytes(b"fixture recording" * 20)
@@ -4111,12 +4060,13 @@ def test_capability_checks_follow_ui_and_export_redacted_evidence(
             session.turn = AsyncMock(side_effect=turn)
         yield session
 
-    async def operate(*args: object) -> None:
+    async def explore(*args: object, **kwargs: object) -> WebReply:
         events.append("ui action")
+        return WebReply(_PASS, True, False)
 
     monkeypatch.setattr(CodexTestRunner, "session", session)
     monkeypatch.setattr("lumon.auto_test.runtime._web_recording", record)
-    monkeypatch.setattr(auto_test, "_operate", operate)
+    monkeypatch.setattr(WebWindow, "explore", explore)
     poll = asyncio.run(service.poll(workspace_id))
     assert poll.run_id is not None
     store = service.store(workspace_id)
@@ -4165,7 +4115,7 @@ def test_capability_checks_use_selected_ios_and_web_environments(
     target = "Mobile" if with_web else None
     ios = Step(platform="ios", target=target, action="Check the saved draft.")
     web = Step(platform="web", target="Portal", action="Save the draft.")
-    case = _case("Verify the draft", "ios", checked=False).model_copy(
+    case = _case("Verify the draft", "ios").model_copy(
         update={
             "steps": (web, ios) if with_web else (ios,),
             "capability_checks": ("Draft exists.",),
@@ -4218,27 +4168,6 @@ def test_capability_checks_use_selected_ios_and_web_environments(
             0, {"platform": "web", "target": "Portal", "name": "Web QA", "kind": "staging"}
         )
     assert json.loads(comparison.args[0])["qa_environments"] == expected
-
-
-def test_step_prompt_is_scoped_to_current_action(tmp_path: Path) -> None:
-    case = _case("Save draft").model_copy(
-        update={
-            "test_data": "Synthetic user",
-            "steps": (
-                Step(platform="web", action="Open form"),
-                Step(platform="web", action="Save"),
-                Step(platform="web", action="Close"),
-            ),
-        }
-    )
-    runner = Mock(spec=CodexTestRunner)
-    runner.turn = AsyncMock(return_value='{"status":"blocked"}')
-    recording = Recording(FixtureScreen(), tmp_path / "video.webm", 0)
-    with pytest.raises(PreflightError, match="step 2/3: Save"):
-        asyncio.run(auto_test._operate(runner, recording, "Save", case, 2))  # pyright: ignore[reportPrivateUsage]
-    prompt = runner.turn.await_args.args[0]
-    assert "Synthetic user" in prompt and "Step 2 of 3 (web)" in prompt
-    assert "Open form" in prompt and "do not perform yet" in prompt and "Close" in prompt
 
 
 def test_new_source_suffixes_preserve_restrictions(
@@ -4634,12 +4563,12 @@ def test_deployed_qa_uses_the_configured_url_and_runs_setup_before_recording(
     target = other if selected else first
     monkeypatch.setenv("LUMON_QA_SIGNIN", "fixture-login")
     events: Mock = Mock()
-    page = Mock(
-        spec=Page, url="https://outside.example.test/sso", is_closed=Mock(return_value=False)
-    )
+    page = Mock(spec=Page, url=target.app_url, is_closed=Mock(return_value=False))
     page.goto = AsyncMock()
     fill = AsyncMock()
-    page.locator = Mock(return_value=Mock(fill=fill))
+    element = Mock(evaluate=AsyncMock(return_value=True), fill=fill)
+    page.locator = Mock(return_value=Mock(element_handle=AsyncMock(return_value=element)))
+    monkeypatch.setattr("lumon.auto_test.runtime.chromium_host", Mock(return_value=_HOST))
     page.screencast = Mock(start=AsyncMock(), stop=AsyncMock())
     context = Mock(
         new_page=AsyncMock(return_value=page),
@@ -4666,8 +4595,8 @@ def test_deployed_qa_uses_the_configured_url_and_runs_setup_before_recording(
             assert target.name in summary and not sources.revisions
             async with runtime.record("web", root / "fixture.webm") as recording:
                 assert isinstance(recording, Recording)
-                assert isinstance(recording.screen, WebScreen)
-                await recording.screen.require_target()
+                assert recording.window.page == page
+                await recording.window.require_target()
         assert not (root / "build").exists()
 
     asyncio.run(run())
@@ -4683,7 +4612,7 @@ def test_deployed_qa_uses_the_configured_url_and_runs_setup_before_recording(
         fill.assert_awaited_once_with("fixture-login", timeout=15000)
 
 
-def test_playwright_launches_local_headless_chromium_with_a_filtered_environment(
+def test_playwright_launches_local_visible_chromium_with_a_filtered_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     launch = AsyncMock()
@@ -4704,7 +4633,7 @@ def test_playwright_launches_local_headless_chromium_with_a_filtered_environment
     asyncio.run(run())
     assert launch.await_count == 1 and launch.await_args is not None
     options = launch.await_args.kwargs
-    assert options["headless"] is True and "executable_path" not in options
+    assert options["headless"] is False and "executable_path" not in options
     assert "LUMON_QA_BROWSER_PASSWORD" not in options["env"]
 
 
@@ -4770,92 +4699,6 @@ def test_deployed_qa_checks_configured_backend_revisions(
     assert fetched == ["https://qa.example.test/version"] * 2
 
 
-def test_web_locators_wait_and_summarize_controls_without_qa_credentials() -> None:
-    app = "https://qa.example.test"
-    locator = Mock(
-        count=AsyncMock(return_value=1),
-        click=AsyncMock(),
-        fill=AsyncMock(),
-        wait_for=AsyncMock(),
-        is_visible=AsyncMock(return_value=True),
-        inner_text=AsyncMock(return_value=" Saved "),
-        evaluate_all=AsyncMock(return_value="button Save\nbutton private-qa-value"),
-    )
-    page = Mock(
-        spec=Page, url=app, locator=Mock(return_value=locator), is_closed=Mock(return_value=False)
-    )
-    screen = WebScreen(cast(Page, page), redactor=Redactor(qa_values=("private-qa-value",)))
-
-    async def run() -> None:
-        for action in (
-            {"type": "click_locator", "selector": "#save"},
-            {"type": "fill_locator", "selector": "#input", "text": "Draft"},
-            {"type": "wait_for", "selector": "#saved"},
-        ):
-            request = ScreenRequest.model_validate({"action": action})
-            assert request.action.type != "screenshot"
-            await screen.perform(request.action)
-        locator.click.assert_awaited_once_with(timeout=5000)
-        locator.fill.assert_awaited_once_with("Draft", timeout=5000)
-        locator.wait_for.assert_awaited_once_with(state="visible", timeout=5000)
-        check = _case("Save").checks[0]
-        locator.inner_text.side_effect = ["Saving", " Saved "]
-        assert await screen.observe(check) == (True, True, "Saved")
-        assert locator.inner_text.await_count == 2
-        assert await screen.observe(check.model_copy(update={"operator": "visible"})) == (
-            True,
-            True,
-            "visible",
-        )
-        locator.wait_for.assert_awaited_with(state="visible", timeout=2500)
-        locator.wait_for.reset_mock()
-        assert await screen.observe(check.model_copy(update={"operator": "not_visible"})) == (
-            False,
-            True,
-            "visible",
-        )
-        locator.wait_for.assert_not_awaited()
-        assert await screen.visible_controls() == "button Save\nbutton [REDACTED]"
-        locator.count.return_value = 2
-        with pytest.raises(PreflightError, match="matches more than one element"):
-            await screen.observe(check)
-
-    asyncio.run(run())
-
-
-def test_web_password_requires_a_masked_field_and_is_masked_in_screenshots() -> None:
-    password = 'fixture-"password"'
-    locator = Mock(
-        count=AsyncMock(return_value=1),
-        evaluate=AsyncMock(side_effect=(False, True)),
-        fill=AsyncMock(),
-    )
-    frame = Mock(locator=Mock(return_value=locator))
-    page = Mock(spec=Page, frames=[frame])
-    page.locator.return_value = locator
-    page.is_closed.return_value = False
-    page.screenshot = AsyncMock(return_value=_PNG)
-    redact = Redactor(passwords=(password,))
-    screen = WebScreen(page, redactor=redact)
-
-    async def run() -> None:
-        request = ScreenRequest.model_validate(
-            {"action": {"type": "fill_locator", "selector": "#input", "text": password}}
-        )
-        assert request.action.type != "screenshot"
-        with pytest.raises(PreflightError, match="masked password field"):
-            await screen.perform(request.action)
-        locator.fill.assert_not_awaited()
-        await screen.perform(request.action)
-        locator.fill.assert_awaited_once_with(password, timeout=5000)
-        await screen.capture_png()
-        frame.locator.assert_any_call('input[type="password"]')
-        frame.get_by_text.assert_called_once_with(password)
-        assert redact(json.dumps(password)) == '"[REDACTED]"'
-
-    asyncio.run(run())
-
-
 def test_worker_records_the_redacted_driver_error_for_the_run_and_case(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4865,12 +4708,12 @@ def test_worker_records_the_redacted_driver_error_for_the_run_and_case(
     monkeypatch.setattr(Runtime, "record", _record)
     monkeypatch.setenv("LUMON_QA_DRIVER_PASSWORD", "fixture-private-password")
 
-    async def fail(*args: object) -> None:
+    async def fail(*args: object, **kwargs: object) -> None:
         raise PlaywrightError(
             "Save button failed on https://qa.example.test/app?key=fixture-private-password"
         )
 
-    monkeypatch.setattr(auto_test, "_operate", fail)
+    monkeypatch.setattr(WebWindow, "explore", fail)
     polled = asyncio.run(service.poll(workspace_id))
     assert polled.run_id is not None
     store = service.store(workspace_id)
@@ -4949,6 +4792,7 @@ def test_public_preflight_and_cli_report_only_credential_presence(
         yield cast(Browser, Mock(spec=Browser, version="fixture"))
 
     monkeypatch.setattr("lumon.auto_test.preflight.local_chromium", chromium)
+    monkeypatch.setattr("lumon.auto_test.preflight.chromium_host", Mock(return_value=_HOST))
     monkeypatch.setattr(cli, "AutoTestService", lambda: service)
     monkeypatch.delenv("LUMON_QA_USER", raising=False)
     report = asyncio.run(service.preflight(workspace_id))
@@ -4980,11 +4824,18 @@ def test_public_preflight_and_cli_report_only_credential_presence(
     assert "fixture-saved-user" not in checked.output
     assert launches == ["chromium", "chromium"]
     assert simulator.await_count == 2
-    assert native.await_count == 2
-    native.assert_awaited_with(root, IosHost.SIMULATOR)
+    assert native.await_count == 4
+    native.assert_any_await(root, IosHost.SIMULATOR)
+    native.assert_any_await(root, _HOST)
     native.side_effect = PreflightError("Set up Codex Computer Use on the Auto Test worker.")
     missing_native = asyncio.run(service.preflight(workspace_id))
     assert not missing_native.ready
+    assert any(
+        check.name == "Playwright Chromium"
+        and check.status == "blocked"
+        and "Computer Use" in check.detail
+        for check in missing_native.checks
+    )
     assert any(
         check.name == "iOS" and check.status == "blocked" and "Computer Use" in check.detail
         for check in missing_native.checks
@@ -5123,7 +4974,7 @@ def test_planner_accepts_ios_target_when_saved_workflow_has_old_isolation_note(
     assert "Return a null iOS target until the simulator has network isolation." in instructions
 
 
-def test_ios_computer_use_checks_the_owned_app_and_exact_text(
+def test_ios_setup_checks_the_owned_app_and_unique_element(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root: dict[str, object] = {
@@ -5150,27 +5001,25 @@ def test_ios_computer_use_checks_the_owned_app_and_exact_text(
     monkeypatch.setattr("lumon.auto_test.ios_computer.command", fake_command)
     computer = IosComputerUse(tmp_path / "xcodebuildmcp", tmp_path / "axe", "fixture-device")
     screen = IosScreen(computer, 123, tmp_path)
-    check = _case("Save draft", "ios", selector="draft-status").checks[0]
+    step = TargetSetup(action="wait", selector="draft-status")
 
     async def run() -> None:
-        assert await screen.observe(check) == (True, True, "Saved")
-        label_check = check.model_copy(update={"selector": "Saved"})
-        assert await screen.observe(label_check) == (True, True, "Saved")
+        await screen.setup((step,))
         await screen.setup((TargetSetup(action="click", selector="Saved"),))
         assert any("--label" in argv for argv in commands)
         assert await screen.screenshot() == _PNG
         children = cast(list[object], root["children"])
         children.append(children[0])
         with pytest.raises(PreflightError, match="more than one element"):
-            await screen.observe(check)
+            await screen.setup((step,))
         children.pop()
         root["frame"] = {}
         with pytest.raises(PreflightError, match="invalid bounds"):
-            await screen.observe(check)
+            await screen.setup((step,))
         root["frame"] = {"x": 0, "y": 0, "width": 400, "height": 800}
         root["pid"] = 456
         with pytest.raises(PreflightError, match="foreground"):
-            await screen.observe(check)
+            await screen.setup((step,))
 
     asyncio.run(run())
 
@@ -5738,11 +5587,21 @@ def test_web_cases_use_the_planner_account_choice_in_each_fresh_session(
     turn = AsyncMock(return_value=reply.model_dump_json())
     monkeypatch.setattr(CodexTestRunner, "require_ready", AsyncMock())
     monkeypatch.setattr(CodexTestRunner, "turn", turn)
-    step_turn = AsyncMock(return_value='{"status":"performed"}')
+    step_turn = AsyncMock(return_value=_PASS)
 
     @asynccontextmanager
-    async def session(self: CodexTestRunner) -> AsyncGenerator[CodexTestSession]:
-        yield Mock(spec=CodexTestSession, turn=step_turn)
+    async def session(
+        self: CodexTestRunner, *, computer_use: ChromiumHost, workspace: Path
+    ) -> AsyncGenerator[CodexTestSession]:
+        assert computer_use == _HOST
+        scope = Mock(spec=CodexTestSession, successful_mcp_servers={COMPUTER_USE_SERVER})
+
+        async def turn(*args: object, **kwargs: object) -> str:
+            scope.recovery.needs_screen = False
+            return await step_turn(*args, **kwargs)
+
+        scope.turn = turn
+        yield scope
 
     monkeypatch.setattr(CodexTestRunner, "session", session)
 
@@ -5769,7 +5628,7 @@ def test_web_cases_use_the_planner_account_choice_in_each_fresh_session(
         monkeypatch.setattr(screen, "setup_step", fill)
         await screen.setup(build.setup, credentials=credentials)
         logins.append(tuple(call.args[1] for call in fill.await_args_list))
-        yield Recording(screen, path, time.monotonic())
+        yield Recording(_window(), path, time.monotonic())
         path.write_bytes(b"fixture recording" * 20)
 
     monkeypatch.setattr(Runtime, "_build_web", build_web)
@@ -5792,21 +5651,18 @@ def test_web_cases_use_the_planner_account_choice_in_each_fresh_session(
     assert turn.await_count == 1
     prompt = turn.await_args_list[0].args[0]
     assert "Can approve drafts" in prompt and "Read-only access" in prompt
-    assert "fixture.manager" in prompt and "fixture-1" not in prompt
-    assert "fixture.viewer" in prompt and "fixture-2" not in prompt
+    assert "fixture.manager" not in prompt and "fixture-1" not in prompt
+    assert "fixture.viewer" not in prompt and "fixture-2" not in prompt
     approver, viewer_call, guest = step_turn.await_args_list
-    assert "Read-only. Do not change business data." not in viewer_call.args[0]
-    assert "Check dialogs and inputs" in viewer_call.kwargs["instructions"]
     for call, preferred in ((approver, "QA-1-1-1"), (viewer_call, "QA-1-1-2")):
-        context = json.loads(call.args[0].split("\nQA login context (JSON)\n")[1])
+        context = json.loads(call.args[0])
         assert context["preferred_login_profile"] == preferred
-        assert {account["password"] for account in context["login_profiles"]} == {
-            "{{QA-1-1-1.password}}",
-            "{{QA-1-1-2.password}}",
-        }
+        assert call.args[1].name == "fill_web_login"
+        assert [profile["id"] for profile in context["login_profiles"]] == [preferred]
         assert "fixture-1" not in call.args[0] and "fixture-2" not in call.args[0]
-        assert {account["id"] for account in context["login_profiles"]} == {"QA-1-1-1", "QA-1-1-2"}
-    assert "QA login context" not in guest.args[0]
+        assert "fixture.manager" not in call.args[0] and "fixture.viewer" not in call.args[0]
+        assert all("password" not in item for item in context["login_profiles"])
+    assert "login_profiles" not in guest.args[0] and guest.args[1] is None
     assert "fixture-1" not in run.model_dump_json()
     assert "fixture-2" not in service.store(workspace_id).log(run.run_id).read()
 
@@ -5860,7 +5716,6 @@ def test_ios_cases_use_the_planner_account_choice_in_each_fresh_session(
     turn = AsyncMock(return_value=reply.model_dump_json())
     monkeypatch.setattr(CodexTestRunner, "require_ready", AsyncMock())
     monkeypatch.setattr(CodexTestRunner, "turn", turn)
-    monkeypatch.setattr(auto_test, "_operate", AsyncMock())
 
     ios_turn = AsyncMock(return_value='{"status":"passed","detail":"Saved fixture-1"}')
 
@@ -5928,8 +5783,8 @@ def test_ios_cases_use_the_planner_account_choice_in_each_fresh_session(
     )
     prompt = turn.await_args_list[0].args[0]
     assert "Can approve drafts" in prompt and "Read-only access" in prompt
-    assert "fixture.manager" in prompt and "fixture-1" not in prompt
-    assert "fixture.viewer" in prompt and "fixture-2" not in prompt
+    assert "fixture.manager" not in prompt and "fixture-1" not in prompt
+    assert "fixture.viewer" not in prompt and "fixture-2" not in prompt
 
     async def send_field(tool: AutoTestTool, account_id: str, field: str) -> dict[str, str]:
         return await tool.handle({"account_id": account_id, "field": field})
@@ -5962,12 +5817,14 @@ def test_ios_cases_use_the_planner_account_choice_in_each_fresh_session(
             asyncio.run(send_field(tool, "QA-1-2-1", "password"))
         assert fill.await_count == 2
     assert run.results[0].observations[0].actual == "Saved [REDACTED]"
-    assert all(not result.artifacts for result in run.results[:2])
+    assert all(
+        {artifact.kind for artifact in result.artifacts} == {"video", "screenshot"}
+        for result in run.results[:3]
+    )
     assert guest.args[1] is None
     assert "login_profiles" not in json.loads(guest.args[0])
-    assert {artifact.kind for artifact in run.results[2].artifacts} == {"video", "screenshot"}
-    capture.assert_awaited_once()
-    assert "fixture-1" not in run.model_dump_json()
+    assert capture.await_count == 3
+    assert "fixture-1" not in run.model_dump_json() and "fixture-2" not in run.model_dump_json()
 
 
 def test_ios_login_accounts_require_a_known_matching_environment() -> None:
@@ -6148,7 +6005,7 @@ def test_android_rejects_incompatible_apk_or_foreign_emulator(
         (True, True, "blocked"),
     ],
 )
-def test_android_case_requires_live_evidence_and_withholds_password_visuals(
+def test_android_case_requires_live_evidence_and_records_visuals(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
     monkeypatch: pytest.MonkeyPatch,
     observed: bool,
@@ -6157,7 +6014,7 @@ def test_android_case_requires_live_evidence_and_withholds_password_visuals(
 ) -> None:
     registry, workspace_id, root, _, _ = workspace
     service = _service(registry, workspace_id, FakeJira())
-    case = _case("Android editor", "android", checked=False)
+    case = _case("Android editor", "android")
     _fixture_builds(monkeypatch, _plan(case))
     account = SavedLoginProfile(
         username="fixture", password=SecretStr("fixture-secret") if password else None
@@ -6182,8 +6039,7 @@ def test_android_case_requires_live_evidence_and_withholds_password_visuals(
     ) -> AsyncGenerator[AndroidRecording]:
         assert platform == "android"
         yield AndroidRecording(build, path, login)
-        if not password:
-            path.write_bytes(b"fixture video" * 15)
+        path.write_bytes(b"fixture video" * 15)
 
     async def turn(
         self: CodexTestRunner,
@@ -6202,11 +6058,6 @@ def test_android_case_requires_live_evidence_and_withholds_password_visuals(
         status = "startup_stalled" if expected == "blocked" else "passed"
         return json.dumps({"status": status, "detail": "Observed the screen."})
 
-    async def clip(recording: AndroidRecording) -> None:
-        assert not recording.interacted
-        recording.path.write_bytes(b"fixture startup clip" * 15)
-
-    monkeypatch.setattr(auto_test, "capture_stalled_launch", clip)
     monkeypatch.setattr(Runtime, "record", record)
     monkeypatch.setattr(AndroidRecording, "capture_png", AsyncMock(return_value=_PNG))
     monkeypatch.setattr(AndroidRecording, "require_target", AsyncMock())
@@ -6216,11 +6067,8 @@ def test_android_case_requires_live_evidence_and_withholds_password_visuals(
     result = service.store(workspace_id).load(poll.run_id).results[0]
     assert result.status == expected, result.detail
     assert result.observations[0].platform == "android"
-    withheld = password and expected != "blocked"
-    assert (result.observations[0].recording is None) == withheld
-    assert bool(result.artifacts) is not withheld
-    if expected == "blocked":
-        assert {file.kind for file in result.artifacts} == {"screenshot", "video"}
+    assert result.observations[0].recording is not None
+    assert {file.kind for file in result.artifacts} == {"screenshot", "video"}
 
 
 def test_android_preflight_checks_the_registered_repository_and_stable_sdk(

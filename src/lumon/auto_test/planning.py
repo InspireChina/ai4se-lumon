@@ -127,7 +127,6 @@ class CasePlanner:
         self, workspace: Path, settings: AutoTestSettings, issue: JiraIssue, sources: Sources
     ) -> PlannedTest:
         redact = TestRedactor.from_settings(settings, os.environ)
-        redact_username = TestRedactor.from_settings(settings, os.environ, include_usernames=False)
         issue = replace(
             issue,
             evidence=redact(issue.evidence),
@@ -166,7 +165,7 @@ class CasePlanner:
                     for record in sources.registered()
                 ],
                 "configured_platforms": planner_platform_context(
-                    settings, redact=redact, redact_username=redact_username
+                    settings, redact=redact, include_usernames=False
                 ),
                 "configured_web_environment": _configured_web_environment(settings),
                 "configured_ios_repository": (
@@ -229,7 +228,7 @@ class CasePlanner:
                     prompt += f"\n{correction}\nPrevious draft (JSON)\n{draft}"
                 planned = await self._draft(prompt, tool, instructions, schema)
                 plan = validate_plan(planned.plan, issue)
-        return planned.model_copy(update={"plan": redact_plan(plan, redact_username)})
+        return planned.model_copy(update={"plan": redact_plan(plan, redact)})
 
     async def _draft(
         self, prompt: str, tool: AutoTestTool, instructions: str, schema: dict[str, object]
@@ -282,12 +281,10 @@ async def validate_follow_up(
         raise PreflightError("Follow-up must use existing targets and roles.")
     for original in plan.cases:
         if original.title.strip().casefold() == case.title.strip().casefold() or (
-            original.steps == case.steps
-            and original.checks == case.checks
-            and original.test_data == case.test_data
+            original.steps == case.steps and original.test_data == case.test_data
         ):
             raise PreflightError("Follow-up duplicates an existing case.")
-    _validate_checks(case)
+    _validate_case(case)
     await _review_preparation(plan.model_copy(update={"cases": (case,)}), sources, settings, redact)
 
 
@@ -365,15 +362,6 @@ def _redact_case(case: Case, redact: Redact) -> Case:
                 step.model_copy(update={"action": redact(step.action)[:1200]})
                 for step in case.steps
             ),
-            "checks": tuple(
-                check.model_copy(
-                    update={
-                        "selector": redact(check.selector)[:500],
-                        "expected": redact(check.expected),
-                    }
-                )
-                for check in case.checks
-            ),
             "backend_repositories": tuple(map(redact, case.backend_repositories)),
             "reference_repositories": tuple(map(redact, case.reference_repositories)),
             "capability_checks": tuple(redact(check)[:1200] for check in case.capability_checks),
@@ -427,7 +415,7 @@ def validate_plan(plan: CasePlan, issue: JiraIssue) -> CasePlan:
         title = case.title.strip().casefold()
         if title in titles or not set(case.ac_refs) <= requirements.keys():
             raise PlanValidationError("The Auto Test plan contains duplicate or untraceable cases.")
-        _validate_checks(case)
+        _validate_case(case)
         covered.update(case.ac_refs)
         titles.add(title)
     missing = (ac for ac in plan.criteria if ac.id not in covered)
@@ -456,7 +444,7 @@ def _normalize_quote(text: str) -> str:
     return _PUNCTUATION_SPACES.sub(r"\1", " ".join(normalized.split()))
 
 
-def _validate_checks(case: Case) -> None:
+def _validate_case(case: Case) -> None:
     if case.ios_preserve_data and ("ios" not in case.platforms or case.isolated_screen):
         raise PlanValidationError("Preserve app data only for real iOS cases.")
     if case.preparation:
@@ -471,19 +459,6 @@ def _validate_checks(case: Case) -> None:
         raise PlanValidationError("Use {{fixture}} in the steps or test data for this case.")
     if case.primary_platform not in case.platforms:
         raise PlanValidationError("An Auto Test case needs a step on its primary platform.")
-    if any(check.platform == "android" for check in case.checks):
-        raise PlanValidationError(
-            "Put Android expectations in the scenario and leave checks empty."
-        )
-    web_checks = tuple(check for check in case.checks if check.platform == "web")
-    if any(check.operator.startswith("text") and not check.expected for check in web_checks):
-        raise PlanValidationError("An Auto Test text check must have an expected value.")
-
-    anchored = {check.target for check in web_checks if check.operator != "not_visible"}
-    for check in web_checks:
-        if check.target not in anchored:
-            target = check.target or check.platform
-            raise PlanValidationError(f"Case {case.title}: {target} checks need a positive anchor.")
 
 
 def _validate_data_options(case: Case) -> None:

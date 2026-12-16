@@ -19,7 +19,7 @@ from pydantic import Field, ValidationError
 from lumon.auto_test.codex_runner import AutoTestTool
 from lumon.auto_test.config import TargetSetup, https_origin
 from lumon.auto_test.diagnostics import Redact, RunLog
-from lumon.auto_test.drivers import MAX_PNG_BYTES, Screen, UiAction, validated_png
+from lumon.auto_test.drivers import MAX_PNG_BYTES, Screen, validated_png
 from lumon.auto_test.ios_host import IosHost
 from lumon.auto_test.ios_recovery import ScreenUnavailable, reconnect_screen
 from lumon.auto_test.model import Record
@@ -258,10 +258,6 @@ class IosScreen(Screen):
         except (CommandTimeout, CommandFailed) as exc:
             raise ScreenUnavailable(f"{reason}. Reconnected but still cannot observe.") from exc
 
-    async def apply(self, action: UiAction) -> None:
-        del action
-        raise PreflightError("Use the iOS computer-use skill for simulator actions.")
-
     def preview_tool(self, documents: Path) -> AutoTestTool:
         # Address the owned simulator directly. Closing a Device Hub window cannot
         # change the device, restart the app or lose an in-progress form.
@@ -350,16 +346,6 @@ class IosScreen(Screen):
             raise TimeoutError("The focused input did not confirm the test value.")
         finally:
             inbox.unlink(missing_ok=True)
-
-    async def element(
-        self, selector: str, *, read_text: bool, wait: bool = True
-    ) -> tuple[bool, str]:
-        del wait
-        match = self._element(selector)
-        if match is None:
-            return False, ""
-        value = match.get("AXValue") or match.get("AXLabel") or ""
-        return True, str(value).strip() if read_text else ""
 
     def _element(self, selector: str) -> dict[str, object] | None:
         matches: list[dict[str, object]] = []

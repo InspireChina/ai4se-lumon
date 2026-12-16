@@ -22,6 +22,7 @@ from lumon.agents.agent.runner import agent_codex_environment
 from lumon.auto_test.config import IDENTIFIER_PATTERN
 from lumon.auto_test.diagnostics import RunLog
 from lumon.auto_test.ios_host import IosHost
+from lumon.auto_test.isolation import ChromiumHost
 from lumon.auto_test.process import build_environment
 from lumon.errors import LumonError, PreflightError
 from lumon.tools.codex import CodexTool
@@ -31,6 +32,7 @@ from lumon.tools.codex_rpc import CodexRpc, CodexRpcError
 if TYPE_CHECKING:
     from lumon.auto_test.story import StoryAgent
 
+ComputerHost = IosHost | ChromiumHost
 COMPUTER_USE_SERVER = "computer-use"
 _COMPUTER_UNRESPONSIVE_SECONDS = 90
 _MAX_RECONNECTIONS = 2
@@ -65,24 +67,24 @@ class AutoTestTool:
     input_schema: dict[str, object]
     handle: Callable[[object], Awaitable[dict[str, str]]]
     max_calls: int | None
-    describe: Callable[[], Awaitable[str]] | None = None
 
 
 @dataclass(slots=True)
 class ComputerUseRecovery:
-    """One simulator attempt. Keep the story alive when its tool transport stalls."""
+    """One application attempt. Keep the story alive when its tool transport stalls."""
 
     reconnect: Callable[[], Awaitable[None]]
     log: RunLog | None
     reconnections: int = 0
     needs_screen: bool = False
     uncertain_action: bool = False
+    focused: Callable[[], Awaitable[bool]] | None = None
 
     def restriction(self, tool: str) -> str | None:
         if tool == f"{COMPUTER_USE_SERVER}/get_app_state":
             return None
         if self.needs_screen:
-            return "Call get_app_state on the original simulator before any further action."
+            return "Call get_app_state on the original application before any further action."
         return None
 
     def note(self, message: str) -> None:
@@ -151,7 +153,7 @@ class CodexTestRunner:
             sorted(name for name, config in configs.items() if _qa_mcp_config(name, config))
         )
 
-    async def require_computer_use(self, workspace: Path, host: IosHost) -> None:
+    async def require_computer_use(self, workspace: Path, host: ComputerHost) -> None:
         if not self.cli.is_available():
             raise ComputerUseUnavailable(_COMPUTER_USE_UNAVAILABLE)
         async with self.session(computer_use=host, workspace=workspace) as session:
@@ -172,7 +174,7 @@ class CodexTestRunner:
         *,
         allowed_mcp_servers: tuple[str, ...] = (),
         workspace: Path | None = None,
-        computer_use: IosHost | None = None,
+        computer_use: ComputerHost | None = None,
     ) -> AsyncGenerator[CodexTestSession]:
         configs = None
         if workspace is not None and (allowed_mcp_servers or computer_use):
@@ -207,7 +209,7 @@ class CodexTestSession:
         allowed_mcp_servers: tuple[str, ...] = (),
         workspace_mcp_configs: dict[str, dict[str, object]] | None = None,
         workspace: Path | None = None,
-        computer_use: IosHost | None = None,
+        computer_use: ComputerHost | None = None,
         shell: bool = False,
     ) -> None:
         self.cli = cli
@@ -222,6 +224,7 @@ class CodexTestSession:
         self.workspace_mcp_configs = workspace_mcp_configs
         self.workspace = workspace
         self.computer_use = computer_use
+        self._app_access: dict[str, object] | None = None
         self.recovery: ComputerUseRecovery | None = None
         self.shell = shell
         self.commands = CommandEvidence()
@@ -246,7 +249,10 @@ class CodexTestSession:
             tools = await self._server_tools(thread, COMPUTER_USE_SERVER)
         except (CodexRpcError, OSError, TimeoutError) as exc:
             raise ComputerUseUnavailable(_COMPUTER_USE_UNAVAILABLE) from exc
-        if not {"get_app_state", "click", "type_text", "scroll"} <= tools.keys():
+        required = {"get_app_state", "click", "type_text", "scroll"}
+        if isinstance(self.computer_use, ChromiumHost):
+            required.add("press_key")
+        if not required <= tools.keys():
             raise ComputerUseUnavailable(_COMPUTER_USE_UNAVAILABLE)
 
     async def turn(
@@ -330,6 +336,8 @@ class CodexTestSession:
                 continue
             for name, descriptor in (await self._server_tools(thread, server)).items():
                 if self.computer_use:
+                    if isinstance(self.computer_use, ChromiumHost) and name == "list_apps":
+                        continue
                     if name not in {
                         "get_app_state",
                         "click",
@@ -366,31 +374,27 @@ class CodexTestSession:
             # Check scope before dispatch, including the host app on Computer Use calls.
             self._record_call(params)
             if self.recovery is not None and server == COMPUTER_USE_SERVER:
+                if self.recovery.focused and not await self.recovery.focused():
+                    self.recovery.note("Lost focus before dispatch. Restore the original page.")
+                    await self._recover_computer(self.recovery, "get_app_state")
+                    return {
+                        "type": "inputText",
+                        "text": "Action not sent. Call get_app_state on the restored page.",
+                    }
                 response = await self._computer_request(self.recovery, name, params)
                 if response is None:
                     return {
                         "type": "inputText",
                         "text": (
                             f"No reply from {name}. The operation may have taken effect. "
-                            "Call get_app_state on the same simulator now. Do not repeat the "
+                            "Call get_app_state on the same application now. Do not repeat the "
                             "action. Verify the result on the fresh screen or report review."
                         ),
                     }
             else:
                 response = await self.rpc.request("mcpServer/tool/call", params)
             self._record_call({**params, "status": "completed", "result": response})
-            content = response.get("content")
-            if self.computer_use and not response.get("isError"):
-                if image := _computer_image(content):
-                    if self.recovery and name == "get_app_state":
-                        self.recovery.needs_screen = False
-                    return {"type": "inputImage", "imageUrl": image}
-            payload = response.get("structuredContent") or response.get("content")
-            report = {"isError": response.get("isError") is True, "content": payload}
-            text = json.dumps(report, ensure_ascii=False)[:65536]
-            if self.story is not None:
-                text = self.story.redact(text)
-            return {"type": "inputText", "text": text}
+            return self._tool_output(name, response)
 
         return AutoTestTool(
             f"{server}/{name}",
@@ -399,6 +403,28 @@ class CodexTestSession:
             call,
             None,
         )
+
+    def _tool_output(self, name: str, response: dict[str, object]) -> dict[str, str]:
+        content = response.get("content")
+        if self.computer_use and not response.get("isError"):
+            if image := _computer_image(content):
+                if self.recovery and name == "get_app_state":
+                    self.recovery.needs_screen = False
+                return {"type": "inputImage", "imageUrl": image}
+        if isinstance(self.computer_use, ChromiumHost):
+            # Only images are evidence. Never forward an accessibility dump or form values.
+            if self.recovery:
+                self.recovery.needs_screen = True
+            return {
+                "type": "inputText",
+                "text": "No image. Call get_app_state before continuing.",
+            }
+        payload = response.get("structuredContent") or response.get("content")
+        report = {"isError": response.get("isError") is True, "content": payload}
+        text = json.dumps(report, ensure_ascii=False)[:65536]
+        if self.story is not None:
+            text = self.story.redact(text)
+        return {"type": "inputText", "text": text}
 
     async def _computer_request(
         self, recovery: ComputerUseRecovery, name: str, params: dict[str, object]
@@ -410,15 +436,21 @@ class CodexTestSession:
             )
         except TimeoutError:
             recovery.note(f"{name} did not respond in {_COMPUTER_UNRESPONSIVE_SECONDS}s")
-        except CodexRpcError as exc:
-            if exc.code is not None:
+        except (CodexRpcError, OSError) as exc:
+            if isinstance(exc, CodexRpcError) and exc.code is not None:
                 raise
             recovery.note(f"{name} lost the Computer Use connection")
         else:
             elapsed = asyncio.get_running_loop().time() - started
             state = "error" if response.get("isError") else "returned"
             recovery.note(f"{name} {state} in {elapsed:.1f}s")
-            return response
+            if recovery.focused is None:
+                return response
+            if await recovery.focused():
+                if name != "get_app_state" or not response.get("isError"):
+                    return response
+            else:
+                recovery.note("Lost focus after dispatch. Inspect the original page.")
         await self._recover_computer(recovery, name)
         return None
 
@@ -439,10 +471,10 @@ class CodexTestSession:
             thread = await self._thread(None, "")
             tools = await self._server_tools(thread, COMPUTER_USE_SERVER)
             if "get_app_state" not in tools:
-                raise PreflightError("Computer Use cannot inspect the reconnected simulator.")
+                raise PreflightError("Computer Use cannot inspect the reconnected application.")
         except (TimeoutError, CodexRpcError, OSError) as exc:
-            raise PreflightError("Computer Use could not reconnect to the simulator.") from exc
-        recovery.note(f"Reconnected to the same simulator ({recovery.reconnections})")
+            raise PreflightError("Computer Use could not reconnect to the application.") from exc
+        recovery.note(f"Reconnected to the same application ({recovery.reconnections})")
 
     def _record_call(self, item: dict[str, object]) -> None:
         _record_mcp_call(
@@ -481,9 +513,12 @@ class CodexTestSession:
             raise CodexRpcError()
         if self.computer_use and _fields(config.get("features")).get("computer_use") is False:
             raise PreflightError("Codex Computer Use is disabled on the Auto Test worker.")
+        if self.computer_use:
+            self._app_access = _computer_app_access(
+                _fields(config.get("computer_use")), self.computer_use
+            )
         servers = await self._thread_servers(_fields(config.get("mcp_servers")))
-        app_access = _fields(config.get("computer_use")) if self.computer_use else None
-        return await self._open_thread(servers, instructions, tool, app_access=app_access)
+        return await self._open_thread(servers, instructions, tool)
 
     async def _thread_servers(self, servers: dict[str, object]) -> dict[str, dict[str, object]]:
         # Workspace-only servers are absent from this worker. A disable override without an
@@ -559,13 +594,10 @@ class CodexTestSession:
         servers: dict[str, dict[str, object]],
         instructions: str,
         tool: AutoTestTool | None,
-        *,
-        app_access: dict[str, object] | None = None,
     ) -> str:
         config: dict[str, object] = {"mcp_servers": servers}
-        if app_access is not None:
-            assert self.computer_use is not None
-            config["computer_use"] = _simulator_app_access(app_access, self.computer_use)
+        if self._app_access is not None:
+            config["computer_use"] = self._app_access
         params: dict[str, object] = {
             "cwd": str(self.scratch),
             "model": self.cli.model,
@@ -712,7 +744,7 @@ def _native_client(
     return None
 
 
-def _simulator_app_access(inherited: dict[str, object], host: IosHost) -> dict[str, object]:
+def _computer_app_access(inherited: dict[str, object], host: ComputerHost) -> dict[str, object]:
     apps = _fields(_fields(inherited.get("macos")).get("bundle_ids"))
     if apps.get(host.value, inherited.get("default_app_access", "allow")) != "allow":
         raise PreflightError(f"Computer Use access to {host.names[0]} is not allowed.")
@@ -765,7 +797,7 @@ async def _finish_turn(
     successful_mcp_servers: set[str],
     *,
     reference_hashes: set[bytes],
-    computer_use: IosHost | None,
+    computer_use: ComputerHost | None,
     commands: CommandEvidence,
 ) -> str:
     calls: set[str] = set()
@@ -812,7 +844,7 @@ def _read_completed_item(
     successful: set[str],
     *,
     reference_hashes: set[bytes],
-    computer_use: IosHost | None,
+    computer_use: ComputerHost | None,
 ) -> str | None:
     if item.get("type") == "mcpToolCall":
         _record_mcp_call(
@@ -832,11 +864,11 @@ def _record_mcp_call(
     successful: set[str],
     *,
     reference_hashes: set[bytes],
-    computer_use: IosHost | None,
+    computer_use: ComputerHost | None,
 ) -> None:
     server, tool = item.get("server"), item.get("tool")
     if computer_use and server == COMPUTER_USE_SERVER:
-        if tool == "list_apps":
+        if tool == "list_apps" and isinstance(computer_use, IosHost):
             return
         if _fields(item.get("arguments")).get("app") not in (
             computer_use.value,
@@ -891,10 +923,7 @@ async def _handle_call(
         raise PreflightError("Codex exceeded the Auto Test tool call limit.")
     calls.add(call_id)
     reply = await tool.handle(params.get("arguments"))
-    items = [reply]
-    if tool.describe is not None and (summary := await tool.describe()):
-        items.append({"type": "inputText", "text": f"Visible controls\n{summary}"})
-    await rpc.send({"id": request_id, "result": {"success": True, "contentItems": items}})
+    await rpc.send({"id": request_id, "result": {"success": True, "contentItems": [reply]}})
 
 
 def _fields(value: object) -> dict[str, object]:

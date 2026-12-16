@@ -13,7 +13,7 @@ from lumon.auto_test.android import android_sdk
 from lumon.auto_test.codex_runner import CodexTestRunner
 from lumon.auto_test.config import AutoTestSettings, SavedLoginProfile, TargetSetup
 from lumon.auto_test.ios_host import simulator_host
-from lumon.auto_test.isolation import local_chromium
+from lumon.auto_test.isolation import chromium_host, local_chromium
 from lumon.auto_test.model import PreflightCheck, PreflightReport
 from lumon.auto_test.platforms import platform_profiles
 from lumon.auto_test.process import command
@@ -37,7 +37,7 @@ async def inspect_preflight(
     codex_check, jira, browser, ios, android, capabilities = await asyncio.gather(
         _codex_check(codex),
         _jira_check(settings),
-        _browser_check(web),
+        _browser_check(web, codex, workspace),
         _ios_check(settings, repositories, codex, workspace),
         _android_check(settings, repositories, environment),
         _capability_check(codex, workspace),
@@ -148,20 +148,29 @@ def _check_web_target(settings: AutoTestSettings, repositories: frozenset[str]) 
     return PreflightCheck(name="Web", status="ready", detail=message)
 
 
-async def _browser_check(platform: PreflightCheck) -> PreflightCheck:
+async def _browser_check(
+    platform: PreflightCheck, codex: CodexTestRunner, workspace: Path
+) -> PreflightCheck:
     name = "Playwright Chromium"
     if platform.status != "ready":
         return PreflightCheck(name=name, status="skipped", detail=platform.detail)
     try:
         async with local_chromium() as browser:
             version = browser.version
-    except (PlaywrightError, PreflightError, OSError):
+            await codex.require_computer_use(workspace, chromium_host(browser))
+    except LumonError as exc:
+        return PreflightCheck(name=name, status="blocked", detail=str(exc))
+    except (PlaywrightError, OSError):
         return PreflightCheck(
             name=name,
             status="blocked",
             detail="Start local Chromium. Install it with `python -m playwright install chromium`.",
         )
-    return PreflightCheck(name=name, status="ready", detail=f"Local Chromium {version} started.")
+    return PreflightCheck(
+        name=name,
+        status="ready",
+        detail=f"Chromium {version} and Codex Computer Use are available.",
+    )
 
 
 async def _android_check(

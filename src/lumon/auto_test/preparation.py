@@ -70,19 +70,12 @@ def _bind(case: Case, reference: str) -> Case:
         return text.replace(_MARKER, reference)
 
     steps = tuple(step.model_copy(update={"action": bind(step.action)}) for step in case.steps)
-    checks = tuple(
-        check.model_copy(
-            update={"expected": bind(check.expected), "selector": bind(check.selector)}
-        )
-        for check in case.checks
-    )
     return Case.model_validate(
         {
             **case.model_dump(),
             "preparation": None,
             "title": bind(case.title),
             "steps": steps,
-            "checks": checks,
             "preconditions": bind(case.preconditions),
             "test_data": bind(case.test_data),
             "expected": bind(case.expected),

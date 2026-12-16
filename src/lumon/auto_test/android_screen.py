@@ -60,10 +60,7 @@ class AndroidRecording:
     size: tuple[int, int] | None = None
     observations: int = 0
     interacted: bool = False
-
-    @property
-    def visual_evidence(self) -> bool:
-        return not self.login.has_password
+    visual_evidence: bool = True
 
     async def require_target(self) -> None:
         for attempt in range(4):

@@ -17,13 +17,15 @@ from pydantic import ValidationError
 from lumon.auto_test.codex_runner import CodexTestRunner
 from lumon.auto_test.config import Identifier, TestEnvironment
 from lumon.auto_test.diagnostics import redact_diagnostic
-from lumon.auto_test.drivers import WebScreen, browser_tool, origin
+from lumon.auto_test.drivers import origin
 from lumon.auto_test.fixtures import CleanupError
+from lumon.auto_test.isolation import chromium_host
 from lumon.auto_test.model import PortalData, Record
 from lumon.auto_test.runtime import TestRuntime
+from lumon.auto_test.web_computer import WebWindow
 from lumon.errors import PreflightError
 
-_RULES = """Use test_screen on this QA portal. Check eligibility, state and time.
+_RULES = """Check eligibility, state and time.
 Find is read-only. Verify access through the QA account's business relationships.
 Create only one removable synthetic row with the exact tag. On uncertainty find the tag.
 Never resubmit, notify, publish, edit or delete. Leave the row visible.
@@ -129,42 +131,38 @@ async def portal_reference(
 ) -> AsyncGenerator[str]:
     create = option.mode == "create"
     build, login = await runtime.data_portal(option.target, kind, option.account, create=create)
-    account = next((item for key, item in login.accounts if key == option.account), None)
-    fields: dict[str, str] = {}
-    if account:
-        fields["{{username}}"] = account.username
-        if account.password:
-            fields["{{password}}"] = account.password.get_secret_value()
     access = _PortalAccess(origin(build.start_url), tag if create else None)
     context = await build.browser.new_context(accept_downloads=False, service_workers="block")
     try:
         await context.route("**/*", access.intercept)
         page = await context.new_page()
-        screen = WebScreen(page, redactor=runtime.redactor)
+        window = WebWindow(page, chromium_host(build.browser), access.endpoint, runtime.redactor)
         await page.goto(build.start_url, wait_until="domcontentloaded", timeout=20000)
-        await screen.setup(login.setup, credentials=login.credentials)
+        await window.setup(login.setup, credentials=login.credentials)
         prompt = json.dumps(
             {
                 "mode": option.mode,
                 "tag": access.tag,
-                "requirement": requirement,
+                "requirement": redact_diagnostic(requirement, runtime.redactor),
                 "hints": redact_diagnostic(option.instruction, runtime.redactor),
-                "login_placeholders": list(fields),
-                "controls": await screen.visible_controls(),
             },
             ensure_ascii=False,
         )
         reference: str | None = None
         try:
-            reply = await codex.turn(
-                prompt,
-                browser_tool(screen, max_calls=48, login_fields=fields),
-                _PortalResult.model_json_schema(),
+            reply = await window.explore(
+                codex,
+                runtime.sources.workspace,
+                login=login,
+                log=runtime.log,
+                prompt=prompt,
+                schema=_PortalResult.model_json_schema(),
                 instructions=_RULES,
                 timeout=180,
-                screenshot=await screen.screenshot(),
             )
-            reference = await _verify_reference(page, access, reply)
+            if not reply.confirmed:
+                raise PreflightError("No confirmed Computer Use observation on the QA portal.")
+            reference = await _verify_reference(page, access, reply.text)
             yield reference
         finally:
             if access.submitted:

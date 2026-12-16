@@ -108,8 +108,15 @@ class TestRedactor:
             if isinstance(account, SavedLoginProfile)
         )
         usernames = tuple(account.username for account in accounts) if include_usernames else ()
-        passwords = tuple(
-            account.password.get_secret_value() for account in accounts if account.password
+        password_variables = {
+            account.password_variable
+            for profile in settings.platforms or ()
+            for env in profile.environments
+            for account in env.accounts
+        }
+        passwords = (
+            *(account.password.get_secret_value() for account in accounts if account.password),
+            *(environment[name] for name in password_variables if environment.get(name)),
         )
         commands = tuple(
             command

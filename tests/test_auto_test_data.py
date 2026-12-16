@@ -5,18 +5,15 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 from zipfile import ZipFile
 
 import pytest
-from playwright.async_api import TimeoutError as PlaywrightTimeout
-from playwright.sync_api import sync_playwright
+from playwright.async_api import Browser, Page
 
 from lumon.auto_test import preparation, service
 from lumon.auto_test.capability_checks import compare_capabilities, lookup_reference
@@ -34,16 +31,16 @@ from lumon.auto_test.config import (
     SavedLoginProfile,
     WebTarget,
 )
+from lumon.auto_test.data_portal import portal_reference
 from lumon.auto_test.diagnostics import TestRedactor as Redactor
-from lumon.auto_test.drivers import WebScreen, browser_tool
 from lumon.auto_test.fixtures import CleanupError, available_fixtures, run_fixture
 from lumon.auto_test.ios_preview import IosPreview
+from lumon.auto_test.isolation import ChromiumHost
 from lumon.auto_test.jira import JiraIssue, comment_body
 from lumon.auto_test.model import (
     AcceptanceCriterion,
     Case,
     CasePlan,
-    Check,
     DataOption,
     DataPreparation,
     FixtureData,
@@ -62,6 +59,7 @@ from lumon.auto_test.runtime import TestRuntime as Runtime
 from lumon.auto_test.sources import Sources
 from lumon.auto_test.store import RunStore
 from lumon.auto_test.story import story_session
+from lumon.auto_test.web_computer import WebReply, WebWindow
 from lumon.auto_test.workbook import export_workbook, read_workbook_preview
 from lumon.capabilities.catalog import CapabilityCatalog
 from lumon.errors import PreflightError
@@ -91,9 +89,6 @@ def _case(*options: DataOption) -> Case:
         preparation=DataPreparation(requirement=_GOAL, options=options),
         steps=(Step(platform="web", action="Open survey/{{fixture}}"),),
         expected="Expired",
-        checks=(
-            Check(platform="web", selector="#status", operator="text_equals", expected="Expired"),
-        ),
         backend_repositories=(),
     )
 
@@ -175,7 +170,7 @@ async def _execute(
     return store.load(receipt.run_id)
 
 
-def test_old_receipts_drop_only_the_retired_case_flag(tmp_path: Path) -> None:
+def test_old_receipts_drop_only_retired_case_fields(tmp_path: Path) -> None:
     run = Receipt(
         run_id=uuid4(),
         workspace_id=uuid4(),
@@ -190,11 +185,23 @@ def test_old_receipts_drop_only_the_retired_case_flag(tmp_path: Path) -> None:
     path = store.directory(run.run_id) / "run.json"
     legacy = json.loads(path.read_text())
     cases = legacy["plan"]["cases"]
+    cases[0]["checks"] = [
+        {
+            "platform": "web",
+            "operator": "visible",
+            "selector": "#old",
+            "expected": "",
+            "target": "Obsolete",
+        }
+    ]
+    cases[1]["checks"] = []
     cases[0]["read_only"] = True
     cases[1]["read_only"] = False
     path.write_text(json.dumps(legacy))
     loaded = store.load(run.run_id)
     assert loaded == run
+    assert loaded.plan and loaded.plan.cases[0].targets() == (("web", None),)
+    assert "#old" not in loaded.model_dump_json() and "#old" in path.read_text()
     assert "read_only" not in loaded.model_dump_json()
     cases[0]["unexpected"] = True
     path.write_text(json.dumps(legacy))
@@ -365,7 +372,6 @@ def test_android_startup_recovery_keeps_the_same_prepared_data(
         update={
             "primary_platform": "android",
             "steps": (Step(platform="android", target="App", action="Open {{fixture}}"),),
-            "checks": (),
         }
     )
     stalled = Observation(
@@ -434,81 +440,107 @@ def test_uncertain_cleanup_stops_fallback(tmp_path: Path) -> None:
 
 
 @pytest.fixture
-def portal() -> Iterator[tuple[str, list[str]]]:
-    with sync_playwright() as playwright:
-        if not Path(playwright.chromium.executable_path).is_file():
-            pytest.skip("Install Playwright Chromium for the browser integration checks.")
+def portal(monkeypatch: pytest.MonkeyPatch) -> tuple[str, list[str]]:
+    """Exercise the real per-context route callbacks without a browser or a server."""
+    url = "https://qa.example.test/"
     events: list[str] = []
+    host = ChromiumHost("org.chromium.Test")
+    monkeypatch.setattr("lumon.auto_test.runtime.chromium_host", Mock(return_value=host))
+    monkeypatch.setattr("lumon.auto_test.data_portal.chromium_host", Mock(return_value=host))
 
-    class Portal(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: object) -> None:
-            pass
+    async def new_context(**options: object) -> Mock:
+        context = Mock(route=AsyncMock(), close=AsyncMock())
+        page = Mock(spec=Page, url=url, frames=[], is_closed=Mock(return_value=False))
+        page.screenshot = AsyncMock(return_value=b"\x89PNG\r\n\x1a\n" + bytes(24))
+        page.evaluate = AsyncMock(return_value=True)
+        page.bring_to_front = AsyncMock()
+        page.context.new_cdp_session = AsyncMock(return_value=Mock(send=AsyncMock()))
+        context.new_page = AsyncMock(return_value=page)
 
-        def _respond(self, body: str, kind: str = "text/html") -> None:
-            self.send_response(200)
-            self.send_header("Content-Type", kind)
-            self.end_headers()
-            self.wfile.write(body.encode())
+        async def send(method: str, path: str, body: str = "") -> Mock:
+            request = Mock(
+                method=method,
+                url=url + path,
+                resource_type="fetch",
+                post_data_buffer=body.encode(),
+                response=AsyncMock(return_value=Mock(ok=True)),
+            )
+            route = Mock(
+                request=request, continue_=AsyncMock(), abort=AsyncMock(), fulfill=AsyncMock()
+            )
+            if context.route.await_args:
+                assert options["service_workers"] == "block"
+                await context.route.await_args.args[1](route)
+            else:
+                await route.continue_()
+            return route
 
-        def do_GET(self) -> None:
-            if self.path.startswith("/api/"):
+        async def goto(address: str, **kwargs: object) -> None:
+            assert address == url
+            route = await send("GET", "api/survey/123")
+            if route.fulfill.await_args:
+                page.status = json.loads(route.fulfill.await_args.kwargs["body"])["status"]
+                assert (await send("POST", "records")).abort.await_count == 1
+            else:
+                route.continue_.assert_awaited_once()
+                page.status = "Active"
                 events.append("live API")
-                self._respond('{"status":"Active"}', "application/json")
-                return
-            self._respond("""<div id="status"></div><input id="label"><button id="create">
-            Create</button><table><tbody id="rows"></tbody></table><script>
-            fetch('/api/survey/123').then(r=>r.json()).then(r=>{
-              document.querySelector('#status').textContent=r.status
-            });
-            document.querySelector('#create').onclick=async()=>{
-              const label=document.querySelector('#label').value;
-              const r=await fetch('/records',{method:'POST',body:label});
-              if(!r.ok)return;
-              const row=document.querySelector('#rows').insertRow();
-              row.insertCell().textContent=label;
-              row.insertCell().textContent='731';
-              row.insertCell().innerHTML='<button id="del">Delete</button>';
-              row.querySelector('button').onclick=async()=>{
-                if((await fetch('/records/731',{method:'DELETE'})).ok)row.remove();
-              };
-            };</script>""")
 
-        def do_POST(self) -> None:
-            events.append("create " + self.rfile.read(int(self.headers["Content-Length"])).decode())
-            self._respond("created")
+        async def create(tag: str) -> None:
+            assert (await send("POST", "records", "wrong-tag")).abort.await_count == 1
+            assert (await send("POST", "records", tag)).continue_.await_count == 1
+            assert (await send("POST", "records", tag)).abort.await_count == 1
+            events.append("create " + tag)
+            row = Mock(count=AsyncMock(return_value=1), wait_for=AsyncMock())
+            page.locator.return_value.filter.return_value = row
+            row.get_by_text.return_value.is_visible = AsyncMock(return_value=True)
+            row.get_by_role.return_value.click = remove
 
-        def do_DELETE(self) -> None:
-            events.append("cleanup " + self.path)
-            self._respond("removed")
+        async def remove(**kwargs: object) -> None:
+            assert (await send("DELETE", "records/999")).abort.await_count == 1
+            assert (await send("DELETE", "records/731")).continue_.await_count == 1
+            events.append("cleanup /records/731")
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Portal)
-    thread = Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}/", events
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join()
+        async def record(path: Path, **kwargs: object) -> None:
+            path.write_bytes(b"fixture video" * 10)
+
+        page.goto = goto
+        page.create = create
+        page.screencast = Mock(start=record, stop=AsyncMock())
+        return context
+
+    browser = Mock(spec=Browser, version="fixture", new_context=new_context)
+    monkeypatch.setattr(Runtime, "_chromium", AsyncMock(return_value=browser))
+
+    async def tools(scope: CodexTestSession) -> tuple[AutoTestTool, ...]:
+        if scope.computer_use:
+            assert scope.computer_use == host and scope.recovery
+            scope.recovery.needs_screen = False
+            scope.successful_mcp_servers.add("computer-use")
+        return ()
+
+    monkeypatch.setattr(CodexTestSession, "scoped_tools", tools)
+    monkeypatch.setattr(CodexTestRunner, "_workspace_mcp_configs", AsyncMock(return_value={}))
+    return url, events
 
 
 def test_browser_mock_is_per_case_and_cannot_pass_as_integration(
-    portal: tuple[str, list[str]], tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, portal: tuple[str, list[str]], tmp_path: Path
 ) -> None:
     url, events = portal
     runner = Mock(spec=CodexTestRunner, available_mcp_servers=AsyncMock(return_value=()))
-    runner.turn = AsyncMock(return_value='{"status":"performed"}')
+
+    async def explore(window: WebWindow, *args: object, **kwargs: object) -> WebReply:
+        assert isinstance(window.page, Mock)
+        return WebReply(json.dumps({"status": "passed", "detail": window.page.status}), True, False)
+
+    monkeypatch.setattr(WebWindow, "explore", explore)
     ordinary = _case().model_copy(
         update={
             "preparation": None,
             "test_data": "Control",
             "preconditions": "None",
             "steps": (Step(platform="web", action="Read"),),
-            "checks": (
-                Check(
-                    platform="web", selector="#status", operator="text_equals", expected="Active"
-                ),
-            ),
         }
     )
     run = asyncio.run(_execute(tmp_path, _settings(url), runner, _case(_LOOKUP, _MOCK), ordinary))
@@ -529,22 +561,20 @@ def test_portal_creation_uses_the_configured_account_and_only_removes_its_row(
     tmp_path: Path,
     grant: bool,
     route: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     url, events = portal
     runner = Mock(spec=CodexTestRunner)
 
-    async def turn(prompt: str, tool: AutoTestTool, *args: object, **kwargs: object) -> str:
-        tag = json.loads(prompt)["tag"]
-        assert "local.user" not in prompt
-        for action in (
-            {"type": "fill_locator", "selector": "#label", "text": tag},
-            {"type": "click_locator", "selector": "#create"},
-            {"type": "wait_for", "selector": "#del"},
-        ):
-            await tool.handle({"action": action})
-        return '{"reference":"731"}'
+    async def explore(window: WebWindow, *args: object, prompt: str, **kwargs: object) -> WebReply:
+        assert isinstance(window.page, Mock)
+        assert "local.user" not in prompt and "controls" not in prompt
+        assert "test_screen" not in str(kwargs["instructions"])
+        assert kwargs["timeout"] == 180
+        await window.page.create(json.loads(prompt)["tag"])
+        return WebReply('{"reference":"731"}', True, False)
 
-    runner.turn = AsyncMock(side_effect=turn)
+    monkeypatch.setattr(WebWindow, "explore", explore)
     option = PortalData(
         kind="portal",
         target="Portal",
@@ -589,6 +619,49 @@ def test_portal_creation_uses_the_configured_account_and_only_removes_its_row(
         assert events == ["live API", f"create {tag}", "cleanup /records/731"]
     else:
         assert not events and not runner.turn.called
+
+
+def test_portal_rejects_an_id_without_a_native_screen(
+    portal: tuple[str, list[str]], tmp_path: Path
+) -> None:
+    url, events = portal
+    option = PortalData(
+        kind="portal",
+        target="Portal",
+        account="QA-1-1-1",
+        mode="find",
+        instruction="Look up local.user",
+    )
+    runner = Mock(spec=CodexTestRunner)
+    scope = Mock(
+        spec=CodexTestSession,
+        successful_mcp_servers=set(),
+        turn=AsyncMock(return_value='{"reference":"731"}'),
+    )
+
+    @asynccontextmanager
+    async def session(
+        *, computer_use: ChromiumHost, workspace: Path
+    ) -> AsyncGenerator[CodexTestSession]:
+        assert computer_use.value == "org.chromium.Test" and workspace == tmp_path
+        yield scope
+
+    runner.session = session
+
+    async def exercise() -> None:
+        async with AsyncExitStack() as stack:
+            runtime = Runtime(_settings(url), Sources(tmp_path, "run"), tmp_path, stack)
+            with pytest.raises(PreflightError, match="No confirmed Computer Use"):
+                async with portal_reference(
+                    runtime, runner, option, "development", "Check local.user", "tag"
+                ):
+                    pytest.fail("No screen evidence")
+
+    asyncio.run(exercise())
+    assert events == ["live API"]
+    prompt, tool, _ = scope.turn.await_args.args
+    assert tool.name == "fill_web_login" and "local.user" not in prompt
+    assert "Computer Use" in scope.turn.await_args.kwargs["instructions"]
 
 
 def test_planner_requires_a_binding_for_external_state() -> None:
@@ -663,34 +736,19 @@ def test_required_backend_check_cannot_be_replaced_with_a_mock(tmp_path: Path) -
     assert not run.builds and "cannot satisfy" in run.results[0].detail
 
 
-def test_unused_mock_is_not_evidence(portal: tuple[str, list[str]], tmp_path: Path) -> None:
-    runner = Mock(spec=CodexTestRunner, turn=AsyncMock(return_value='{"status":"performed"}'))
+def test_unused_mock_is_not_evidence(
+    portal: tuple[str, list[str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = Mock(spec=CodexTestRunner)
+    monkeypatch.setattr(
+        WebWindow,
+        "explore",
+        AsyncMock(return_value=WebReply('{"status":"passed","detail":"Active"}', True, False)),
+    )
     wrong = _MOCK.model_copy(update={"path": "/api/survey/456"})
     run = asyncio.run(_execute(tmp_path, _settings(portal[0]), runner, _case(wrong)))
     assert run.results[0].status == "blocked"
     assert "did not request" in run.results[0].detail
-
-
-def test_portal_agent_can_refine_a_selector_but_must_not_repeat_an_uncertain_action() -> None:
-    locator = Mock(
-        count=AsyncMock(side_effect=[2, 1]),
-        click=AsyncMock(side_effect=PlaywrightTimeout("private")),
-    )
-    page = Mock(is_closed=Mock(return_value=False), locator=Mock(return_value=locator))
-    tool = browser_tool(WebScreen(page))
-
-    async def exercise() -> None:
-        ambiguous = await tool.handle({"action": {"type": "click_locator", "selector": "button"}})
-        assert "unique" in ambiguous["text"]
-        locator.click.assert_not_awaited()
-        timeout = await tool.handle({"action": {"type": "click_locator", "selector": "#create"}})
-        assert "Never resubmit" in timeout["text"] and "private" not in timeout["text"]
-        locator.click.assert_awaited_once()
-        page.is_closed.return_value = True
-        with pytest.raises(PreflightError, match="closed"):
-            await tool.handle({"action": {"type": "screenshot"}})
-
-    asyncio.run(exercise())
 
 
 def test_story_rechecks_wrong_prerequisite_after_cleanup(
@@ -715,7 +773,7 @@ def test_story_rechecks_wrong_prerequisite_after_cleanup(
             assert _events(root)[-1].startswith("cleanup ")
             return json.dumps({"options": [_FIXTURE.model_dump(), _MOCK.model_dump()]})
         assert "survey/123" in prompt
-        return '{"status":"performed","detail":""}'
+        return '{"status":"passed","detail":"Expired"}'
 
     async def exercise() -> Receipt:
         async with story_session(runner, tmp_path, Redactor.from_settings(settings, {})) as agent:
@@ -745,7 +803,7 @@ def test_story_reconsiders_unavailable_data_without_changing_verdict(
     replies = AsyncMock(
         side_effect=[
             json.dumps({"options": [_LOOKUP.model_dump(), _MOCK.model_dump()]}),
-            '{"status":"performed","detail":""}',
+            '{"status":"passed","detail":"Expired"}',
             '{"status":"passed","gaps":[]}',
         ]
     )
@@ -1004,13 +1062,10 @@ def test_story_planning_uses_only_active_platform_and_reuses_evidence(
             "test_data": "",
             "primary_platform": platform,
             "steps": (Step(platform=platform, action="Inspect survey"),),
-            "checks": _case().checks if platform == "web" else (),
         }
     )
     plan = _plan(case)
     draft = plan.model_dump(mode="json")
-    if platform != "web":
-        draft["cases"][0].pop("checks")
     good = json.dumps({"plan": draft})
     bad = good.replace('"quote": "Expired"', '"quote": "Unknown"')
     turn = AsyncMock(side_effect=[bad, good])
@@ -1059,7 +1114,7 @@ def test_story_planning_uses_only_active_platform_and_reuses_evidence(
     assert set(schema["properties"]) == {"plan", platform, f"{platform}_targets"}
     fields = schema["$defs"]["Case"]["properties"]
     assert fields["primary_platform"]["enum"] == [platform]
-    assert ("checks" in fields) == (platform == "web")
+    assert "checks" not in fields and "Check" not in schema["$defs"]
     assert ("ios_preserve_data" in fields) == (platform == "ios")
     assert ("ScreenData" in schema["$defs"]) == (platform == "ios")
     assert ("MockData" in schema["$defs"]) == (platform == "web")
@@ -1092,7 +1147,7 @@ def test_final_review_reconciles_execution_notes_in_excel(
 
     async def model(prompt: str, *args: object, **kwargs: object) -> str:
         if "Review the whole Story" not in prompt:
-            return '{"status":"performed"}'
+            return '{"status":"passed","detail":"Expired"}'
         assert "local.user" not in prompt
         assert "DEV CLI found no eligible record" in prompt
         assert "ASD-STE100" in prompt and '"simulated":true' in prompt
@@ -1178,7 +1233,9 @@ def test_review_extends_same_story_without_replaying_initial_cases(
             return json.dumps({"case": extra.model_dump()})
         assert "Verify uncertain writes, never replay" in str(kwargs["instructions"])
         actions.append(prompt)
-        return '{"status":"performed"}'
+        if "existing entry 731" in prompt:
+            return '{"status":"failed","detail":"Active"}'
+        return '{"status":"passed","detail":"Expired"}'
 
     async def exercise() -> Receipt:
         async with story_session(runner, tmp_path, Redactor.from_settings(settings, {})) as agent:
@@ -1220,7 +1277,6 @@ def _ios_cases() -> tuple[Case, Case]:
             "steps": (
                 Step(platform="ios", target="App", action="Find {{fixture}} in the account"),
             ),
-            "checks": (),
             "capability_checks": ("Verify the record belongs to the account",),
         }
     )

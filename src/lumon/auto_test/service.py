@@ -13,6 +13,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
+from itertools import groupby
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Literal, TypedDict
@@ -29,7 +30,6 @@ from lumon.auto_test.codex_runner import (
     COMPUTER_USE_SERVER,
     AutoTestTool,
     CodexTestRunner,
-    CodexTestSession,
     ComputerUseRecovery,
     agent_test_runner,
 )
@@ -50,7 +50,6 @@ from lumon.auto_test.diagnostics import (
     redact_diagnostic,
     report_text,
 )
-from lumon.auto_test.drivers import browser_tool
 from lumon.auto_test.ios_computer import approved_link, open_qa_link
 from lumon.auto_test.ios_host import IosHost
 from lumon.auto_test.ios_preview import IosPreview
@@ -69,15 +68,14 @@ from lumon.auto_test.model import (
     Case,
     CasePlan,
     CaseResult,
-    Check,
     LoginAccountRef,
-    MobileStatus,
     Observation,
     PlatformTarget,
     PollResult,
     PreflightReport,
     Record,
     TestRun,
+    VisualStatus,
     platform_label,
 )
 from lumon.auto_test.planning import (
@@ -122,12 +120,10 @@ _DRIVER_ERRORS = (
     ValueError,
     OSError,
 )
-_STEP_RULES = "Use test_screen for this Web step and role. Check dialogs and inputs."
-
-_MOBILE_RULES = """Verify inputs and recheck mismatches. Report observations.
+_VISUAL_RULES = """Verify inputs and recheck mismatches. Report observations.
 Use failed for confirmed defects and review if unsure."""
 
-_APP_RULES = f"""{_MOBILE_RULES}
+_APP_RULES = f"""{_VISUAL_RULES}
 Check device, app and connection. Use startup_stalled only for repeated loading before
 any interaction, login or write. Describe checks. Report later stalls as review."""
 
@@ -135,7 +131,7 @@ _IOS_RULES = f"""{_APP_RULES}
 Use Computer Use only in the specified QA app on {SIMULATOR_NAME}.
 After reconnecting, inspect the same device. Use only Lumon tools for restart or links."""
 
-_PREVIEW_RULES = f"""{_MOBILE_RULES}
+_PREVIEW_RULES = f"""{_VISUAL_RULES}
 Isolated UI only. Never sign in. Use test_screen and 'Open test record' to open or reopen.
 Check return to this launcher. Report unverified behavior."""
 
@@ -145,9 +141,9 @@ Stay in the target Android app. Leave restarts to Lumon. Observe with test_scree
 _WRONG_DATA = "Use wrong_data only with separate evidence of an invalid record before any write."
 
 
-class _StepOutcome(Record):
-    status: Literal["performed", "blocked", "wrong_data"] = Field(description=_WRONG_DATA)
-    detail: str = Field(default="", max_length=500)
+class _WebOutcome(Record):
+    status: VisualStatus | Literal["wrong_data"] = Field(description=_WRONG_DATA)
+    detail: str = Field(min_length=1, max_length=500, pattern=r"\S")
 
 
 class _WrongData(PreflightError):
@@ -161,7 +157,7 @@ class _IosDeviceRequest(Record):
 
 
 class _MobileOutcome(Record):
-    status: MobileStatus | Literal["wrong_data", "startup_stalled"] = Field(description=_WRONG_DATA)
+    status: VisualStatus | Literal["wrong_data", "startup_stalled"] = Field(description=_WRONG_DATA)
     detail: str = Field(min_length=1, max_length=500, pattern=r"\S")
 
 
@@ -959,11 +955,11 @@ async def _execute_cases(
 
 
 def _ui_verdict(
-    case: Case, current: tuple[Observation, ...]
+    current: tuple[Observation, ...],
 ) -> tuple[Literal["passed", "review", "failed"], str]:
     if any(item.status == "failed" for item in current):
         return "failed", _observed(current)
-    if _needs_visual_review(case, current):
+    if not current or any(item.status == "review" for item in current):
         return "review", f"The visual result needs QA review. {_observed(current)}".strip()
     if any(not item.matched for item in current):
         return "failed", _observed(current)
@@ -1041,7 +1037,7 @@ async def _test_case(
                 if prepared.simulated:
                     status, detail = "review", "Simulated data · UI only. " + _observed(current)
                     break
-                status, detail = _ui_verdict(case, current)
+                status, detail = _ui_verdict(current)
                 if case.capability_checks:
                     compared = await compare_capabilities(runtime, codex, case, case_id, attempt)
                     observations.extend(compared)
@@ -1171,7 +1167,7 @@ async def _attempt(
         paths[platform, target] = evidence / name
     files = _AttemptFiles(case_id, attempt, paths, mock)
     try:
-        web = await _web_attempt(runtime, codex, case, files, on_step)
+        web = await _web_attempt(runtime, codex, run, case, files, on_step)
         observations = list(web)
         for target in files.paths:
             if target[0] == "web":
@@ -1187,7 +1183,7 @@ async def _attempt(
             async with files.record(runtime, target, account, preserve=preserve) as recording:
                 assert isinstance(recording, (IosRecording, AndroidRecording))
                 try:
-                    observation = await _explore_mobile(
+                    observation = await _explore(
                         runtime, codex, run, case, recording, target[1], attempt, web
                     )
                     if observation.startup_stalled and not recording.visual_evidence:
@@ -1219,52 +1215,49 @@ async def _attempt(
 async def _web_attempt(
     runtime: TestRuntime,
     codex: CodexTestRunner,
+    run: TestRun,
     case: Case,
     files: _AttemptFiles,
     on_step: Callable[[int | None], None],
 ) -> tuple[Observation, ...]:
-    targets = tuple(target for target in files.paths if target[0] == "web")
-    if not targets:
-        return ()
-    web_steps = tuple(step for step in case.steps if step.platform == "web")
-    web_checks = _web_checks(case)
-    web_case = case.model_copy(update={"steps": web_steps, "checks": web_checks})
+    # Keep each context alive across A -> B -> A, without replaying earlier steps.
+    steps = (step for step in case.steps if step.platform == "web")
     recordings: dict[PlatformTarget, Recording] = {}
+    observations: list[Observation] = []
+    index = 1
     async with AsyncExitStack() as stack:
-        for target in targets:
-            recording = await stack.enter_async_context(
-                files.record(runtime, target, case.web_login_account)
-            )
-            assert isinstance(recording, Recording)
-            recordings[target] = recording
-        sessions: dict[PlatformTarget, CodexTestSession] = {}
-        for index, step in enumerate(web_steps, 1):
-            on_step(index)
-            if runtime.log is not None:
-                label = platform_label(step.platform, step.target)
-                runtime.log.append(
-                    f"{files.case_id} attempt {files.attempt} step {index} · {label}"
-                    f" · {step.action}\n"
+        try:
+            for name, group in groupby(steps, key=lambda step: step.target):
+                target: PlatformTarget = ("web", name)
+                scenario = tuple(group)
+                on_step(index)
+                if target not in recordings:
+                    recording = await stack.enter_async_context(
+                        files.record(runtime, target, case.web_login_account)
+                    )
+                    assert isinstance(recording, Recording)
+                    recordings[target] = recording
+                if runtime.log:
+                    runtime.log.append(
+                        f"{files.case_id} attempt {files.attempt} · Explore "
+                        f"{platform_label(*target)}\n"
+                    )
+                observation = await _explore(
+                    runtime,
+                    codex,
+                    run,
+                    case.model_copy(update={"steps": scenario}),
+                    recordings[target],
+                    name,
+                    files.attempt,
+                    tuple(observations),
                 )
-            platform_target = (step.platform, step.target)
-            if platform_target not in sessions and callable(getattr(type(codex), "session", None)):
-                sessions[platform_target] = await stack.enter_async_context(codex.session())
-            await _operate(
-                sessions.get(platform_target) or codex,
-                recordings[platform_target],
-                step.action,
-                web_case,
-                index,
-            )
-        observations = tuple(
-            [
-                await _observe(recordings[check.platform, check.target], check, files.attempt)
-                for check in web_checks
-            ]
-        )
-        for target in targets:
-            await files.screenshot(target)
-    return observations
+                observations.append(observation)
+                index += len(scenario)
+        finally:
+            for target in recordings:
+                await files.screenshot(target)
+    return tuple(observations)
 
 
 def _mobile_step_number(case: Case, target: PlatformTarget) -> int | None:
@@ -1280,21 +1273,83 @@ def _mobile_step_number(case: Case, target: PlatformTarget) -> int | None:
     )
 
 
-async def _explore_mobile(
+async def _explore(
     runtime: TestRuntime,
     codex: CodexTestRunner,
     run: TestRun,
     case: Case,
-    recording: IosRecording | AndroidRecording,
+    recording: Recording | IosRecording | AndroidRecording,
     target: str | None,
     attempt: int,
     web: tuple[Observation, ...],
 ) -> Observation:
-    expected, prompt = _mobile_prompt(runtime.redactor, run, case, recording, target, web, attempt)
+    expected, prompt = _visual_prompt(runtime.redactor, run, case, recording, target, web, attempt)
     platform: Platform
+    if isinstance(recording, Recording):
+        platform = "web"
+        result = await recording.window.explore(
+            codex,
+            runtime.sources.workspace,
+            login=recording.login,
+            log=runtime.log,
+            prompt=prompt,
+            schema=_WebOutcome.model_json_schema(),
+            instructions=_VISUAL_RULES
+            + " Verify only this scenario. Leave later targets to Lumon.",
+        )
+        reply, confirmed, uncertain = result.text, result.confirmed, result.uncertain_action
+    else:
+        platform = "android" if isinstance(recording, AndroidRecording) else "ios"
+        reply, confirmed, uncertain = await _mobile_turn(runtime, codex, case, recording, prompt)
+    try:
+        schema = _WebOutcome if platform == "web" else _MobileOutcome
+        outcome = schema.model_validate_json(reply)
+    except ValidationError:
+        raise PreflightError(f"Codex returned an invalid {platform} Auto Test result.") from None
+    if not confirmed and outcome.status != "review":
+        label = {"ios": "Simulator", "web": "Chromium", "android": "Android"}[platform]
+        outcome = _MobileOutcome(
+            status="review", detail=f"Codex did not confirm a screen observation on {label}."
+        )
+    if uncertain and outcome.status in {"startup_stalled", "wrong_data"}:
+        outcome = _MobileOutcome(
+            status="review", detail=("An action timed out. No replay. " + outcome.detail)[:500]
+        )
+    if outcome.status == "startup_stalled" and (
+        isinstance(recording, Recording) or not _before_input(recording)
+    ):
+        outcome = _MobileOutcome(
+            status="review", detail="Loading stalled after interaction. No replay."
+        )
+    if outcome.status == "wrong_data":
+        raise _WrongData(redact_diagnostic(outcome.detail, runtime.redactor))
+    status: VisualStatus = "review" if outcome.status == "startup_stalled" else outcome.status
+    return Observation(
+        platform=platform,
+        target=target,
+        expected=expected,
+        actual=redact_diagnostic(outcome.detail, runtime.redactor)[:500],
+        matched=status == "passed",
+        visible=status != "review",
+        status=status,
+        startup_stalled=outcome.status == "startup_stalled",
+        recording=recording.path.name if recording.visual_evidence else None,
+        attempt=attempt,
+        video_seconds=round(time.monotonic() - recording.started, 1)
+        if recording.visual_evidence
+        else None,
+    )
+
+
+async def _mobile_turn(
+    runtime: TestRuntime,
+    codex: CodexTestRunner,
+    case: Case,
+    recording: IosRecording | AndroidRecording,
+    prompt: str,
+) -> tuple[str, bool, bool]:
     recovery: ComputerUseRecovery | None = None
     if isinstance(recording, IosRecording) and recording.preview_documents:
-        platform = "ios"
         if not recording.preview:
             raise PreflightError("No initial iOS preview screen.")
         screen, screenshot = recording.preview
@@ -1309,7 +1364,6 @@ async def _explore_mobile(
         )
         confirmed = screen.actions > 0
     elif isinstance(recording, AndroidRecording):
-        platform = "android"
         tool = AutoTestTool(
             name="test_screen",
             description=(
@@ -1330,7 +1384,6 @@ async def _explore_mobile(
         )
         confirmed = recording.observations > 0
     else:
-        platform = "ios"
         recovery = ComputerUseRecovery(partial(_recover_ios_window, recording), runtime.log)
         device_tool = ios_device_tool(
             recording, recovery, runtime.redactor, test_data=case.test_data
@@ -1355,47 +1408,7 @@ async def _explore_mobile(
             confirmed = not recovery.needs_screen and (
                 COMPUTER_USE_SERVER in session.successful_mcp_servers
             )
-    try:
-        outcome = _MobileOutcome.model_validate_json(reply)
-    except ValidationError:
-        raise PreflightError(f"Codex returned an invalid {platform} Auto Test result.") from None
-    if not confirmed and outcome.status != "review":
-        outcome = _MobileOutcome(
-            status="review",
-            detail="Codex did not confirm an Android observation."
-            if platform == "android"
-            else "Codex did not confirm a Simulator observation.",
-        )
-    if (
-        recovery
-        and recovery.uncertain_action
-        and outcome.status in {"startup_stalled", "wrong_data"}
-    ):
-        outcome = _MobileOutcome(
-            status="review", detail=("An iOS action timed out. No replay. " + outcome.detail)[:500]
-        )
-    if outcome.status == "startup_stalled" and not _before_input(recording):
-        outcome = _MobileOutcome(
-            status="review", detail="Loading stalled after interaction. No replay."
-        )
-    if outcome.status == "wrong_data":
-        raise _WrongData(redact_diagnostic(outcome.detail, runtime.redactor))
-    status: MobileStatus = "review" if outcome.status == "startup_stalled" else outcome.status
-    return Observation(
-        platform=platform,
-        target=target,
-        expected=expected,
-        actual=redact_diagnostic(outcome.detail, runtime.redactor)[:500],
-        matched=status == "passed",
-        visible=status != "review",
-        status=status,
-        startup_stalled=outcome.status == "startup_stalled",
-        recording=recording.path.name if recording.visual_evidence else None,
-        attempt=attempt,
-        video_seconds=round(time.monotonic() - recording.started, 1)
-        if recording.visual_evidence
-        else None,
-    )
+    return reply, confirmed, bool(recovery and recovery.uncertain_action)
 
 
 def _before_input(recording: IosRecording | AndroidRecording) -> bool:
@@ -1496,11 +1509,11 @@ def ios_device_tool(
     )
 
 
-def _mobile_prompt(
+def _visual_prompt(
     redactor: TestRedactor,
     run: TestRun,
     case: Case,
-    recording: IosRecording | AndroidRecording,
+    recording: Recording | IosRecording | AndroidRecording,
     target: str | None,
     web: tuple[Observation, ...],
     attempt: int,
@@ -1508,7 +1521,10 @@ def _mobile_prompt(
     redact = partial(redact_diagnostic, redact=redactor)
     expected = redact(case.expected)
     device: dict[str, object]
-    if isinstance(recording, AndroidRecording):
+    if isinstance(recording, Recording):
+        platform, label = "web", "Web"
+        device = {}
+    elif isinstance(recording, AndroidRecording):
         platform, label = "android", "Android"
         device = {"package": recording.build.app.package}
     else:
@@ -1536,62 +1552,43 @@ def _mobile_prompt(
             if step.platform == platform and step.target == target
         ],
         "expected": expected,
-        "completed_web_steps": [
-            redact(f"{platform_label(step.platform, step.target)} · {step.action}")
-            for step in case.steps
-            if step.platform == "web"
-        ],
-        "completed_web_checks": [
+        "prior_observations": [
             {
-                "expected": redact(item.expected),
+                "target": redact(item.target) if item.target else None,
                 "actual": redact(item.actual),
-                "matched": item.matched,
+                "status": item.status,
             }
             for item in web
         ],
         **_login_context(
             recording.login,
             redact,
-            local_input=isinstance(recording, IosRecording),
+            platform=platform,
         ),
     }
     return expected, json.dumps(context, ensure_ascii=False)
 
 
 def _login_context(
-    login: PlatformLogin | None, redact: Redact, *, local_input: bool = False
+    login: PlatformLogin | None, redact: Redact, *, platform: Platform
 ) -> dict[str, object]:
     if login is None or not login.accounts:
         return {}
     profiles: list[dict[str, str]] = []
     for reference, account in login.accounts:
+        if platform == "web" and reference != login.reference:
+            continue
         profile = {"id": reference, "note": redact(account.note)}
-        if local_input:
+        if platform != "android":
             profile["username_kind"] = "email" if "@" in account.username else "username"
         else:
             profile["username"] = "{{" + reference + ".username}}"
             if account.password:
                 profile["password"] = "{{" + reference + ".password}}"
         profiles.append(profile)
+    if not profiles:
+        return {}
     return {"login_profiles": profiles, "preferred_login_profile": login.reference}
-
-
-async def _observe(recording: Recording, check: Check, attempt: int) -> Observation:
-    matched, visible, actual = await recording.screen.observe(check)
-    # Recheck the result in place. Replaying the steps could submit the same change twice.
-    if not matched:
-        matched, visible, actual = await recording.screen.observe(check)
-    return Observation(
-        platform=check.platform,
-        target=check.target,
-        expected=recording.screen.redact(f"{check.operator}: {check.expected or check.selector}"),
-        actual=actual,
-        matched=matched,
-        visible=visible,
-        recording=recording.path.name,
-        attempt=attempt,
-        video_seconds=round(time.monotonic() - recording.started, 1),
-    )
 
 
 def _finalized_recordings(
@@ -1633,12 +1630,7 @@ async def _save_screenshot(
     path = recording.path.with_suffix(".png")
     try:
         async with asyncio.timeout(5):
-            capture = (
-                recording.capture_png
-                if isinstance(recording, (IosRecording, AndroidRecording))
-                else recording.screen.capture_png
-            )
-            image = await capture()
+            image = await recording.capture_png()
         with NamedTemporaryFile(dir=path.parent, delete_on_close=False) as stream:
             stream.write(image)
             stream.close()
@@ -1658,84 +1650,6 @@ async def _save_screenshot(
         platform=target[0],
         target=target[1],
         attempt=attempt,
-    )
-
-
-async def _operate(
-    codex: CodexTestRunner | CodexTestSession,
-    recording: Recording,
-    action: str,
-    case: Case | None = None,
-    step_index: int = 1,
-) -> None:
-    fields = recording.login.placeholders() if recording.login else {}
-    tool = browser_tool(recording.screen, login_fields=fields)
-    prompt = action
-    if case is not None:
-        prior = "\n".join(
-            f"{index}. {platform_label(step.platform, step.target)}: {step.action}"
-            for index, step in enumerate(case.steps[: step_index - 1], 1)
-        )
-        upcoming = "\n".join(
-            f"{index}. {platform_label(step.platform, step.target)}: {step.action}"
-            for index, step in enumerate(case.steps[step_index:], step_index + 1)
-        )
-        prompt = f"Case: {case.title} ({case.path})\nPreconditions: {case.preconditions}"
-        if case.test_data:
-            prompt += f"\nTest data: {case.test_data}"
-        if prior:
-            prompt += f"\nCompleted steps:\n{prior}"
-        step = case.steps[step_index - 1]
-        label = platform_label(step.platform, step.target)
-        prompt += f"\nStep {step_index} of {len(case.steps)} ({label}): Perform NOW: {action}"
-        if upcoming:
-            prompt += f"\nUpcoming steps (do not perform yet):\n{upcoming}"
-    controls = await recording.screen.visible_controls()
-    if controls:
-        prompt += f"\nVisible controls\n{controls}"
-    prompt = redact_diagnostic(prompt, recording.screen.redact)
-    if login := _login_context(recording.login, recording.screen.redact):
-        prompt += f"\nQA login context (JSON)\n{json.dumps(login, ensure_ascii=False)}"
-    reply = await codex.turn(
-        prompt,
-        tool,
-        _StepOutcome.model_json_schema(),
-        instructions=_STEP_RULES,
-        timeout=None,
-        screenshot=await recording.screen.screenshot(),
-    )
-    try:
-        outcome = _StepOutcome.model_validate_json(reply)
-    except ValidationError:
-        raise PreflightError("Codex returned an invalid Auto Test step result.") from None
-    if outcome.status == "wrong_data" and outcome.detail.strip():
-        raise _WrongData(redact_diagnostic(outcome.detail, recording.screen.redact))
-    if outcome.status != "performed":
-        count = len(case.steps) if case else 1
-        summary = recording.screen.redact(action).replace("\n", " ")[:160]
-        raise PreflightError(f"Codex could not complete step {step_index}/{count}: {summary}")
-
-
-def _web_checks(case: Case) -> tuple[Check, ...]:
-    return tuple(check for check in case.checks if check.platform == "web")
-
-
-def _has_web_anchors(case: Case, observations: tuple[Observation, ...]) -> bool:
-    web_checks = _web_checks(case)
-    web = (item for item in observations if item.platform == "web")
-    visible_anchors = {
-        check.target
-        for check, observation in zip(web_checks, web, strict=True)
-        if check.operator != "not_visible" and observation.visible
-    }
-    return bool(web_checks) and all(check.target in visible_anchors for check in web_checks)
-
-
-def _needs_visual_review(case: Case, observations: tuple[Observation, ...]) -> bool:
-    return (
-        not observations
-        or any(item.status == "review" for item in observations)
-        or (bool(_web_checks(case)) and not _has_web_anchors(case, observations))
     )
 
 

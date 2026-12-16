@@ -128,7 +128,6 @@ def _actions(
         _Action.model_json_schema(),
         dispatch,
         None,
-        next((tool.describe for tool in tools if tool.describe), None),
     )
 
 
@@ -351,7 +350,7 @@ and counts.""",
         assert run.plan is not None
         platforms: set[Platform] = {p for case in run.plan.cases for p in case.platforms}
         reply = await self._reflect(
-            """Plan one new case for this gap with existing AC IDs, target names, roles and checks.
+            """Plan one new case for this gap with existing AC IDs, target names and roles.
 Use distinct steps and title. Return null for unsafe, excluded or verified outcomes.
 Prefer real entry. For missing DEV iOS UI evidence after a real blocker, use a separate
 ios_screen without login or backend checks. Explain fallback_reason and retain real gaps.

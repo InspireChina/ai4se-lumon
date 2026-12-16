@@ -46,13 +46,13 @@ from lumon.auto_test.config import (
     WebTarget,
 )
 from lumon.auto_test.diagnostics import RunLog, TestRedactor
-from lumon.auto_test.drivers import Screen, WebScreen, origin
+from lumon.auto_test.drivers import origin
 from lumon.auto_test.ios_computer import IosScreen, prepare_ios_computer_use, simulator_png
 from lumon.auto_test.ios_host import IosHost, simulator_host
 from lumon.auto_test.ios_preview import IosPreview
 from lumon.auto_test.ios_recovery import SIMULATOR_NAME as SIMULATOR_NAME
 from lumon.auto_test.ios_recovery import ScreenUnavailable, restart_preview_device
-from lumon.auto_test.isolation import local_chromium
+from lumon.auto_test.isolation import chromium_host, local_chromium
 from lumon.auto_test.model import PlatformTarget
 from lumon.auto_test.platforms import (
     PlatformLogin,
@@ -82,6 +82,7 @@ from lumon.auto_test.targets import (
     web_environment,
     web_target,
 )
+from lumon.auto_test.web_computer import WebWindow
 from lumon.auto_test.web_mock import WebMock
 from lumon.auto_test.web_startup import check_startup_url, prepare_startup, wait_for_web
 from lumon.errors import PreflightError
@@ -91,10 +92,14 @@ _WEB_STARTUP_TIMEOUT = 120
 
 @dataclass(frozen=True, slots=True)
 class Recording:
-    screen: Screen
+    window: WebWindow
     path: Path
     started: float
     login: PlatformLogin | None = field(default=None, repr=False)
+    visual_evidence: bool = True
+
+    async def capture_png(self) -> bytes:
+        return await self.window.capture_png()
 
 
 @dataclass(frozen=True, slots=True)
@@ -757,7 +762,7 @@ class TestRuntime:
             log=self.log,
             setup=() if preserve else login.setup,
             credentials=login.credentials,
-            record_visuals=not login.has_password,
+            record_visuals=True,
         ) as recording:
             kind = self.selected_environments((("ios", target),))[0].kind
             recording.link_origins = self.settings.qa_environments.get(kind, ()) if kind else ()
@@ -815,15 +820,21 @@ async def _web_recording(
         if mock is not None:
             await mock.install(context, build.start_url)
         page = await context.new_page()
-        screen = WebScreen(page, redactor=redactor, secret_selectors=_fill_selectors(build.setup))
+        window = WebWindow(
+            page,
+            chromium_host(build.browser),
+            origin(build.start_url),
+            redactor,
+            _fill_selectors(build.setup),
+        )
         if log is not None:
             log.append(f"Start Chromium session for {origin(build.start_url)}\n")
             page.on("console", partial(_log_console, log=log))
         await page.goto(build.start_url, wait_until="domcontentloaded", timeout=25000)
-        await screen.setup(build.setup, credentials=credentials)
+        await window.setup(build.setup, credentials=credentials)
         await page.screencast.start(path=path, size={"width": 1280, "height": 800})
         try:
-            yield Recording(screen, path, time.monotonic())
+            yield Recording(window, path, time.monotonic())
             if mock is not None and not mock.used:
                 raise PreflightError("The UI did not request the prepared mock API.")
         finally:

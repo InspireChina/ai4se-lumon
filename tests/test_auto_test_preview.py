@@ -119,7 +119,6 @@ def test_planner_can_rethink_missing_data_without_a_database(project: Path) -> N
         test_data="{{fixture}}",
         steps=(Step(platform="ios", target="Notes", action="Open {{fixture}}"),),
         expected="Note appears",
-        checks=(),
         backend_repositories=(),
     )
 
