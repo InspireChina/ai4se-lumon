@@ -41,6 +41,12 @@ _FLOW_SELECTION_RULE = (
     '`<lumon-flow>{"flow_id":"<id>","status":"selected"}</lumon-flow>` '
     "separately before the answer."
 )
+_FEISHU_CLARIFICATION = (
+    "飞书用户看不到 Codex 交互面板。需要澄清时，不要调用 request_user_input_async。"
+    "在本轮最终 Markdown 中一次列出完整问题、带字母的选项和建议，方便用户直接回复。"
+    "提问后结束本轮，等用户在同一会话回复再继续。未回答不代表同意，不得代选 A。"
+    "「全部选 A」仅回答本轮问题，不授权写入 Jira。\n\n"
+)
 _FEISHU_SOURCE_RULES = (
     "Use the sources in <feishu-reference-context>. Read retrieved email threads "
     "(`lark-cli mail +thread`) in order and restore any `quoted_suffix_from_message`. "
@@ -128,6 +134,7 @@ class PromptRenderer:
             agents_text=context.agents_text,
             history_block=_render_history(history),
             channel_context_text=_render_channel_context(channel_context),
+            feishu_clarification=_FEISHU_CLARIFICATION if channel_context else "",
             feishu_source_rules=_render_feishu_source_rules(user_message, include_source_rules),
             user_message=user_message,
         )
@@ -174,6 +181,7 @@ class PromptRenderer:
             + "<lumon-channel-context>\n"
             + f"{_render_channel_context(channel_context)}\n"
             + "</lumon-channel-context>\n\n"
+            + (_FEISHU_CLARIFICATION if channel_context else "")
             + _render_feishu_source_rules(user_message, include_source_rules)
             + f"<user-message>\n{user_message}\n</user-message>"
         )

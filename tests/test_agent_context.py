@@ -306,6 +306,7 @@ def test_scheduled_flow_prompt_contains_only_the_explicitly_selected_flow(
 
     scheduled = prompt.split("<scheduled-flow>\n")[1].split("\n</scheduled-flow>")[0]
     assert f"Selected Flow ID: {selected.flow_id}" in scheduled
+    assert "request_user_input_async" not in prompt
     assert selected.content in scheduled
     assert "Run the selected Flow only." in scheduled
     assert f"Selected Flow ID: {other.flow_id}" not in prompt
@@ -372,6 +373,11 @@ def test_source_rules_and_grouped_repositories_render_only_when_needed(tmp_path:
         include_repository_guidance=False,
         repositories_unchanged=True,
     )
+    for prompt in (initial, unchanged_resume):
+        assert "不要调用 request_user_input_async" in prompt
+        assert "本轮最终 Markdown" in prompt
+        assert "未回答不代表同意" in prompt
+        assert "不授权写入 Jira" in prompt
     assert "<workspace-sync>" in unchanged_resume
     assert "repositories: unchanged" in unchanged_resume
     assert "<repository-freshness>" not in unchanged_resume

@@ -2156,3 +2156,101 @@ def test_reload_workspace_disable_and_replace_telemetry_between_overlapping_turn
 
     asyncio.run(exercise())
     assert [client.shutdown_calls for client in telemetry] == [1, 1]
+
+
+@pytest.mark.parametrize(
+    ("kind", "reply_mode"),
+    [
+        ("story", "summary"),
+        ("technical", "summary"),
+        ("chat", "summary"),
+        ("chat", "questions_only"),
+        ("chat", "repeated"),
+    ],
+)
+def test_feishu_keeps_async_choices_and_resumes_same_thread(
+    reload_runtime: ReloadRuntime,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    reply_mode: str,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    SkillInstaller().install()
+    flow_id = f"lumon-{kind}-planning" if kind != "chat" else None
+    fake = tmp_path / "fake-codex"
+    fake.write_text(
+        f"#!{sys.executable}\nflow_id = {flow_id!r}\nreply_mode = {reply_mode!r}\n"
+        + r"""
+import json,sys
+def send(value):
+    print(json.dumps(value), flush=True)
+def item(**fields):
+    send(dict(method='item/completed', params=dict(threadId='thread', turnId='turn', item=fields)))
+for line in sys.stdin:
+    req=json.loads(line)
+    method=req['method']
+    if method=='initialized': continue
+    if method in ('thread/start','thread/resume'):
+        resumed=method=='thread/resume'
+        if resumed: assert req['params']['threadId']=='thread'
+        result={'thread':{'id':'thread'}}
+    elif method=='turn/start': result={'turn':{'id':'turn'}}
+    else: result={}
+    send({'id':req['id'],'result':result})
+    if method!='turn/start': continue
+    if resumed:
+        assert '全部選 A' in req['params']['input'][0]['text']
+        item(type='agentMessage', text='收到六個選擇，繼續草擬。', phase='final_answer')
+    else:
+        if flow_id:
+            marker=json.dumps(dict(flow_id=flow_id,status='selected'))
+            item(type='agentMessage', text='<lumon-flow>'+marker+'</lumon-flow>',phase='commentary')
+        questions=[dict(title=f'問題 {i}？', options=[f'{c}. 選項 {i}{c}' for c in 'ABC'])
+                   for i in range(1,7)]
+        text='\n\n'.join(q['title']+'\n- '+'\n- '.join(q['options']) for q in questions)
+        for _ in range(2):
+            item(type='agentMessage', id='call_1', phase='final_answer', delivery='async',
+                 questions=questions, text=text)
+        item(type='reasoning', text='private reasoning')
+        item(type='commandExecution', aggregatedOutput='private command')
+        item(type='agentMessage', phase='commentary', text='private progress')
+        if reply_mode!='questions_only':
+            summary='請確認以上六題，可回覆「全部選 A」。'
+            item(type='agentMessage', phase='final_answer', delivery=None, questions=None,
+                 text=text+'\n\n'+summary if reply_mode=='repeated' else summary)
+    send(dict(method='turn/completed',params=dict(threadId='thread',
+                                                 turn=dict(id='turn',status='completed'))))
+""",
+        encoding="utf-8",
+    )
+    fake.chmod(0o700)
+    runtime = reload_runtime
+    runtime.service.agent_runner = CodexAgentRunner(
+        tool=CodexTool(binary=str(fake), timeout_seconds=5)
+    )
+
+    async def run() -> None:
+        for event, text in (("first", "請協助規劃"), ("second", "全部選 A")):
+            await runtime.service.handle_message(replace(reload_message(event), text=text))
+            await runtime.service.wait_for_idle()
+        await runtime.service.stop()
+
+    asyncio.run(run())
+    reply, follow_up = runtime.channel.replies
+    for index in range(1, 7):
+        assert reply.count(f"問題 {index}？") == 1
+        for label in "ABC":
+            assert reply.count(f"{label}. 選項 {index}{label}") == 1
+    expected_summaries = 0 if reply_mode == "questions_only" else 1
+    assert reply.count("請確認以上六題，可回覆「全部選 A」。") == expected_summaries
+    assert "private" not in reply and "<lumon-" not in reply
+    assert follow_up == "收到六個選擇，繼續草擬。"
+    with sqlite3.connect(runtime.service.session_store.path) as db:
+        assert db.execute(
+            "SELECT final_text, flow_id FROM runs WHERE event_id='first'"
+        ).fetchone() == (reply, flow_id)
+        assert db.execute("SELECT COUNT(DISTINCT session_id) FROM runs").fetchone() == (1,)
+        assert db.execute(
+            "SELECT text FROM messages WHERE direction='outbound' ORDER BY id"
+        ).fetchall() == [(reply,), (follow_up,)]

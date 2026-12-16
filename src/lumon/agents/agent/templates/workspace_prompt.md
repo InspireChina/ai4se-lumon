@@ -29,6 +29,6 @@ ${available_flows}${scheduled_flow_block}${available_capabilities}${history_bloc
 ${channel_context_text}
 </lumon-channel-context>
 
-${feishu_source_rules}<user-message>
+${feishu_clarification}${feishu_source_rules}<user-message>
 ${user_message}
 </user-message>

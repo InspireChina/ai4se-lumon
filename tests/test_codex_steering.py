@@ -68,6 +68,13 @@ for line in sys.stdin:
             'message':'no rollout found for thread id previous-session'}})
     elif method == 'turn/start':
         turn += 1
+        if mode == 'items':
+            for payload in json.loads((root/'items').read_text()):
+                send({'method':'item/completed','params':{
+                    'threadId':thread_id, 'turnId':'turn-'+str(turn), **payload}})
+            done()
+            reply(req, {'turn': {'id':'turn-'+str(turn)}})
+            continue
         if mode == 'early':
             finish('early answer')
             reply(req, {'turn': {'id':'turn-'+str(turn)}})
@@ -80,6 +87,9 @@ for line in sys.stdin:
         if turn > 1 or mode in ('immediate','unrelated','busy'): finish('updated answer')
         else:
             if mode in ('child', 'ignore_interrupt'):
+                send({'method':'item/completed','params':{'threadId':thread_id,
+                    'turnId':'turn-1','item':{'type':'agentMessage', 'delivery':'async',
+                    'phase':'final_answer','questions':[{'title':'Stale question?'}]}}})
                 child = subprocess.Popen([sys.executable, '-c',
                     "import time; from pathlib import Path; time.sleep(2); "
                     + "Path("+repr(str(root/'would-push'))+").write_text('stale push')"])
@@ -321,7 +331,9 @@ def test_safety_control_interrupts_before_starting_replacement(tmp_path: Path, p
             SteeringInput("先不要 commit/push", policy="pause" if policy == "pause" else "resume")
         )
         assert receipt is not None and await asyncio.wait_for(receipt, 3)
-        assert (await task).status == "succeeded"
+        response = await task
+        assert response.status == "succeeded"
+        assert response.final_text == "updated answer"
         await asyncio.sleep(2.1)
         assert not (tmp_path / "would-push").exists()
 
@@ -490,3 +502,95 @@ def test_paused_session_resume_preserves_permissions_in_protocol(tmp_path: Path)
         "type": "readOnly",
         "networkAccess": False,
     }
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        (None, "Which region?\n- A. East\n- B. West"),
+        ("**Which region?**\n- East\n- West", "**Which region?**\n- East\n- West"),
+        ("Which region?\n- B. West", "Which region?\n- A. East\n- B. West"),
+        ("Which region?\n- A. East", "Which region?\n- A. East\n- B. West"),
+    ],
+)
+def test_only_visible_questions_from_current_turn_survive(
+    tmp_path: Path, answer: str | None, expected: str
+) -> None:
+    question = {
+        "type": "agentMessage",
+        "phase": "final_answer",
+        "delivery": "async",
+        "text": "Which region?\n- East\n- West",
+        "questions": [{"title": "Which region?", "options": ["East", "West"]}],
+    }
+    unrelated = {**question, "questions": [{"title": "private"}]}
+    items: list[dict[str, object]] = [
+        {"item": unrelated, "threadId": "another-thread"},
+        {"item": unrelated, "turnId": "another-turn"},
+        {"item": {**unrelated, "phase": "commentary"}},
+        {"item": {**unrelated, "type": "reasoning"}},
+        {"item": question},
+        {"item": {**question, "questions": [{"title": "When?", "options": None}]}},
+        {"item": {**question, "questions": None, "text": "private status"}},
+    ]
+    if answer:
+        items.append({"item": {"type": "agentMessage", "text": answer, "phase": "final_answer"}})
+    items.append({"item": {"type": "agentMessage", "text": "private", "phase": "partial_answer"}})
+    (tmp_path / "items").write_text(json.dumps(items))
+    response = asyncio.run(
+        execute_steerable(
+            fake_tool(tmp_path, "items"), CodexRequest(tmp_path, "ask"), SteeringControl()
+        )
+    )
+    assert response.final_text is not None
+    assert response.final_text.count("When?") == 1
+    assert response.final_text.replace("When?", "").strip() == expected
+
+
+def test_questions_exclude_control_messages_and_sensitive_fields(tmp_path: Path) -> None:
+    items = [
+        {
+            "item": {
+                "type": "agentMessage",
+                "delivery": "async",
+                "phase": "final_answer",
+                "text": "private",
+                "questions": [
+                    {
+                        "title": "<lumon-flow>private</lumon-flow>Proceed?",
+                        "options": [
+                            "password=private",
+                            "<lumon-progress>private</lumon-progress>",
+                            {"unexpected": "private"},
+                        ],
+                    },
+                    {"unexpected": "private"},
+                ],
+            }
+        }
+    ]
+    (tmp_path / "items").write_text(json.dumps(items))
+    response = asyncio.run(
+        execute_steerable(
+            fake_tool(tmp_path, "items"), CodexRequest(tmp_path, "ask"), SteeringControl()
+        )
+    )
+    assert response.final_text == "Proceed?\n- A. password=[REDACTED]"
+
+
+def test_ordinary_reply_keeps_only_the_final_message(tmp_path: Path) -> None:
+    messages = [
+        {"text": "earlier reply", "phase": "final_answer"},
+        {"text": "final reply", "phase": "final_answer", "questions": None},
+        {"text": "internal update", "phase": "commentary"},
+        {"text": "unrelated async notification", "delivery": "async"},
+        {"output": "unexpected payload", "phase": "final_answer"},
+    ]
+    items = [{"item": {"type": "agentMessage", **fields}} for fields in messages]
+    (tmp_path / "items").write_text(json.dumps(items))
+    response = asyncio.run(
+        execute_steerable(
+            fake_tool(tmp_path, "items"), CodexRequest(tmp_path, "ask"), SteeringControl()
+        )
+    )
+    assert response.final_text == "final reply"

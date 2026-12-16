@@ -18,6 +18,7 @@ from lumon.tools.codex import (
     CodexTool,
     parse_codex_line,
 )
+from lumon.tools.codex_questions import Question, include_questions, parse_questions
 from lumon.tools.codex_rpc import CodexRpc, CodexRpcError
 from lumon.tools.github_mcp_proxy import workspace_git_environment, workspace_mcp_config
 from lumon.tools.steering import SteeringControl, SteeringInput, SteeringRequest
@@ -84,6 +85,7 @@ class _Execution:
         self.events: deque[CodexEvent] = deque(maxlen=200)
         self.callbacks: asyncio.Queue[CodexEvent] = asyncio.Queue(maxsize=200)
         self.final_text: str | None = None
+        self.questions: list[Question] = []
         self.succeeded = False
         self.early_notifications: list[dict[str, object]] = []
         self.callback_failed = False
@@ -151,7 +153,7 @@ class _Execution:
         self.succeeded = True
         return CodexExecutionResult(
             status="succeeded",
-            final_text=self.final_text,
+            final_text=include_questions(self.questions, self.final_text),
             events=tuple(self.events),
             return_code=0,
             agent_session_id=self.thread_id,
@@ -163,6 +165,7 @@ class _Execution:
         self.early_notifications.clear()
         self.turn_done = asyncio.get_running_loop().create_future()
         self.final_text = None
+        self.questions.clear()
         if not self.callbacks.full():
             self.callbacks.put_nowait(CodexEvent("turn_started"))
         params: dict[str, object] = {
@@ -274,13 +277,26 @@ class _Execution:
             return
         if params.get("turnId") != self.turn_id:
             return
-        event = _event(method, params)
-        if event is not None:
-            self.events.append(event)
-            if event.kind == "message":
-                self.final_text = event.text
-            if not self.callbacks.full():
-                self.callbacks.put_nowait(event)
+        self._apply_item(method, _object(params.get("item")))
+
+    def _apply_item(self, method: object, item: dict[str, object]) -> None:
+        is_answer = item.get("phase") in (None, "final_answer")
+        if method == "item/completed" and item.get("type") == "agentMessage":
+            # Only structured questions are safe to carry over from async notifications.
+            if item.get("delivery") == "async" or item.get("questions"):
+                if is_answer:
+                    self.questions.extend(parse_questions(item.get("questions")))
+                return
+            if not isinstance(item.get("text"), str):
+                return
+        event = _event(method, item)
+        if event is None:
+            return
+        self.events.append(event)
+        if event.kind == "message" and is_answer and event.text:
+            self.final_text = event.text
+        if not self.callbacks.full():
+            self.callbacks.put_nowait(event)
 
     async def _callbacks(self) -> None:
         while True:
@@ -352,10 +368,9 @@ def _user_input(message: SteeringInput) -> list[dict[str, object]]:
     ]
 
 
-def _event(method: object, params: dict[str, object]) -> CodexEvent | None:
+def _event(method: object, item: dict[str, object]) -> CodexEvent | None:
     if method not in {"item/started", "item/completed"}:
         return None
-    item = _object(params.get("item"))
     kind = item.get("type")
     mapped = {
         "agentMessage": "agent_message",
