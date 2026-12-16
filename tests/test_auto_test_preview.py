@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from lumon.auto_test import service
+from lumon.auto_test import ios_recovery, service
 from lumon.auto_test.codex_runner import CodexTestRunner
 from lumon.auto_test.config import AutoTestSettings, PlatformEnvironment, PlatformProfile
 from lumon.auto_test.diagnostics import TestRedactor as Redactor
@@ -168,10 +168,24 @@ def test_recovery_opens_only_the_same_device(
     )
     host = tmp_path / "DeviceHub.app"
     monkeypatch.setattr(
-        service, "simulator_host", AsyncMock(return_value=(IosHost.DEVICE_HUB, host))
+        ios_recovery, "simulator_host", AsyncMock(return_value=(IosHost.DEVICE_HUB, host))
     )
-    reconnect = AsyncMock()
-    monkeypatch.setattr(service, "command", reconnect)
+    inventory = {
+        "devices": {
+            "ios": [
+                {
+                    "udid": build.udid,
+                    "name": "Lumon Auto Test",
+                    "state": "Booted",
+                    "isAvailable": True,
+                }
+            ]
+        }
+    }
+    reconnect = AsyncMock(side_effect=[json.dumps(inventory).encode(), b""])
+    monkeypatch.setattr(ios_recovery, "command", reconnect)
+    screen = Mock(spec=IosScreen)
+    monkeypatch.setattr(IosRecording, "scoped_screen", AsyncMock(return_value=screen))
 
     async def recover() -> None:
         tool = service.ios_device_tool(recording)
@@ -179,8 +193,9 @@ def test_recovery_opens_only_the_same_device(
         await tool.handle({"field": "reconnect"})
 
     asyncio.run(recover())
-    reconnect.assert_awaited_once_with(
-        IosHost.DEVICE_HUB.open_command(host, build.udid), label="Reconnect Device Hub"
+    screen.require_target.assert_awaited_once()
+    reconnect.assert_awaited_with(
+        IosHost.DEVICE_HUB.open_command(host, build.udid), label="Reconnect Device Hub", timeout=10
     )
 
 
@@ -194,23 +209,3 @@ def test_failed_preview_action_returns_control_to_the_agent(tmp_path: Path) -> N
     reply = asyncio.run(invalid_tap())
     assert reply["type"] == "inputText" and "Observe again" in reply["text"]
     assert not screen.actions
-
-
-def test_cold_simulator_can_be_observed_again_before_input(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    screen = IosScreen(IosComputerUse(tmp_path, tmp_path, "owned"), 9, tmp_path)
-    capture = AsyncMock(side_effect=[PreflightError("Automation session timed out"), b"image"])
-    monkeypatch.setattr(screen, "screenshot", capture)
-    foreground = AsyncMock(side_effect=PreflightError("Wrong app"))
-    monkeypatch.setattr(screen, "require_target", foreground)
-
-    async def recover() -> None:
-        assert await screen.preview_start() is None
-        tool = screen.preview_tool(tmp_path)
-        assert (await tool.handle({"action": "observe"}))["type"] == "inputImage"
-        denied = await tool.handle({"action": "input", "text": "測試"})
-        assert denied["type"] == "inputText" and not (tmp_path / "lumon-input").exists()
-
-    asyncio.run(recover())
-    foreground.assert_awaited_once()

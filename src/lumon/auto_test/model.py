@@ -118,6 +118,10 @@ class Case(Record):
     preparation: DataPreparation | None = None
     web_login_account: LoginAccountRef | Literal["unavailable"] | None = None
     android_login_account: LoginAccountRef | Literal["unavailable"] | None = None
+    ios_preserve_data: bool = Field(
+        default=False,
+        description="Reuse local data only from the last real iOS case on this target and role.",
+    )
     ios_login_account: LoginAccountRef | Literal["unavailable"] | None = None
     steps: tuple[Step, ...] = Field(min_length=1, max_length=12)
     expected: Text
@@ -184,6 +188,8 @@ def case_schema(
         schema["properties"].pop(platform, None)
         schema["properties"].pop(f"{platform}_targets", None)
         case.pop(f"{platform}_login_account", None)
+        if platform == "ios":
+            case.pop("ios_preserve_data", None)
         for choice in choices:
             definitions.pop(choice, None)
     if case:

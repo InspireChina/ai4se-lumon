@@ -5,19 +5,31 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 import shutil
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal, cast
+from urllib.parse import unquote, urlsplit
 
 from pydantic import Field, ValidationError
 
 from lumon.auto_test.codex_runner import AutoTestTool
-from lumon.auto_test.config import TargetSetup
-from lumon.auto_test.drivers import Screen, UiAction
+from lumon.auto_test.config import TargetSetup, https_origin
+from lumon.auto_test.diagnostics import Redact, RunLog
+from lumon.auto_test.drivers import MAX_PNG_BYTES, Screen, UiAction, validated_png
+from lumon.auto_test.ios_host import IosHost
+from lumon.auto_test.ios_recovery import ScreenUnavailable, reconnect_screen
 from lumon.auto_test.model import Record
-from lumon.auto_test.process import build_environment, command, owned_process
+from lumon.auto_test.process import (
+    CommandFailed,
+    CommandTimeout,
+    build_environment,
+    command,
+    owned_process,
+)
 from lumon.errors import PreflightError
 
 _VERSION = "2.7.0"
@@ -91,20 +103,96 @@ class _PreviewAction(Record):
     text: str | None = Field(default=None, max_length=500)
 
 
+def approved_link(url: str, origins: tuple[str, ...], redact: Redact) -> bool:
+    if not 1 <= len(url) <= 2048:
+        return False
+    try:
+        if https_origin(url) not in origins or not urlsplit(url).netloc.isascii():
+            return False
+        decoded = unquote(url, errors="strict")
+    except ValueError:
+        return False
+    # Never pass credentials, nested destinations or redaction markers to simctl.
+    return (
+        "[REDACTED]" not in decoded
+        and redact(decoded) == decoded
+        and not re.search(r"[\x00-\x1f\x7f\\]|%[0-9a-fA-F]{2}", decoded)
+        and "//" not in decoded.partition("://")[2]
+        and not re.search(
+            r"(?i)(token|secret|password|passwd|auth|api[_-]?key|signature|session|credential)"
+            r"\s*=",
+            decoded,
+        )
+    )
+
+
+async def open_qa_link(udid: str, url: str, origins: tuple[str, ...], redact: Redact) -> None:
+    if not approved_link(url, origins, redact):
+        raise PreflightError("Use a credential-free HTTPS link on an approved QA origin.")
+    try:
+        await command(
+            ("xcrun", "simctl", "openurl", udid, url),
+            label="Open the approved iOS QA link",
+            timeout=15,
+            redact=lambda _: "[REDACTED]",
+        )
+    except (PreflightError, TimeoutError) as exc:
+        reason = "timed out" if isinstance(exc, (CommandTimeout, TimeoutError)) else "failed"
+        raise PreflightError(f"iOS link {reason}. Do not repeat the action.") from exc
+
+
+class _InvalidTap(PreflightError):
+    """The agent can correct this target before dispatch."""
+
+
+class _ForegroundPending(PreflightError):
+    """The app may still be launching."""
+
+
+async def simulator_png(udid: str, directory: Path) -> bytes:
+    with TemporaryDirectory(prefix="ios-screenshot-", dir=directory) as folder:
+        path = Path(folder) / "screen.png"
+        await command(
+            ("xcrun", "simctl", "io", udid, "screenshot", str(path)),
+            label="Capture the iOS test screen",
+            timeout=20,
+        )
+        try:
+            with path.open("rb") as stream:
+                return validated_png(stream.read(MAX_PNG_BYTES + 1))
+        except OSError as exc:
+            raise PreflightError("The iOS test screenshot is unavailable.") from exc
+
+
 class IosScreen(Screen):
-    def __init__(self, computer: IosComputerUse, app_pid: int, directory: Path) -> None:
+    def __init__(
+        self,
+        computer: IosComputerUse,
+        app_pid: int,
+        directory: Path,
+        *,
+        host: IosHost | None = None,
+        log: RunLog | None = None,
+    ) -> None:
         super().__init__()
         self.computer = computer
         self.app_pid = app_pid
         self.directory = directory
+        self.host = host
+        self.log = log
+        self._reconnected = False
+        self.preview_tapped = False
         self._root: dict[str, object] = {}
 
     async def require_target(self) -> None:
+        await self._observe_with_recovery("foreground check", self._check_foreground)
+
+    async def _check_foreground(self) -> None:
         for attempt in range(4):
             try:
                 self._root = await self._read_root()
                 return
-            except PreflightError:
+            except _ForegroundPending:
                 if attempt == 3:
                     raise
                 await asyncio.sleep(0.5)
@@ -116,6 +204,7 @@ class IosScreen(Screen):
             read=True,
             timeout=20,
             max_output=8 * 1024 * 1024,
+            redact=lambda _: "[REDACTED]",
         )
         try:
             hierarchy: object = json.loads(output)
@@ -131,32 +220,47 @@ class IosScreen(Screen):
                     if _bounds(root.get("frame")) is None:
                         raise PreflightError("The iOS test screen has invalid bounds.")
                     return root
-        raise PreflightError("The configured iOS QA app is no longer in the foreground.")
+        raise _ForegroundPending("The configured iOS QA app is no longer in the foreground.")
 
     async def capture(self) -> bytes:
-        with TemporaryDirectory(prefix="ios-screenshot-", dir=self.directory) as directory:
-            path = Path(directory) / "screen.png"
-            await command(
-                ("xcrun", "simctl", "io", self.computer.simulator_id, "screenshot", str(path)),
-                label="Capture the iOS test screen",
-                timeout=20,
-            )
-            try:
-                return path.read_bytes()
-            except OSError as exc:
-                raise PreflightError("The iOS test screenshot is unavailable.") from exc
+        return await simulator_png(self.computer.simulator_id, self.directory)
+
+    async def capture_png(self) -> bytes:
+        await self.require_target()
+        return await self._observe_with_recovery("screenshot", self.capture)
+
+    async def _observe_with_recovery[T](
+        self,
+        operation: Literal["foreground check", "screenshot"],
+        observe: Callable[[], Awaitable[T]],
+    ) -> T:
+        try:
+            return await observe()
+        except (CommandTimeout, CommandFailed) as exc:
+            failure = "timed out" if isinstance(exc, CommandTimeout) else "failed"
+            reason = f"iOS {operation} {failure}"
+            if self._reconnected:
+                raise ScreenUnavailable(f"{reason} after reconnect.") from exc
+            self._reconnected = True
+            self.image_size = None
+            if self.log:
+                self.log.append(f"{reason}. Probe the owned simulator.\n")
+        try:
+            await reconnect_screen(self.computer.simulator_id, self.host)
+        except ScreenUnavailable:
+            raise
+        except PreflightError as probe:
+            raise PreflightError(f"{reason}. {probe}") from probe
+        try:
+            if operation == "screenshot":
+                await self._check_foreground()
+            return await observe()
+        except (CommandTimeout, CommandFailed) as exc:
+            raise ScreenUnavailable(f"{reason}. Reconnected but still cannot observe.") from exc
 
     async def apply(self, action: UiAction) -> None:
         del action
         raise PreflightError("Use the iOS computer-use skill for simulator actions.")
-
-    async def preview_start(self) -> bytes | None:
-        try:
-            return await self.screenshot()
-        except PreflightError:
-            # A cold automation session can time out before the agent gets its turn.
-            # Every subsequent observation and input still checks the foreground PID.
-            return None
 
     def preview_tool(self, documents: Path) -> AutoTestTool:
         # Address the owned simulator directly. Closing a Device Hub window cannot
@@ -164,19 +268,24 @@ class IosScreen(Screen):
         async def interact(arguments: object) -> dict[str, str]:
             try:
                 request = _PreviewAction.model_validate(arguments)
-                if request.action in {"tap", "input"}:
-                    await self.require_target()
-                if request.action == "tap":
-                    await self._tap(request)
-                elif request.action == "input" and request.text:
-                    await self._preview_input(documents, request.text)
-                await asyncio.sleep(1 if request.action == "wait" else 0.35)
-                image = await self.screenshot()
-            except (ValidationError, PreflightError, OSError):
-                return {
-                    "type": "inputText",
-                    "text": "Action unconfirmed. Observe again. Do not repeat a submission.",
-                }
+            except ValidationError:
+                return {"type": "inputText", "text": "Invalid action. Observe again."}
+            if request.action in {"tap", "input"}:
+                await self.require_target()
+                try:
+                    if request.action == "tap":
+                        await self._tap(request)
+                        self.preview_tapped = True
+                    elif request.text:
+                        await self._preview_input(documents, request.text)
+                except (CommandTimeout, TimeoutError) as exc:
+                    raise PreflightError("iOS input timed out. Do not repeat the action.") from exc
+                except CommandFailed as exc:
+                    raise PreflightError("iOS input failed. Do not repeat the action.") from exc
+                except _InvalidTap:
+                    return {"type": "inputText", "text": "Invalid tap target. Observe again."}
+            await asyncio.sleep(1 if request.action == "wait" else 0.35)
+            image = await self.screenshot()
             self.actions += 1
             return {
                 "type": "inputImage",
@@ -197,8 +306,15 @@ class IosScreen(Screen):
             await self.setup_step(TargetSetup(action="click", selector=request.label), "")
             return
         frame = _bounds(self._root.get("frame"))
-        if not frame or request.x is None or request.y is None or not self.image_size:
-            raise PreflightError("Observe the app and tap within the current screenshot.")
+        if (
+            not frame
+            or request.x is None
+            or request.y is None
+            or not self.image_size
+            or not 0 <= request.x < self.image_size[0]
+            or not 0 <= request.y < self.image_size[1]
+        ):
+            raise _InvalidTap("Observe the app and tap within the current screenshot.")
         x, y = self.point(request.x, request.y, (int(frame[2]), int(frame[3])))
         await command(
             (
@@ -231,7 +347,7 @@ class IosScreen(Screen):
                     # The next screenshot is the evidence. Some native controls expose
                     # placeholders instead of their value in the accessibility tree.
                     return
-            raise PreflightError("The focused input did not confirm the test value.")
+            raise TimeoutError("The focused input did not confirm the test value.")
         finally:
             inbox.unlink(missing_ok=True)
 
@@ -261,7 +377,7 @@ class IosScreen(Screen):
                     if isinstance(child, dict)
                 )
         if len(matches) > 1:
-            raise PreflightError("The iOS assertion selector matches more than one element.")
+            raise _InvalidTap("The iOS assertion selector matches more than one element.")
         return matches[0] if matches else None
 
     async def setup_step(self, step: TargetSetup, value: str) -> None:

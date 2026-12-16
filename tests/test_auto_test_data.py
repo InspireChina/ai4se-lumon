@@ -279,7 +279,8 @@ def test_lookup_requires_tool_reference_and_reuses_receipt(tmp_path: Path, confi
     assert call and "read_only_ui" not in json.loads(call.args[0])
     assert "business relationships" in call.kwargs["instructions"]
     assert "Check scoped records when authorized" in call.kwargs["instructions"]
-    assert "dedicated owned test data" in call.kwargs["instructions"]
+    assert "Query read-only" in call.kwargs["instructions"]
+    assert "For writes" not in call.kwargs["instructions"]
 
 
 @pytest.mark.parametrize("outcome", ["mismatch", "cancel", "build"])
@@ -1032,6 +1033,22 @@ def test_story_planning_uses_only_active_platform_and_reuses_evidence(
     fixed = first.kwargs["instructions"] + prompt.partition("Current qa_action tools")[0]
     assert tool.name == "qa_action" and len(fixed) < 3300
     assert "Respect current criteria and exclusions" in fixed
+    assert fixed.count("In QA/DEV") == 1
+    for rule in (
+        "mandatory onboarding",
+        "preference changes",
+        "No production",
+        "Jira writes",
+        "real external sends",
+        "explicit authorization",
+        "read-only",
+        "never replay",
+        "test-owned local dependencies",
+        "verify and resume",
+        "no rollback",
+    ):
+        assert rule in fixed
+    assert "Restore and verify" not in fixed
     assert "Defer mock_api and ios_screen to review" in fixed
     assert "Do not add scenarios" in correction.args[0]
     assert "Expired original evidence" in prompt
@@ -1043,6 +1060,7 @@ def test_story_planning_uses_only_active_platform_and_reuses_evidence(
     fields = schema["$defs"]["Case"]["properties"]
     assert fields["primary_platform"]["enum"] == [platform]
     assert ("checks" in fields) == (platform == "web")
+    assert ("ios_preserve_data" in fields) == (platform == "ios")
     assert ("ScreenData" in schema["$defs"]) == (platform == "ios")
     assert ("MockData" in schema["$defs"]) == (platform == "web")
     assert {name for name in fields if name.endswith("_login_account")} == {
@@ -1158,6 +1176,7 @@ def test_review_extends_same_story_without_replaying_initial_cases(
             assert "FixtureData" in str(schema) and '"create"' in json.dumps(schema)
             assert "read_only" not in str(schema)
             return json.dumps({"case": extra.model_dump()})
+        assert "Verify uncertain writes, never replay" in str(kwargs["instructions"])
         actions.append(prompt)
         return '{"status":"performed"}'
 
@@ -1173,7 +1192,6 @@ def test_review_extends_same_story_without_replaying_initial_cases(
     reference = "731" if source == _FIXTURE else "123"
     assert "survey/123" in actions[0] and f"existing entry {reference}" in actions[1]
     assert "Read-only" not in actions[1]
-    assert "Verify uncertain submissions" in actions[1]
     assert [(r.case_id, r.status) for r in run.results] == [
         ("TC-001", "review"),
         ("TC-002", "failed" if source == _FIXTURE else "review"),
@@ -1327,7 +1345,7 @@ def test_blocked_login_can_add_independent_ios_preview_without_clearing_blocker(
     assert "Do not substitute mocks" in recovery and "read_only_ui" not in recovery
     assert "one separate mock per" in review and '"targets":[["ios","App"]]' in review
     assert "ios_screen without login" in follow_up and '"AC-1":"Expired"' in follow_up
-    assert "Skip it if already observed" in final and '"simulated":true' in final
+    assert "missing UI outcome on the same target" in final and '"simulated":true' in final
 
 
 @pytest.mark.parametrize(

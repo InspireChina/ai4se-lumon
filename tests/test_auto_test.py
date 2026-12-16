@@ -877,13 +877,13 @@ def test_web_and_ios_mesh_builds_and_records_the_selected_custom_app(
             if not screenshot_ok:
                 raise PreflightError("Simulator screenshot failed.")
             Path(arguments[-1]).write_bytes(_PNG)
+        elif action == "launch":
+            assert arguments[3:5] == ("--terminate-running-process", udid)
         else:
             assert arguments[3] == udid
         if action == "install":
             app = Path(arguments[-1])
             assert app.is_dir() and str(app).endswith(app_path) and not app.is_relative_to(remote)
-        if action == "terminate":
-            raise PreflightError("The app is not running.")
         if action == "launch":
             assert arguments[-1] == "com.example.fixture"
             return b"com.example.fixture: 123\n"
@@ -935,7 +935,8 @@ def test_web_and_ios_mesh_builds_and_records_the_selected_custom_app(
                 )
                 events.append("Web step")
                 return '{"status":"performed"}'
-            assert workspace == root and tool is None and secret not in prompt
+            assert workspace == root and tool and tool.name == "ios_device"
+            assert secret not in prompt
             assert "only the current step" not in str(options["instructions"])
             context = json.loads(prompt)
             assert context["simulator"] == "Lumon Auto Test"
@@ -957,6 +958,7 @@ def test_web_and_ios_mesh_builds_and_records_the_selected_custom_app(
         )
 
     monkeypatch.setattr("lumon.auto_test.runtime.command", run_tool)
+    monkeypatch.setattr("lumon.auto_test.ios_computer.command", run_tool)
     monkeypatch.setattr(
         "lumon.auto_test.runtime.simulator_host",
         AsyncMock(return_value=(IosHost.SIMULATOR, Path("/test/Simulator.app"))),
@@ -1005,7 +1007,6 @@ def test_web_and_ios_mesh_builds_and_records_the_selected_custom_app(
         "bootstatus",
         "install",
         *web_execution,
-        "terminate",
         *ios_execution,
     ]
     assert events == [*expected_events, "shutdown", "delete"]
@@ -1100,8 +1101,8 @@ def test_ios_case_explores_the_scenario_and_reports_observed_results(
             assert options["timeout"] is None
             assert "startup_stalled" in str(options["instructions"])
             assert "read_only" not in context
-            assert "Handle incidental dialogs" in str(options["instructions"])
-            assert "Restore and verify" in str(options["instructions"])
+            assert "Restore and verify" not in str(options["instructions"])
+            assert "Lumon tools for restart or links" in str(options["instructions"])
             assert secret not in str(context["test_data"])
             prompts.append(context)
             return json.dumps(
@@ -5795,7 +5796,7 @@ def test_web_cases_use_the_planner_account_choice_in_each_fresh_session(
     assert "fixture.viewer" in prompt and "fixture-2" not in prompt
     approver, viewer_call, guest = step_turn.await_args_list
     assert "Read-only. Do not change business data." not in viewer_call.args[0]
-    assert "Handle incidental dialogs" in viewer_call.kwargs["instructions"]
+    assert "Check dialogs and inputs" in viewer_call.kwargs["instructions"]
     for call, preferred in ((approver, "QA-1-1-1"), (viewer_call, "QA-1-1-2")):
         context = json.loads(call.args[0].split("\nQA login context (JSON)\n")[1])
         assert context["preferred_login_profile"] == preferred
@@ -6193,7 +6194,7 @@ def test_android_case_requires_live_evidence_and_withholds_password_visuals(
     ) -> str:
         assert "android_scenario" in prompt and "ios_scenario" not in prompt
         assert "read_only" not in json.loads(prompt)
-        assert "Handle incidental dialogs" in str(kwargs["instructions"])
+        assert "Stay in the target Android app" in str(kwargs["instructions"])
         assert kwargs["screenshot"] == _PNG and tool.name == "test_screen"
         if observed:
             image = await tool.handle({"action": {"type": "screenshot"}})

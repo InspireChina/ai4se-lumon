@@ -23,13 +23,11 @@ from lumon.auto_test.model import PortalData, Record
 from lumon.auto_test.runtime import TestRuntime
 from lumon.errors import PreflightError
 
-_RULES = """Use test_screen only on this QA platform. Check role, eligibility, state and time.
-Find mode is read-only. For observational cases verify access through the configured
-QA account's business relationships. For writes require dedicated, owned test data.
-In create mode add one reversible synthetic row with the exact tag
-only if row removal exists. Look up the tag after an uncertain write. Never resubmit,
-notify, publish, edit or delete. Leave the tagged row visible. Return only a standalone
-visible reference from that row (or the found record), or null if uncertain."""
+_RULES = """Use test_screen on this QA portal. Check eligibility, state and time.
+Find is read-only. Verify access through the QA account's business relationships.
+Create only one removable synthetic row with the exact tag. On uncertainty find the tag.
+Never resubmit, notify, publish, edit or delete. Leave the row visible.
+Return its standalone visible ID or null if uncertain."""
 _REMOVE = re.compile(r"^(?:delete|remove|刪除|删除|移除)$", re.I)
 
 

@@ -68,19 +68,15 @@ async def lookup_reference(
         },
         ensure_ascii=False,
     )
-    rules = """Query read-only within the configured QA scope. Verify the selected role,
-eligibility, state and dates. Follow business relationships from the
-authorized test account to the record and its history. These can prove access without a
-dedicated QA registry or ownership column. Respect any explicit project restrictions.
-Schema discovery alone cannot prove access. Check scoped records when authorized.
-For writes require dedicated owned test data, safe cleanup and no external side effects.
-Prove absence explicitly. Return the verified ID or null with a brief reason in the issue
-language. Never guess, echo IDs or expose private fields."""
+    rules = """Query read-only in the selected QA scope. Check scoped records when authorized.
+Verify role, eligibility, dates, state and history through business relationships.
+Respect project restrictions. Schema alone cannot prove access. Prove absence explicitly.
+Return a verified ID or null with a brief reason. Never guess or expose private fields."""
     if option.server:
         rules += "\nUse only the selected MCP server for this lookup."
     else:
         rules += (
-            "\nUse the enabled Capability CLI via native shell. Verify QA scope. "
+            "\nUse the enabled Capability CLI via native shell. "
             "The successful query must print the ID alone on a line."
         )
     servers = (option.server,) if option.server else ()

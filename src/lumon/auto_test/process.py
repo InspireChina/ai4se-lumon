@@ -22,6 +22,10 @@ _DIAGNOSTIC = re.compile(
 )
 
 
+class CommandTimeout(PreflightError):
+    """The child was stopped without a confirmed result."""
+
+
 class CommandFailed(PreflightError):
     """A completed command with a nonzero exit, distinct from cancellation or timeout."""
 
@@ -233,7 +237,7 @@ async def command(
             )
             code = await process.wait()
     except TimeoutError as exc:
-        raise PreflightError(output.detail(f"{label} timed out")) from exc
+        raise CommandTimeout(output.detail(f"{label} timed out")) from exc
     except PreflightError as exc:
         raise PreflightError(f"{label}: {exc}") from exc
     if code != 0:

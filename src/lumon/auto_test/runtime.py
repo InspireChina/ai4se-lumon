@@ -46,10 +46,12 @@ from lumon.auto_test.config import (
     WebTarget,
 )
 from lumon.auto_test.diagnostics import RunLog, TestRedactor
-from lumon.auto_test.drivers import MAX_PNG_BYTES, Screen, WebScreen, origin, validated_png
-from lumon.auto_test.ios_computer import IosScreen, prepare_ios_computer_use
+from lumon.auto_test.drivers import Screen, WebScreen, origin
+from lumon.auto_test.ios_computer import IosScreen, prepare_ios_computer_use, simulator_png
 from lumon.auto_test.ios_host import IosHost, simulator_host
 from lumon.auto_test.ios_preview import IosPreview
+from lumon.auto_test.ios_recovery import SIMULATOR_NAME as SIMULATOR_NAME
+from lumon.auto_test.ios_recovery import ScreenUnavailable, restart_preview_device
 from lumon.auto_test.isolation import local_chromium
 from lumon.auto_test.model import PlatformTarget
 from lumon.auto_test.platforms import (
@@ -84,7 +86,6 @@ from lumon.auto_test.web_mock import WebMock
 from lumon.auto_test.web_startup import check_startup_url, prepare_startup, wait_for_web
 from lumon.errors import PreflightError
 
-SIMULATOR_NAME = "Lumon Auto Test"
 _WEB_STARTUP_TIMEOUT = 120
 
 
@@ -117,7 +118,7 @@ class IosBuild:
     automatic_runtime: str | None = None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class IosRecording:
     build: IosBuild
     path: Path
@@ -127,23 +128,26 @@ class IosRecording:
     host: IosHost = IosHost.SIMULATOR
     login: PlatformLogin | None = field(default=None, repr=False)
     preview_documents: Path | None = None
+    preview: tuple[IosScreen, bytes] | None = field(default=None, repr=False)
+    log: RunLog | None = field(default=None, repr=False)
+    other_account_used: bool = False
+    link_origins: tuple[str, ...] = ()
+    preserved: bool = False
     login_started: asyncio.Event = field(default_factory=asyncio.Event, compare=False, repr=False)
 
     async def scoped_screen(self) -> IosScreen:
         if self.app_pid is None:
             raise PreflightError("The simulator did not return the iOS test app process.")
         computer = await prepare_ios_computer_use(self.build.udid)
-        return IosScreen(computer, self.app_pid, self.path.parent)
+        return IosScreen(computer, self.app_pid, self.path.parent, host=self.host, log=self.log)
 
     async def capture_png(self) -> bytes:
-        with TemporaryDirectory(prefix="lumon-ios-screen-", dir=self.path.parent) as directory:
-            image = Path(directory) / "screen.png"
-            await command(
-                ("xcrun", "simctl", "io", self.build.udid, "screenshot", str(image)),
-                label="Capture the Auto Test simulator",
-            )
-            with image.open("rb") as stream:
-                return validated_png(stream.read(MAX_PNG_BYTES + 1))
+        return await simulator_png(self.build.udid, self.path.parent)
+
+    async def relaunch(self) -> None:
+        self.app_pid = await _launch_ios(self.build, self.log)
+        screen = await self.scoped_screen()
+        await screen.require_target()
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,7 +190,8 @@ class TestRuntime:
         self._browser: Browser | None = None
         self.android_builds: dict[str | None, AndroidBuild] = {}
         self.ios_builds: dict[str | None, IosBuild] = {}
-        self._started_ios: set[str] = set()
+        # Missing means newly installed. None means used but unsafe to resume.
+        self._previous_ios: dict[str, tuple[IosBuild, str | None] | None] = {}
         self._ios_choices: dict[
             str | None, tuple[str, PlatformEnvironment | None, IosChoice | None, str]
         ] = {}
@@ -681,6 +686,7 @@ class TestRuntime:
         target_name: str | None = None,
         login_account: str | None = None,
         mock: WebMock | IosPreview | None = None,
+        ios_preserve_data: bool = False,
     ) -> AsyncGenerator[Recording | IosRecording | AndroidRecording]:
         if platform == "web":
             if isinstance(mock, IosPreview):
@@ -708,51 +714,70 @@ class TestRuntime:
             async with android_recording(android, path, login) as session:
                 yield session
         else:
-            build = self.ios_builds.get(target_name)
-            if build is None:
-                raise PreflightError("The selected iOS build is unavailable.")
-            reinstall = build.udid in self._started_ios
-            self._started_ios.add(build.udid)
-            if isinstance(mock, IosPreview):
-                isolated = replace(build, app=await mock.copy_app(build.app))
-                async with _ios_recording(
-                    isolated, path, reinstall=True, log=self.log
-                ) as recording:
-                    container = await command(
-                        (
-                            "xcrun",
-                            "simctl",
-                            "get_app_container",
-                            build.udid,
-                            build.bundle_id,
-                            "data",
-                        ),
-                        label="Find the isolated simulator app",
-                        read=True,
-                    )
-                    documents = Path(container.decode().strip()) / "Documents"
-                    if (
-                        not documents.is_absolute()
-                        or documents.is_symlink()
-                        or not documents.is_dir()
-                    ):
-                        raise PreflightError("No isolated simulator documents directory.")
-                    yield replace(recording, preview_documents=documents)
-                    mock.verify(documents)
-                return
-            login = platform_login(
-                self.settings, platform, build.login_selection, build.setup, login_account
-            )
+            async with self._record_ios(
+                path, target_name, login_account, mock, preserve=ios_preserve_data
+            ) as ios:
+                yield ios
+
+    @asynccontextmanager
+    async def _record_ios(
+        self,
+        path: Path,
+        target: str | None,
+        account: str | None,
+        mock: WebMock | IosPreview | None,
+        *,
+        preserve: bool,
+    ) -> AsyncGenerator[IosRecording]:
+        build = self.ios_builds.get(target)
+        if build is None:
+            raise PreflightError("The selected iOS build is unavailable.")
+        reinstall = build.udid in self._previous_ios and not preserve
+        previous = self._previous_ios.get(build.udid)
+        if preserve and (mock or previous != (build, account)):
+            raise PreflightError("No matching real iOS session to preserve for this account.")
+        self._previous_ios[build.udid] = None
+        if isinstance(mock, IosPreview):
+            isolated = replace(build, app=await mock.copy_app(build.app))
             async with _ios_recording(
-                build,
-                path,
-                reinstall=reinstall,
-                log=self.log,
-                setup=login.setup,
-                credentials=login.credentials,
-                record_visuals=not login.has_password,
+                isolated, path, reinstall=True, log=self.log, preview=True
             ) as recording:
-                yield replace(recording, login=login)
+                documents = await _preview_documents(build)
+                recording.preview_documents = documents
+                yield recording
+                if not recording.preview or not recording.preview[0].preview_tapped:
+                    raise PreflightError("No tap confirmed at the Open test record launcher.")
+                mock.verify(documents)
+            return
+        login = platform_login(self.settings, "ios", build.login_selection, build.setup, account)
+        async with _ios_recording(
+            build,
+            path,
+            reinstall=reinstall,
+            log=self.log,
+            setup=() if preserve else login.setup,
+            credentials=login.credentials,
+            record_visuals=not login.has_password,
+        ) as recording:
+            kind = self.selected_environments((("ios", target),))[0].kind
+            recording.link_origins = self.settings.qa_environments.get(kind, ()) if kind else ()
+            recording.login = login
+            recording.preserved = preserve
+            yield recording
+        if not recording.other_account_used:
+            self._previous_ios[build.udid] = (build, account)
+
+
+async def _preview_documents(build: IosBuild) -> Path:
+    container = await command(
+        ("xcrun", "simctl", "get_app_container", build.udid, build.bundle_id, "data"),
+        label="Find the isolated simulator app",
+        read=True,
+    )
+    documents = Path(container.decode().strip()) / "Documents"
+    if not documents.is_absolute() or documents.is_symlink() or not documents.is_dir():
+        raise PreflightError("No isolated simulator documents directory.")
+    return documents
 
 
 async def _verify_backend(
@@ -826,15 +851,8 @@ async def _ios_recording(
     setup: tuple[TargetSetup, ...] = (),
     credentials: Mapping[str, str] | None = None,
     record_visuals: bool = True,
+    preview: bool = False,
 ) -> AsyncGenerator[IosRecording]:
-    try:
-        await command(
-            ("xcrun", "simctl", "terminate", build.udid, build.bundle_id),
-            label="Stop the prior iOS test app",
-        )
-    except PreflightError:
-        # simctl exits with an error when the app is not running.
-        pass
     if reinstall:
         await command(
             ("xcrun", "simctl", "uninstall", build.udid, build.bundle_id),
@@ -842,31 +860,64 @@ async def _ios_recording(
             log=log,
         )
         await _install_ios(build, log)
-    launch = await command(
-        ("xcrun", "simctl", "launch", build.udid, build.bundle_id),
-        label="Launch the iOS test app",
-        read=True,
-        log=log,
-    )
-    match = re.fullmatch(rf"{re.escape(build.bundle_id)}: ([1-9][0-9]*)", launch.decode().strip())
-    app_pid = int(match[1]) if match else None
+    app_pid = await _launch_ios(build, log)
     host, app = await simulator_host()
     await command(
         host.open_command(app, build.udid),
         label="Open the Auto Test simulator window",
         log=log,
     )
-    if setup:
-        login = await IosRecording(build, path, time.monotonic(), app_pid).scoped_screen()
+    recording = IosRecording(build, path, time.monotonic(), app_pid, host=host, log=log)
+    if preview:
+        await _start_preview(recording, app)
+    elif setup:
+        login = await recording.scoped_screen()
         await login.setup(setup, credentials=credentials)
     # simctl captures raw frames, which can include a password reveal or key preview.
+    recording.visual_evidence = record_visuals
     if not record_visuals:
         if log is not None:
             log.append("iOS continuous recording disabled for password entry.\n")
-        yield IosRecording(build, path, time.monotonic(), app_pid, visual_evidence=False, host=host)
+        recording.started = time.monotonic()
+        yield recording
         return
     async with _ios_video(build, path, log):
-        yield IosRecording(build, path, time.monotonic(), app_pid, host=host)
+        recording.started = time.monotonic()
+        yield recording
+
+
+async def _launch_ios(build: IosBuild, log: RunLog | None) -> int:
+    # One command handles both a stopped app and a running app without clearing its container.
+    launch = await command(
+        ("xcrun", "simctl", "launch", "--terminate-running-process", build.udid, build.bundle_id),
+        label="Launch the iOS test app",
+        read=True,
+        log=log,
+    )
+    match = re.fullmatch(rf"{re.escape(build.bundle_id)}: ([1-9][0-9]*)", launch.decode().strip())
+    if not match:
+        raise PreflightError("The simulator did not confirm the iOS test app PID.")
+    return int(match[1])
+
+
+async def _start_preview(recording: IosRecording, app: Path) -> None:
+    screen = await recording.scoped_screen()
+    try:
+        image = await screen.screenshot()
+    except ScreenUnavailable as exc:
+        if recording.log:
+            recording.log.append(f"{exc} Restart the offline simulator once.\n")
+        build = recording.build
+        await restart_preview_device(build.udid, recording.log)
+        recording.app_pid = await _launch_ios(build, recording.log)
+        await command(
+            recording.host.open_command(app, build.udid),
+            label="Reopen the preview simulator",
+            timeout=10,
+        )
+        screen = await recording.scoped_screen()
+        image = await screen.screenshot()
+    recording.preview = screen, image
 
 
 @asynccontextmanager

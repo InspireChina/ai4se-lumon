@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
-from typing import Literal
+from typing import Literal, TypedDict
 from uuid import UUID, uuid4
 
 import httpx
@@ -51,8 +51,10 @@ from lumon.auto_test.diagnostics import (
     report_text,
 )
 from lumon.auto_test.drivers import browser_tool
-from lumon.auto_test.ios_host import IosHost, simulator_host
+from lumon.auto_test.ios_computer import approved_link, open_qa_link
+from lumon.auto_test.ios_host import IosHost
 from lumon.auto_test.ios_preview import IosPreview
+from lumon.auto_test.ios_recovery import reconnect_screen
 from lumon.auto_test.jira import (
     JiraError,
     JiraIssue,
@@ -95,7 +97,6 @@ from lumon.auto_test.platforms import (
 from lumon.auto_test.preflight import inspect_preflight
 from lumon.auto_test.preparation import DataSession, PreparedCase, RejectedData
 from lumon.auto_test.probes import backend_probes
-from lumon.auto_test.process import command
 from lumon.auto_test.runtime import (
     SIMULATOR_NAME,
     IosRecording,
@@ -121,31 +122,25 @@ _DRIVER_ERRORS = (
     ValueError,
     OSError,
 )
-_UI_RULES = """Handle incidental dialogs within QA scope. Restore and verify temporary
-changes even on failure. Verify uncertain submissions without repeating them."""
+_STEP_RULES = "Use test_screen for this Web step and role. Check dialogs and inputs."
 
-_STEP_RULES = f"""Use test_screen for the current Web step and role. Check the screen and inputs.
-{_UI_RULES}"""
-
-_MOBILE_RULES = """Verify inputs. Report what you saw in this scenario.
-Recheck mismatches on screen. Use failed for confirmed defects and review if unsure."""
+_MOBILE_RULES = """Verify inputs and recheck mismatches. Report observations.
+Use failed for confirmed defects and review if unsure."""
 
 _APP_RULES = f"""{_MOBILE_RULES}
-{_UI_RULES}
-If stuck at launch, verify the device, app and connection. Report startup_stalled only if
-repeated checks show loading stuck before any interaction, login or write. Describe checks.
-Use review for later stalls. Only Lumon can restart the app."""
+Check device, app and connection. Use startup_stalled only for repeated loading before
+any interaction, login or write. Describe checks. Report later stalls as review."""
 
 _IOS_RULES = f"""{_APP_RULES}
-Use Computer Use only in the specified QA app on {SIMULATOR_NAME}. If disconnected,
-reconnect to the same device and inspect its state without replaying actions."""
+Use Computer Use only in the specified QA app on {SIMULATOR_NAME}.
+After reconnecting, inspect the same device. Use only Lumon tools for restart or links."""
 
 _PREVIEW_RULES = f"""{_MOBILE_RULES}
 Isolated UI only. Never sign in. Use test_screen and 'Open test record' to open or reopen.
 Check return to this launcher. Report unverified behavior."""
 
 _ANDROID_RULES = f"""{_APP_RULES}
-Stay in the target Android app. Use test_screen for a fresh observation before deciding."""
+Stay in the target Android app. Leave restarts to Lumon. Observe with test_screen."""
 
 _WRONG_DATA = "Use wrong_data only with separate evidence of an invalid record before any write."
 
@@ -159,9 +154,10 @@ class _WrongData(PreflightError):
     """The selected record did not meet an independently observed prerequisite."""
 
 
-class _IosLoginRequest(Record):
+class _IosDeviceRequest(Record):
     account_id: LoginAccountRef | None = None
-    field: Literal["username", "password", "reconnect"]
+    field: Literal["username", "password", "reconnect", "open_url", "relaunch"]
+    url: str | None = Field(default=None, min_length=1, max_length=2048, repr=False)
 
 
 class _MobileOutcome(Record):
@@ -977,6 +973,7 @@ def _ui_verdict(
 def _should_restart(prepared: PreparedCase, current: tuple[Observation, ...]) -> bool:
     return (
         not prepared.simulated
+        and not prepared.case.ios_preserve_data
         and len(prepared.case.targets()) == 1
         and len(current) == 1
         and current[0].platform in ("ios", "android")
@@ -1082,6 +1079,11 @@ async def _test_case(
     )
 
 
+class _RecordingOptions(TypedDict, total=False):
+    mock: WebMock | IosPreview
+    ios_preserve_data: bool
+
+
 @dataclass(slots=True)
 class _AttemptFiles:
     case_id: str
@@ -1095,9 +1097,18 @@ class _AttemptFiles:
 
     @asynccontextmanager
     async def record(
-        self, runtime: TestRuntime, target: PlatformTarget, login_account: str | None
+        self,
+        runtime: TestRuntime,
+        target: PlatformTarget,
+        login_account: str | None,
+        *,
+        preserve: bool = False,
     ) -> AsyncGenerator[Recording | IosRecording | AndroidRecording]:
-        options = {"mock": self.mock} if self.mock else {}
+        options: _RecordingOptions = {}
+        if self.mock:
+            options["mock"] = self.mock
+        if preserve:
+            options["ios_preserve_data"] = True
         async with runtime.record(
             target[0],
             self.paths[target],
@@ -1172,7 +1183,8 @@ async def _attempt(
             account = (
                 case.android_login_account if target[0] == "android" else case.ios_login_account
             )
-            async with files.record(runtime, target, account) as recording:
+            preserve = target[0] == "ios" and case.ios_preserve_data
+            async with files.record(runtime, target, account, preserve=preserve) as recording:
                 assert isinstance(recording, (IosRecording, AndroidRecording))
                 try:
                     observation = await _explore_mobile(
@@ -1283,13 +1295,10 @@ async def _explore_mobile(
     recovery: ComputerUseRecovery | None = None
     if isinstance(recording, IosRecording) and recording.preview_documents:
         platform = "ios"
-        screen = await recording.scoped_screen()
-        screenshot = await screen.preview_start()
-        initial = (
-            f"Screenshot size in pixels: {screen.image_size}."
-            if screenshot
-            else "Initial image unavailable. Wait and observe the same app before any input."
-        )
+        if not recording.preview:
+            raise PreflightError("No initial iOS preview screen.")
+        screen, screenshot = recording.preview
+        initial = f"Screenshot size in pixels: {screen.image_size}."
         reply = await codex.turn(
             prompt,
             screen.preview_tool(recording.preview_documents),
@@ -1322,21 +1331,23 @@ async def _explore_mobile(
         confirmed = recording.observations > 0
     else:
         platform = "ios"
-        login_tool = ios_device_tool(recording)
+        recovery = ComputerUseRecovery(partial(_recover_ios_window, recording), runtime.log)
+        device_tool = ios_device_tool(
+            recording, recovery, runtime.redactor, test_data=case.test_data
+        )
         instructions = (
             f"Use {recording.host.value} ({recording.host.names[0]}). "
             f"The worker device ID is {recording.build.udid}. {_IOS_RULES}"
         )
-        if login_tool and recording.app_pid and recording.host is IosHost.DEVICE_HUB:
+        if device_tool and recording.app_pid and recording.host is IosHost.DEVICE_HUB:
             instructions += " Use reconnect if Device Hub loses this window."
         async with codex.session(
             computer_use=recording.host, workspace=runtime.sources.workspace
         ) as session:
-            recovery = ComputerUseRecovery(partial(_recover_ios_window, recording), runtime.log)
             session.recovery = recovery
             reply = await session.turn(
                 prompt,
-                login_tool,
+                device_tool,
                 _MobileOutcome.model_json_schema(),
                 instructions=instructions,
                 timeout=None,
@@ -1390,37 +1401,76 @@ async def _explore_mobile(
 def _before_input(recording: IosRecording | AndroidRecording) -> bool:
     if isinstance(recording, AndroidRecording):
         return not recording.interacted
-    return not recording.login_started.is_set() and not (recording.login and recording.login.setup)
-
-
-async def _open_ios_window(recording: IosRecording) -> None:
-    host, app = await simulator_host()
-    if host is not recording.host:
-        raise PreflightError("The simulator host changed during this case.")
-    await command(host.open_command(app, recording.build.udid), label=f"Reconnect {host.names[0]}")
+    return (
+        not recording.preserved
+        and not recording.login_started.is_set()
+        and not (recording.login and recording.login.setup)
+    )
 
 
 async def _recover_ios_window(recording: IosRecording) -> None:
+    await reconnect_screen(recording.build.udid, recording.host)
     screen = await recording.scoped_screen()
-    await _open_ios_window(recording)
-    # Verify the original app PID on the worker's device without persisting a frame.
     await screen.require_target()
 
 
-def ios_device_tool(recording: IosRecording) -> AutoTestTool | None:
+async def _ios_device_action(
+    recording: IosRecording, request: _IosDeviceRequest, redact: Redact
+) -> None:
+    if not recording.app_pid or request.account_id is not None:
+        raise PreflightError("Use a running iOS test app without an account argument.")
+    if request.field == "reconnect":
+        await _recover_ios_window(recording)
+        return
+    screen = await recording.scoped_screen()
+    await screen.require_target()
+    recording.login_started.set()  # A subsequent stall must never replay this scenario.
+    if request.field == "relaunch":
+        await recording.relaunch()
+    else:
+        await open_qa_link(recording.build.udid, request.url or "", recording.link_origins, redact)
+        # Let the URL handler take focus before rejecting a browser fallback.
+        await asyncio.sleep(0.5)
+        await screen.require_target()
+
+
+def ios_device_tool(
+    recording: IosRecording,
+    recovery: ComputerUseRecovery | None = None,
+    redact: Redact | None = None,
+    *,
+    test_data: str = "",
+) -> AutoTestTool | None:
+    if recording.preview_documents or recording.preview:
+        return None
     login = recording.login
     accounts = dict(login.accounts) if login else {}
-    if not accounts and (not recording.app_pid or recording.host is not IosHost.DEVICE_HUB):
+    if not accounts and not recording.app_pid:
         return None
 
-    async def fill(arguments: object) -> dict[str, str]:
-        request = _IosLoginRequest.model_validate(arguments)
-        if request.field == "reconnect":
-            if recording.host is not IosHost.DEVICE_HUB or not recording.app_pid:
-                raise PreflightError("Reconnect requires an active Device Hub.")
+    clean = redact or TestRedactor()
+    description = "With null account_id, reconnect or relaunch with local data."
+    if accounts:
+        description += (
+            " Focus the matching login field first. Use username for email. "
+            "Fill passwords only in masked fields. Verify input."
+        )
+    if recording.link_origins:
+        description += " Use open_url for credential-free HTTPS links on listed origins."
+        if approved_link(test_data, recording.link_origins, clean):
+            description += " Set url to 'test_data' for the case link including its hidden query."
 
-            await _open_ios_window(recording)
-            return {"type": "inputText", "text": "Window requested. Inspect this device again."}
+    async def operate(arguments: object) -> dict[str, str]:
+        request = _IosDeviceRequest.model_validate(arguments)
+        if request.field != "open_url" and request.url is not None:
+            raise PreflightError("Supply a URL only for open_url.")
+        if request.field == "open_url" and request.url == "test_data":
+            request = request.model_copy(update={"url": test_data})
+        if request.field in {"reconnect", "relaunch", "open_url"}:
+            await _ios_device_action(recording, request, clean)
+            if recovery:
+                recovery.needs_screen = True
+            return {"type": "inputText", "text": "Inspect this device with get_app_state."}
         account = accounts.get(request.account_id or "")
         if account is None:
             raise PreflightError("The selected iOS account is unavailable for this environment.")
@@ -1430,6 +1480,8 @@ def ios_device_tool(recording: IosRecording) -> AutoTestTool | None:
             value = account.password.get_secret_value()
         else:
             value = account.username
+        if login and request.account_id != login.reference:
+            recording.other_account_used = True
         recording.login_started.set()
         screen = await recording.scoped_screen()
         await screen.fill_focused_login(value)
@@ -1437,13 +1489,9 @@ def ios_device_tool(recording: IosRecording) -> AutoTestTool | None:
 
     return AutoTestTool(
         name="fill_ios_login" if accounts else "ios_device",
-        description=(
-            "Focus the matching login field in the owned app first. Use username for email. "
-            "Fill passwords only in masked fields. Check the screen afterwards. "
-            "For Device Hub reconnect, use null account_id."
-        ),
-        input_schema=_IosLoginRequest.model_json_schema(),
-        handle=fill,
+        description=description,
+        input_schema=_IosDeviceRequest.model_json_schema(),
+        handle=operate,
         max_calls=8,
     )
 
@@ -1459,12 +1507,17 @@ def _mobile_prompt(
 ) -> tuple[str, str]:
     redact = partial(redact_diagnostic, redact=redactor)
     expected = redact(case.expected)
+    device: dict[str, object]
     if isinstance(recording, AndroidRecording):
         platform, label = "android", "Android"
         device = {"package": recording.build.app.package}
     else:
         platform, label = "ios", "iOS"
         device = {"simulator": SIMULATOR_NAME, "bundle_id": recording.build.bundle_id}
+        if recording.link_origins:
+            device["approved_link_origins"] = list(recording.link_origins)
+        if recording.preserved:
+            device["preserved_app_data"] = True
     context = {
         "case": redact(case.title),
         "attempt": attempt,
@@ -1590,7 +1643,11 @@ async def _save_screenshot(
             stream.write(image)
             stream.close()
             Path(stream.name).replace(path)
-    except (LumonError, *_DRIVER_ERRORS, TimeoutError):
+    except (LumonError, *_DRIVER_ERRORS, TimeoutError) as exc:
+        if isinstance(recording, IosRecording) and recording.log:
+            recording.log.append(
+                f"Optional iOS evidence screenshot unavailable ({type(exc).__name__}).\n"
+            )
         # A missing screenshot does not invalidate recorded checks.
         return None
     return Artifact(
