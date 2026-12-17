@@ -7,7 +7,7 @@ import json
 import os
 import re
 import signal
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import cast
 
@@ -34,9 +34,15 @@ class CodexRpcError(Exception):
 
 
 class CodexRpc:
-    def __init__(self, *, allow_tool_calls: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        allow_tool_calls: bool = False,
+        approve_elicitation: Callable[[Mapping[str, object]], bool] | None = None,
+    ) -> None:
         self.notifications: asyncio.Queue[dict[str, object]] = asyncio.Queue(maxsize=512)
         self._allow_tool_calls = allow_tool_calls
+        self._approve_elicitation = approve_elicitation
         self.process: asyncio.subprocess.Process | None = None
         self._reader: asyncio.Task[None] | None = None
         self._stderr: asyncio.Task[None] | None = None
@@ -135,6 +141,19 @@ class CodexRpc:
     async def _receive_method(self, message: dict[str, object]) -> None:
         tool_call = self._allow_tool_calls and message.get("method") == "item/tool/call"
         if "id" in message and not tool_call:
+            if (
+                self._approve_elicitation is not None
+                and message.get("method") == "mcpServer/elicitation/request"
+            ):
+                params = message.get("params")
+                accepted = isinstance(params, dict) and self._approve_elicitation(
+                    cast(dict[str, object], params)
+                )
+                result: dict[str, object] = (
+                    {"action": "accept", "content": {}} if accepted else {"action": "decline"}
+                )
+                await self.send({"id": message["id"], "result": result})
+                return
             # Full-access operation needs no approvals. Never auto-approve new RPC types.
             await self.send(
                 {

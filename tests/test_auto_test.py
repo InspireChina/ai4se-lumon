@@ -3946,7 +3946,9 @@ def test_codex_session_loads_native_interaction_tools(
         rpc.close.assert_awaited_once_with(kill_tools=True)
         assert len(starts) == (2 if allowed or source == "inherited-filter" else 1)
         assert all(
-            start["sandbox"] == "read-only" and start["approvalPolicy"] == "never"
+            start["sandbox"] == "read-only"
+            and start["approvalPolicy"]
+            == {"granular": {"mcp_elicitations": True, "rules": False, "sandbox_approval": False}}
             for start in starts
         )
         config = cast(dict[str, object], starts[-1]["config"])
@@ -4789,7 +4791,10 @@ def test_public_preflight_and_cli_report_only_credential_presence(
     @asynccontextmanager
     async def chromium() -> AsyncGenerator[Browser]:
         launches.append("chromium")
-        yield cast(Browser, Mock(spec=Browser, version="fixture"))
+        page = Mock(goto=AsyncMock(), bring_to_front=AsyncMock())
+        yield cast(
+            Browser, Mock(spec=Browser, version="fixture", new_page=AsyncMock(return_value=page))
+        )
 
     monkeypatch.setattr("lumon.auto_test.preflight.local_chromium", chromium)
     monkeypatch.setattr("lumon.auto_test.preflight.chromium_host", Mock(return_value=_HOST))

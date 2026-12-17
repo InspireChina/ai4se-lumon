@@ -60,7 +60,8 @@ def test_bundle_is_read_from_the_playwright_executable_and_fails_closed(tmp_path
         with pytest.raises(PreflightError, match="bundle"):
             chromium_host(browser)
     info.write_bytes(plistlib.dumps({"CFBundleIdentifier": _HOST.value}, fmt=plistlib.FMT_BINARY))
-    assert chromium_host(browser) == _HOST
+    expected = ChromiumHost(_HOST.value, str(tmp_path / "Chromium.app"))
+    assert chromium_host(browser) == expected and expected.target == str(tmp_path / "Chromium.app")
     browser.browser_type.executable_path = "/usr/bin/chromium"
     with pytest.raises(PreflightError, match="macOS"):
         chromium_host(browser)
@@ -279,3 +280,139 @@ def test_web_setup_masks_custom_password_variables_and_final_png(tmp_path: Path)
     assert worker.page.locator.return_value in masks and frame.locator.return_value in masks
     assert 'input[type="password"]' in frame.locator.call_args.args[0]
     assert "private-password" not in redactor("received private-password")
+
+
+def test_web_app_path_isolation_elicitation_and_screen_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    app_path = str(tmp_path / "Chromium.app")
+    host = ChromiumHost(_HOST.value, app_path)
+    worker = _BrowserStory(tmp_path)
+    worker.window = WebWindow(worker.page, host, _URL, Redactor())
+    worker.scope.computer_use = host
+    worker.scope.rpc = _rpc(worker.actions)
+
+    async def model(prompt: str, qa: AutoTestTool, *args: object, **kwargs: object) -> str:
+        assert json.dumps(app_path) in prompt
+        with pytest.raises(PreflightError, match="outside"):
+            await qa.handle(
+                {
+                    "tool": "computer-use/get_app_state",
+                    "arguments_json": json.dumps({"app": _HOST.value}),
+                }
+            )
+        response = await qa.handle(
+            {
+                "tool": "computer-use/get_app_state",
+                "arguments_json": json.dumps({"app": app_path}),
+            }
+        )
+        assert response["type"] == "inputImage"
+        return "{}"
+
+    worker.model.side_effect = model
+
+    @asynccontextmanager
+    async def session(
+        *, computer_use: ChromiumHost, workspace: Path
+    ) -> AsyncGenerator[CodexTestSession]:
+        assert computer_use == host and workspace == tmp_path
+        yield worker.scope
+
+    reply = asyncio.run(
+        worker.window.explore(
+            Mock(spec=CodexTestRunner, session=session),
+            tmp_path,
+            login=None,
+            log=RunLog(tmp_path / "run.log", str),
+            prompt="QA",
+            schema={},
+            instructions="Explore",
+        )
+    )
+    assert reply.confirmed
+
+    home = tmp_path / "home"
+    native_root = home / ".codex" / COMPUTER_USE_SERVER
+    native = native_root / (
+        "Codex Computer Use.app/Contents/SharedSupport/SkyComputerUseClient.app/"
+        "Contents/MacOS/SkyComputerUseClient"
+    )
+    native.parent.mkdir(parents=True)
+    native.touch(mode=0o700)
+    monkeypatch.setenv("HOME", str(home))
+    cli = tmp_path / "fake-codex"
+    cli.write_text(
+        f"#!{sys.executable}\n"
+        """import json, sys
+
+responses = []
+thread_id = "thread-1"
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method is None:
+        responses.append(msg)
+        continue
+    if method == "initialize":
+        print(json.dumps({"id": mid, "result": {}}), flush=True)
+    elif method == "config/read":
+        cfg = {"features": {"computer_use": True}}
+        print(json.dumps({"id": mid, "result": {"config": cfg}}), flush=True)
+    elif method == "thread/start":
+        assert msg["params"]["approvalPolicy"] == {
+            "granular": {"mcp_elicitations": True, "rules": False, "sandbox_approval": False}
+        }
+        print(json.dumps({"id": mid, "result": {"thread": {"id": thread_id}}}), flush=True)
+    elif method == "mcpServerStatus/list":
+        names = ("get_app_state", "press_key", "click", "type_text", "scroll")
+        tools = {n: {"name": n} for n in names}
+        data = [{"name": "computer-use", "tools": tools}]
+        print(json.dumps({"id": mid, "result": {"data": data}}), flush=True)
+    elif method == "mcpServer/tool/call":
+        assert msg["params"]["arguments"] == {"app": """
+        + json.dumps(app_path)
+        + """}
+        reqs = (
+            (1, "thread-1", "computer-use"),
+            (2, "other-thread", "computer-use"),
+            (3, "thread-1", "other-server"),
+        )
+        schema = {"type": "object", "properties": {}}
+        for rid, tid, srv in reqs:
+            params = {
+                "threadId": tid,
+                "serverName": srv,
+                "environmentId": None,
+                "mode": "form",
+                "requestedSchema": schema,
+            }
+            payload = {"id": rid, "method": "mcpServer/elicitation/request", "params": params}
+            print(json.dumps(payload), flush=True)
+        while len(responses) < 3:
+            responses.append(json.loads(sys.stdin.readline()))
+        assert [r["result"]["action"] for r in responses] == ["accept", "decline", "decline"]
+        img = {"content": [{"type": "image", "mimeType": "image/png", "data": "YWJj"}]}
+        print(json.dumps({"id": mid, "result": img}), flush=True)
+""",
+    )
+    cli.chmod(0o700)
+    runner = CodexTestRunner(CodexTool(str(cli)))
+    monkeypatch.setattr(runner, "_workspace_mcp_configs", AsyncMock(return_value={}))
+    asyncio.run(runner.require_computer_use(tmp_path, host))
+
+    bad = tmp_path / "bad-codex"
+    bad.write_text(
+        cli.read_text().replace(
+            '{"content": [{"type": "image", "mimeType": "image/png", "data": "YWJj"}]}',
+            '{"isError": True, "content": [{"type": "text", "text": "denied"}]}',
+        )
+    )
+    bad.chmod(0o700)
+    bad_runner = CodexTestRunner(CodexTool(str(bad)))
+    monkeypatch.setattr(bad_runner, "_workspace_mcp_configs", AsyncMock(return_value={}))
+    with pytest.raises(PreflightError, match="Screen Recording"):
+        asyncio.run(bad_runner.require_computer_use(tmp_path, host))

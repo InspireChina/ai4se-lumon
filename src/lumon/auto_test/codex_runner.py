@@ -158,6 +158,8 @@ class CodexTestRunner:
             raise ComputerUseUnavailable(_COMPUTER_USE_UNAVAILABLE)
         async with self.session(computer_use=host, workspace=workspace) as session:
             await session.check_computer_use()
+            if isinstance(host, ChromiumHost):
+                await session.verify_computer_screen(host)
 
     async def _workspace_mcp_configs(self, workspace: Path) -> dict[str, dict[str, object]]:
         environment = build_environment()
@@ -215,7 +217,6 @@ class CodexTestSession:
         self.cli = cli
         self.story: StoryAgent | None = None
         self.scratch = scratch
-        self.rpc = CodexRpc(allow_tool_calls=True)
         self.thread_id: str | None = None
         self.tool_name: str | None = None
         self.turn_number = 0
@@ -225,12 +226,36 @@ class CodexTestSession:
         self.workspace = workspace
         self.computer_use = computer_use
         self._app_access: dict[str, object] | None = None
+        self._threads: set[str] = set()
         self.recovery: ComputerUseRecovery | None = None
         self.shell = shell
         self.commands = CommandEvidence()
         self._mcp_tools: dict[str, frozenset[str]] = {}
         self.successful_mcp_servers: set[str] = set()
         self._reference_hashes: set[bytes] = set()
+        self.rpc = self._new_rpc()
+
+    def _new_rpc(self) -> CodexRpc:
+        return CodexRpc(
+            allow_tool_calls=True,
+            approve_elicitation=self._approve_elicitation
+            if self.computer_use is not None
+            else None,
+        )
+
+    def _approve_elicitation(self, params: Mapping[str, object]) -> bool:
+        if self.computer_use is None:
+            return False
+        schema = _fields(params.get("requestedSchema"))
+        thread = params.get("threadId")
+        return (
+            params.get("serverName") == COMPUTER_USE_SERVER
+            and params.get("mode") == "form"
+            and params.get("environmentId") is None
+            and isinstance(thread, str)
+            and thread in self._threads
+            and not _fields(schema.get("properties"))
+        )
 
     def observed_reference(self, reference: str) -> bool:
         return hashlib.sha256(reference.encode()).digest() in self._reference_hashes
@@ -254,6 +279,27 @@ class CodexTestSession:
             required.add("press_key")
         if not required <= tools.keys():
             raise ComputerUseUnavailable(_COMPUTER_USE_UNAVAILABLE)
+
+    async def verify_computer_screen(self, host: ChromiumHost) -> None:
+        try:
+            thread = await self._thread(None, "")
+            response = await self.rpc.request(
+                "mcpServer/tool/call",
+                {
+                    "threadId": thread,
+                    "server": COMPUTER_USE_SERVER,
+                    "tool": "get_app_state",
+                    "arguments": {"app": host.target},
+                },
+                timeout=_COMPUTER_UNRESPONSIVE_SECONDS,
+            )
+        except (CodexRpcError, OSError, TimeoutError) as exc:
+            raise ComputerUseUnavailable(_COMPUTER_USE_UNAVAILABLE) from exc
+        if response.get("isError") or not _computer_image(response.get("content")):
+            raise PreflightError(
+                "Computer Use cannot inspect the Chromium window. Grant Screen Recording and "
+                "Accessibility permissions for Codex Computer Use."
+            )
 
     async def turn(
         self,
@@ -464,7 +510,7 @@ class CodexTestSession:
         self.successful_mcp_servers.clear()
         # Stop the old helper before reconnecting. A lost reply does not undo a click.
         await self.rpc.close()
-        self.rpc = CodexRpc(allow_tool_calls=True)
+        self.rpc = self._new_rpc()
         self.thread_id = None
         try:
             await recovery.reconnect()
@@ -598,10 +644,21 @@ class CodexTestSession:
         config: dict[str, object] = {"mcp_servers": servers}
         if self._app_access is not None:
             config["computer_use"] = self._app_access
+        approval_policy: object = (
+            {
+                "granular": {
+                    "mcp_elicitations": True,
+                    "rules": False,
+                    "sandbox_approval": False,
+                }
+            }
+            if self.computer_use is not None
+            else "never"
+        )
         params: dict[str, object] = {
             "cwd": str(self.scratch),
             "model": self.cli.model,
-            "approvalPolicy": "never",
+            "approvalPolicy": approval_policy,
             "sandbox": "workspace-write" if self.shell else "read-only",
             "developerInstructions": instructions,
             "config": config,
@@ -625,7 +682,9 @@ class CodexTestSession:
                 }
             ]
         started = await self.rpc.request("thread/start", params)
-        return _id(started.get("thread"))
+        thread_id = _id(started.get("thread"))
+        self._threads.add(thread_id)
+        return thread_id
 
     async def _read_only_tools(self, thread_id: str, name: str) -> frozenset[str]:
         return frozenset(
@@ -870,10 +929,12 @@ def _record_mcp_call(
     if computer_use and server == COMPUTER_USE_SERVER:
         if tool == "list_apps" and isinstance(computer_use, IosHost):
             return
-        if _fields(item.get("arguments")).get("app") not in (
-            computer_use.value,
-            *computer_use.names,
-        ):
+        allowed = (
+            (computer_use.target,)
+            if isinstance(computer_use, ChromiumHost)
+            else (computer_use.value, *computer_use.names)
+        )
+        if _fields(item.get("arguments")).get("app") not in allowed:
             raise PreflightError(f"Codex requested Computer Use outside {computer_use.names[0]}.")
     elif (
         not isinstance(server, str)

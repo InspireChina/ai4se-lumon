@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
@@ -188,9 +189,10 @@ class WebWindow(SetupTarget):
                 self._login_tool(login, recovery),
                 schema,
                 instructions=(
-                    f"Use Computer Use with app={self.host.value} on the current QA page only. "
-                    "Start with get_app_state. Stay in this tab. Never use browser chrome, "
-                    "DevTools or reveal credentials. Judge only visible evidence. " + instructions
+                    f"Use Computer Use with app={json.dumps(self.host.target)} on the current QA "
+                    "page only. Start with get_app_state. Stay in this tab. Never use browser "
+                    "chrome, DevTools or reveal credentials. Judge only visible evidence. "
+                    + instructions
                 ),
                 timeout=timeout,
             )

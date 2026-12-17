@@ -20,11 +20,17 @@ from lumon.errors import PreflightError
 @dataclass(frozen=True, slots=True)
 class ChromiumHost:
     value: str
+    app_path: str = ""
+
+    @property
+    def target(self) -> str:
+        return self.app_path or self.value
 
     @property
     def names(self) -> tuple[str, ...]:
-        # Never accept a display name shared with another installed browser.
-        return (self.value,)
+        # Accept the exact .app bundle when multiple Playwright/Puppeteer builds share
+        # the bundle ID; never accept a generic display name shared with another browser.
+        return (self.app_path,) if self.app_path else (self.value,)
 
 
 def chromium_host(browser: Browser) -> ChromiumHost:
@@ -49,7 +55,7 @@ def chromium_host(browser: Browser) -> ChromiumHost:
         r"[A-Za-z0-9-]+(?:[.][A-Za-z0-9-]+)+", bundle
     ):
         raise PreflightError("Invalid Chromium bundle identifier.")
-    return ChromiumHost(bundle)
+    return ChromiumHost(bundle, str(contents.parent))
 
 
 @asynccontextmanager

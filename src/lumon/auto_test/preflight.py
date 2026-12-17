@@ -157,6 +157,9 @@ async def _browser_check(
     try:
         async with local_chromium() as browser:
             version = browser.version
+            page = await browser.new_page()
+            await page.goto("about:blank", wait_until="domcontentloaded", timeout=10000)
+            await page.bring_to_front()
             await codex.require_computer_use(workspace, chromium_host(browser))
     except LumonError as exc:
         return PreflightCheck(name=name, status="blocked", detail=str(exc))
