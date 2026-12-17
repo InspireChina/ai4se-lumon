@@ -626,6 +626,11 @@ def create_app(service: DashboardService | None = None) -> FastAPI:
     def start_scan(request: Request, workspace_id: UUID) -> ScanRunResponse:
         return _scan_response(_service(request).start_scan(workspace_id), False)
 
+    @router.post("/workspaces/{workspace_id}/scans/{run_id}/retry-publish")
+    def retry_scan_publish(request: Request, workspace_id: UUID, run_id: str) -> ScanRunResponse:
+        _require_local_origin(request)
+        return _scan_response(_service(request).retry_scan_publish(workspace_id, run_id))
+
     @router.post("/workspaces/{workspace_id}/scans/{run_id}/stop", status_code=202)
     def stop_scan(request: Request, workspace_id: UUID, run_id: str) -> dict[str, bool]:
         _require_local_origin(request)
@@ -643,9 +648,11 @@ def create_app(service: DashboardService | None = None) -> FastAPI:
         finding_index: Annotated[int, PathParameter(ge=0)],
         payload: ScanFindingIgnoreRequest,
     ) -> list[ScanRunResponse]:
-        del payload
+        _require_local_origin(request)
         service = _service(request)
-        runs = service.ignore_scan_finding(workspace_id, run_id, finding_index)
+        runs = service.ignore_scan_finding(
+            workspace_id, run_id, finding_index, ignored=payload.ignored
+        )
         return [_scan_response(run, service.scan_stopping(workspace_id, run)) for run in runs]
 
     @router.get("/workspaces/{workspace_id}/scans/{run_id}/artifacts/{kind}")
@@ -977,6 +984,7 @@ def _scan_response(run: ScanRun, stopping: bool | None = None) -> ScanRunRespons
         failures=list(run.failures),
         hook_results=list(run.hook_results),
         jira_results=list(run.jira_results),
+        can_retry_publish=bool(run.retryable_findings),
         html_available=run.html_path is not None,
         pdf_available=run.pdf_path is not None,
         duration_seconds=run.duration_seconds,
@@ -999,6 +1007,7 @@ def _finding_response(finding: ScanFinding) -> ScanFindingResponse:
         validation=finding.validation,
         issue_id=finding.issue_id,
         issue_status=finding.issue_status,
+        jira_result=finding.jira_result,
         pr_url=finding.pr_url,
     )
 

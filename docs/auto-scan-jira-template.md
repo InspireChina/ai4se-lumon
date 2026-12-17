@@ -6,57 +6,63 @@ set `jira_board_id` under `[auto_scan]` in the Workspace profile to specify the
 board. An existing Bug is linked and keeps its current sprint and description.
 The card uses evidence from the current finding and the reviewed commit.
 
+## Retry publication
+
+A repository failure or incomplete recheck does not block publication for other
+verified findings. To retry an incomplete publication, use **Retry Jira publish**
+in the Dashboard or run `lumon scan retry-publish --run-id <id> --workspace <path>`.
+Keep Jira publication enabled. Lumon checks the original snapshot records, skips
+resolved, ignored and linked findings, and searches Jira before creating a Bug.
+The retry updates the run receipt without repeating the scan or notification.
+
 ## Title
 
-`[Lumon] {簡潔描述觸發條件與錯誤結果}`
+`[Lumon] {trigger and incorrect result}`
 
 ## Description
 
-Use the following Markdown body, without the outer Markdown fence. Keep exactly
-these three section headings and their order.
+Use these three headings in order. Omit the code block if no snippet is available.
 
 ````markdown
-## 問題與影響
+## Problem & Impact
 
-{一段簡短說明：什麼使用者／功能，在什麼條件下受到什麼具體影響}
+{Who is affected, under what conditions, and what goes wrong.}
 
-**觸發步驟**
+**Trigger Steps**
 
-1. {必要的資料、狀態或前置條件}
-2. {操作或系統事件}
-3. {可觀察到的錯誤結果}
+{Required state, action and observable result inferred from the code.}
 
-- **預期：** {正確行為}
-- **實際：** {目前程式的錯誤行為}
+## Root Cause & Fix
 
-## 根因與修正方向
+{Explain the cause and the affected code paths.}
 
-{一段解釋根因及相關呼叫路徑，不重複問題說明}
-
-```{language}
-{最小必要、已脫敏的實際程式碼片段}
+```
+{Minimal redacted code snippet}
 ```
 
-**建議：** {針對根因的具體修正方向與需涵蓋的相關路徑}
+**Suggested Fix:** {How to remove the cause across the affected paths.}
 
-## 證據與驗證
+## Evidence & Verification
 
-- **位置：** {repository} → `{repository-relative file}`，{line_range}。
-- **相關提交：** `{verified commit}`；掃描分支：`{configured branch}`。
-- **驗證：** {本次掃描實際完成的檢查、未執行的驗證，以及尚未確認的正式環境影響範圍}。
+- **Location:** {repository} / `{repository-relative file}`:{line_range}
+- **Reviewed Commit:** `{verified commit}` on branch `{configured branch}`
+- **Verification:** Static review only. No tests or runtime reproduction. Production impact has not been verified.
 
 ---
 
-**掃描來源：** {開始時間與時區}，回溯 {lookback_days} 天，{精確起訖或未確認說明}。嚴重程度：**{High / Medium / Low}**。
-**Finding ID：** `{issue_id}`
-**Run ID：** `{run_id}`
+**Scan:** {start time with UTC offset}, lookback of {lookback_days} days
+
+**Severity:** {High / Medium / Low}
+
+**Finding ID:** `{issue_id}`
+
+**Run ID:** `{run_id}`
 ````
 
 ## Content rules
 
-- The review can supply Traditional Chinese wording for the title and prose.
-  Lumon uses the original findings when that wording is unavailable. Code,
-  identifiers and paths retain their original form. Severity labels stay in English.
+- Use the English finding for the title and body. Preserve code, identifiers and paths.
+  Ignore legacy translations when creating a Bug.
 - Use short paragraphs and only the steps needed for the original trigger.
   Do not add a separate metadata section, repeated evidence blocks or repeated
   disclaimer paragraphs. Put traceability in the footer.

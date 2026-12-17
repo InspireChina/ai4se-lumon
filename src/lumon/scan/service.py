@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -21,7 +21,7 @@ from lumon.agents.agent.prompt import render_automation_prompt
 from lumon.agents.agent.runner import AgentRunner, create_agent_runner
 from lumon.agents.agent.workspace_context import WorkspaceContextBuilder
 from lumon.errors import AgentRuntimeError, LumonError, PreflightError
-from lumon.scan.issues import latest_findings, review_existing_issues
+from lumon.scan.issues import latest_findings, review_existing_issues, unresolved_legacy
 from lumon.scan.jira import ScanJiraPublisher
 from lumon.scan.matching import validate_issue_matches
 from lumon.scan.model import IssueReviewStatus, ScanFinding, ScanJiraResult, ScanRun, ScanState
@@ -233,7 +233,11 @@ class ScanService:
             outcome = "notification: skipped: Agent configuration unavailable"
         else:
             try:
-                self.webhook_sender.send_card(webhook.url, build_scan_card(run, model))
+                history = self.run_store.with_ignored_findings(
+                    workspace, self.run_store.list(workspace)
+                )
+                legacy = unresolved_legacy(history, run)
+                self.webhook_sender.send_card(webhook.url, build_scan_card(run, model, legacy))
                 outcome = "notification: sent"
             except LumonError as exc:
                 detail = sanitize_output(str(exc).replace(webhook.url, "[REDACTED]"))[:400]
@@ -322,7 +326,6 @@ class ScanService:
                 result_path=self.run_store.path_for(workspace, run.run_id) / "scan-result.json",
                 existing=existing,
                 prepared=prepared,
-                draft_jira=settings.auto_scan.create_jira_bugs,
             ),
         )
         runner = self.runner or create_agent_runner(
@@ -406,10 +409,21 @@ class ScanService:
             state=_state_from_payload(reviewed.state.value, reviewed.findings, tuple(failures)),
             finished_at=_now(),
         )
-        if completed.findings and completed.state == ScanState.COMPLETED_WITH_FINDINGS:
+        if (
+            completed.findings
+            and completed.state
+            in {
+                ScanState.COMPLETED_WITH_FINDINGS,
+                ScanState.COMPLETED_WITH_FAILURES,
+            }
+            and verified.snapshots
+        ):
             publication_settings = self.settings_store.load(settings.workspace_id)
             if publication_settings.auto_scan.create_jira_bugs:
-                completed = self._publish_jira(workspace, completed, publication_settings, verified)
+                snapshots = {record.name: item for record, item in verified.snapshots}
+                completed = self._publish_jira(
+                    workspace, completed, publication_settings, snapshots
+                )
 
         final_state = _state_from_payload(
             completed.state.value, completed.findings, completed.failures
@@ -453,45 +467,85 @@ class ScanService:
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
+    def retry_publish(self, workspace_id: UUID, run_id: str) -> ScanRun:
+        """Retry pending Jira writes against the original verified findings only."""
+
+        registration = self.registry.find(workspace_id)
+        if registration is None:
+            raise PreflightError("Workspace is not registered.")
+        workspace = registration.path
+        with scan_lock(self.state_root, workspace_id):
+            run = self.run_store.load(workspace, run_id)
+            settings = self.settings_store.load(workspace_id)
+            if not settings.auto_scan.create_jira_bugs or settings.jira is None:
+                raise PreflightError("Configure and enable Auto Scan Jira publication first.")
+            if not run.retryable_findings:
+                raise PreflightError("This Auto Scan has no pending Jira publication.")
+            snapshots = self.run_store.repository_snapshots(workspace, run_id)
+            history = self.run_store.with_ignored_findings(
+                workspace, self.run_store.list(workspace)
+            )
+            visible = next(item for item in history if item.run_id == run_id)
+            pending = set(visible.retryable_findings)
+            candidates = tuple(
+                raw
+                for raw, issue in zip(run.findings, visible.findings, strict=True)
+                if issue in pending and raw.repository in snapshots
+            )
+            if not candidates:
+                raise PreflightError("No open findings have a verified repository snapshot.")
+            published = self._publish_jira(workspace, run, settings, snapshots, retry=candidates)
+            state = ScanState.COMPLETED_WITH_FINDINGS
+            if published.failures or published.repositories_failed:
+                state = ScanState.COMPLETED_WITH_FAILURES
+            final = replace(published, state=state, phase="completed")
+            self.run_store.save(workspace, final)
+            return final
+
     def _publish_jira(
         self,
         workspace: Path,
         run: ScanRun,
         settings: WorkspaceSettings,
-        prepared: ScanRepositories,
+        snapshots: Mapping[str, PreparedWorktree],
+        *,
+        retry: tuple[ScanFinding, ...] | None = None,
     ) -> ScanRun:
         if settings.jira is None:
             return replace(
                 run, failures=(*run.failures, "Jira Bugs: Configure a Jira site and project.")
             )
-        publishing = replace(run, state=ScanState.RUNNING, phase="publish", finished_at=None)
-        self.run_store.save(workspace, publishing)
-        results: dict[tuple[str, str], ScanJiraResult] = {}
+        # Keep the original review visible if a manual retry is interrupted.
+        publishing = run
+        if retry is None:
+            publishing = replace(run, state=ScanState.RUNNING, phase="publish", finished_at=None)
+            self.run_store.save(workspace, publishing)
+        results = {(item.repository, item.finding_id): item for item in run.jira_results}
+
+        def check_stop() -> None:
+            if retry is None:
+                self._raise_if_stopping(workspace, run.run_id)
 
         def record(result: ScanJiraResult) -> None:
-            results[result.repository, result.finding_id] = result
-            self.run_store.save(
-                workspace, replace(publishing, jira_results=tuple(results.values()))
-            )
+            key = result.repository, result.finding_id
+            previous = results.get(key)
+            if previous and previous.jira_key and not result.jira_key:
+                result = result.model_copy(
+                    update={"jira_key": previous.jira_key, "jira_url": previous.jira_url}
+                )
+            results[key] = result
+            checkpoint = _publication_result(publishing, tuple(results.values()))
+            self.run_store.save(workspace, checkpoint)
 
         asyncio.run(
             ScanJiraPublisher(settings.jira, settings.auto_scan.jira_board_id).publish(
-                run,
-                {repository.name: snapshot for repository, snapshot in prepared.snapshots},
+                replace(run, findings=retry) if retry is not None else run,
+                snapshots,
                 record=record,
-                check_stop=lambda: self._raise_if_stopping(workspace, run.run_id),
+                check_stop=check_stop,
             )
         )
-        failures = tuple(
-            dict.fromkeys(
-                f"Jira Bugs: {result.detail}"
-                for result in results.values()
-                if result.status in {"failed", "unknown"}
-            )
-        )
-        return replace(
-            run, jira_results=tuple(results.values()), failures=(*run.failures, *failures)
-        )
+        return _publication_result(run, tuple(results.values()))
 
     def _save_failed(self, workspace: Path, run: ScanRun, detail: str) -> None:
         failed = replace(
@@ -502,6 +556,20 @@ class ScanService:
             failures=(*run.failures, sanitize_output(detail)[:500]),
         )
         self.run_store.save(workspace, failed)
+
+
+def _publication_result(run: ScanRun, results: tuple[ScanJiraResult, ...]) -> ScanRun:
+    failures = tuple(
+        dict.fromkeys(
+            f"Jira Bugs: {result.detail}"
+            for result in results
+            if result.status in {"failed", "unknown"}
+        )
+    )
+    prior_errors = {f"Jira Bugs: {item.detail}" for item in run.jira_results}
+    prior_errors.add("Jira Bugs: Configure a Jira site and project.")
+    review_failures = tuple(item for item in run.failures if item not in prior_errors)
+    return replace(run, jira_results=results, failures=(*review_failures, *failures))
 
 
 @dataclass(frozen=True, slots=True)
@@ -636,19 +704,10 @@ def _scan_prompt(
     result_path: Path,
     existing: tuple[ScanFinding, ...] = (),
     prepared: ScanRepositories | None = None,
-    *,
-    draft_jira: bool = False,
 ) -> str:
     prompt = render_automation_prompt(
         "auto_scan.md", lookback_days=str(run.lookback_days), result_path=str(result_path)
     )
-    if draft_jira:
-        prompt += (
-            "\n\nFor each genuinely new finding, include a jira_draft object. "
-            "Describe the same evidence in Traditional Chinese. "
-            "Use these keys: title, impact, trigger, root_cause, suggestion. "
-            "Keep the main finding in English. Lumon handles Jira publication."
-        )
     history = json.dumps([finding.as_payload() for finding in existing], ensure_ascii=False)
     sources = json.dumps(
         {
@@ -706,9 +765,13 @@ def _reviewed_run(
         branches=branches or {},
         matches=matches,
     )
-    unverified = sum(review.status == IssueReviewStatus.UNVERIFIED for review in reviews)
+    unverified = tuple(
+        f"Recheck {review.repository}/{review.issue_id} unverified: {review.evidence[:500]}"
+        for review in reviews
+        if review.status == IssueReviewStatus.UNVERIFIED
+    )
     if unverified:
-        failures = (*failures, f"Historical issue rechecks incomplete: {unverified} unverified.")
+        failures = (*failures, *unverified)
         state = _state_from_payload(state.value, findings, failures)
     return replace(
         run,

@@ -78,7 +78,7 @@ class ComputerUseRecovery:
     reconnections: int = 0
     needs_screen: bool = False
     uncertain_action: bool = False
-    focused: Callable[[], Awaitable[bool]] | None = None
+    check_target: Callable[[], Awaitable[None]] | None = None
 
     def restriction(self, tool: str) -> str | None:
         if tool == f"{COMPUTER_USE_SERVER}/get_app_state":
@@ -228,6 +228,7 @@ class CodexTestSession:
         self._app_access: dict[str, object] | None = None
         self._threads: set[str] = set()
         self.recovery: ComputerUseRecovery | None = None
+        self.local_tools: tuple[AutoTestTool, ...] = ()
         self.shell = shell
         self.commands = CommandEvidence()
         self._mcp_tools: dict[str, frozenset[str]] = {}
@@ -322,6 +323,9 @@ class CodexTestSession:
                     return await self.story.turn(
                         self, prompt, tool, output_schema, instructions, timeout, screenshot
                     )
+                if self.local_tools:
+                    # Only Story dispatch filters native responses and enforces screen checks.
+                    raise PreflightError("Local Web tools require an Auto Test story.")
                 thread_id = await self._thread(tool, instructions)
                 self.turn_number += 1
                 if screenshot is not None:
@@ -404,7 +408,7 @@ class CodexTestSession:
                 tools.append(self._scoped_tool(thread, server, name, _fields(descriptor)))
         if not tools:
             raise PreflightError("No approved tool is available for this observation.")
-        return tuple(tools)
+        return (*self.local_tools, *tools)
 
     def _scoped_tool(
         self, thread: str, server: str, name: str, descriptor: dict[str, object]
@@ -420,15 +424,17 @@ class CodexTestSession:
             # Check scope before dispatch, including the host app on Computer Use calls.
             self._record_call(params)
             if self.recovery is not None and server == COMPUTER_USE_SERVER:
-                if self.recovery.focused and not await self.recovery.focused():
-                    self.recovery.note("Lost focus before dispatch. Restore the original page.")
-                    await self._recover_computer(self.recovery, "get_app_state")
-                    return {
-                        "type": "inputText",
-                        "text": "Action not sent. Call get_app_state on the restored page.",
-                    }
+                if self.recovery.check_target:
+                    await self.recovery.check_target()
                 response = await self._computer_request(self.recovery, name, params)
+                if self.recovery.check_target:
+                    await self.recovery.check_target()
                 if response is None:
+                    if name == "get_app_state":
+                        return {
+                            "type": "inputText",
+                            "text": "Reconnected. Call get_app_state on the same application.",
+                        }
                     return {
                         "type": "inputText",
                         "text": (
@@ -490,13 +496,9 @@ class CodexTestSession:
             elapsed = asyncio.get_running_loop().time() - started
             state = "error" if response.get("isError") else "returned"
             recovery.note(f"{name} {state} in {elapsed:.1f}s")
-            if recovery.focused is None:
+            failed_screen = name == "get_app_state" and response.get("isError")
+            if not failed_screen or not isinstance(self.computer_use, ChromiumHost):
                 return response
-            if await recovery.focused():
-                if name != "get_app_state" or not response.get("isError"):
-                    return response
-            else:
-                recovery.note("Lost focus after dispatch. Inspect the original page.")
         await self._recover_computer(recovery, name)
         return None
 

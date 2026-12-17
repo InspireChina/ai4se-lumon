@@ -630,6 +630,11 @@ class DashboardService:
         runs = self.scan_service.list_runs(registration.path)
         return self.scan_service.run_store.with_ignored_findings(registration.path, runs)
 
+    def retry_scan_publish(self, workspace_id: UUID, run_id: str) -> ScanRun:
+        self._require(workspace_id)
+        self.scan_service.retry_publish(workspace_id, run_id)
+        return next(run for run in self.scans(workspace_id) if run.run_id == run_id)
+
     def stop_scan(self, workspace_id: UUID, run_id: str) -> None:
         """Request cancellation from the scan worker for this Workspace."""
 
@@ -643,12 +648,16 @@ class DashboardService:
         return self.scan_service.run_store.stop_requested(workspace, run.run_id)
 
     def ignore_scan_finding(
-        self, workspace_id: UUID, run_id: str, finding_index: int
+        self, workspace_id: UUID, run_id: str, finding_index: int, *, ignored: bool = True
     ) -> tuple[ScanRun, ...]:
         """Save a Workspace-local ignore choice and return refreshed history."""
 
         workspace = self._require(workspace_id).path
-        self.scan_service.run_store.ignore_finding(workspace, run_id, finding_index)
+        store = self.scan_service.run_store
+        if ignored:
+            store.ignore_finding(workspace, run_id, finding_index)
+        else:
+            store.unignore_finding(workspace, run_id, finding_index)
         return self.scans(workspace_id)
 
     def deliveries(

@@ -25,6 +25,18 @@ class ScanState(StrEnum):
     STOPPED = "stopped"
 
 
+type IssueStatus = Literal["open", "resolved", "ignored"]
+
+
+def normalize_issue_status(raw: object) -> IssueStatus:
+    normalized = str(raw).strip().lower()
+    if normalized in {"ignored", "ignore"}:
+        return "ignored"
+    if normalized == "resolved":
+        return "resolved"
+    return "open"
+
+
 class IssueReviewStatus(StrEnum):
     """Evidence-backed outcomes of a historical issue recheck."""
 
@@ -201,9 +213,13 @@ class ScanFinding:
     root_cause: str = ""
     validation: str = "Skipped: lightweight review-only mode"
     issue_id: str = "untracked"
-    issue_status: str = "open"
+    issue_status: IssueStatus = "open"
     pr_url: str | None = None
     jira_draft: JiraBugDraft | None = None
+    # Projection only. The Agent cannot supply triage or publication receipts.
+    jira_result: ScanJiraResult | None = None
+    reopened_in: str | None = None
+    rechecked_in: str | None = None
 
     @classmethod
     def from_payload(cls, payload: object, index: int) -> ScanFinding | None:
@@ -235,7 +251,7 @@ class ScanFinding:
                 limit=2_000,
             ),
             issue_id=_issue_id(values, index),
-            issue_status=_text(values.get("issue_status"), default="open", limit=40),
+            issue_status=normalize_issue_status(values.get("issue_status")),
             pr_url=_optional_url(values.get("pr_url")),
             jira_draft=_jira_draft(values.get("jira_draft")),
         )
@@ -304,6 +320,30 @@ class ScanRun:
             lookback_days=lookback_days,
             repositories_scanned=0,
             repositories_failed=0,
+        )
+
+    @property
+    def retryable_findings(self) -> tuple[ScanFinding, ...]:
+        """Never retry an unfinished review or an already linked finding."""
+
+        if self.state in {ScanState.RUNNING, ScanState.STOPPED}:
+            return ()
+        pending = any(item.status in {"failed", "unknown"} for item in self.jira_results)
+        if self.state == ScanState.FAILED and self.phase != "publish" and not pending:
+            return ()
+        if not pending and self.state not in {ScanState.COMPLETED_WITH_FAILURES, ScanState.FAILED}:
+            return ()
+        linked = {
+            (item.repository, item.finding_id)
+            for item in self.jira_results
+            if item.status in {"created", "existing"}
+        }
+        return tuple(
+            finding
+            for finding in self.findings
+            if (finding.repository, finding.issue_id) not in linked
+            and finding.issue_status == "open"
+            and (not finding.jira_result or finding.jira_result.status in {"failed", "unknown"})
         )
 
     @property

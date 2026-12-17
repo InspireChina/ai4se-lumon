@@ -452,9 +452,9 @@ def portal(monkeypatch: pytest.MonkeyPatch) -> tuple[str, list[str]]:
         context = Mock(route=AsyncMock(), close=AsyncMock())
         page = Mock(spec=Page, url=url, frames=[], is_closed=Mock(return_value=False))
         page.screenshot = AsyncMock(return_value=b"\x89PNG\r\n\x1a\n" + bytes(24))
-        page.evaluate = AsyncMock(return_value=True)
-        page.bring_to_front = AsyncMock()
-        page.context.new_cdp_session = AsyncMock(return_value=Mock(send=AsyncMock()))
+        page.context = context
+        context.browser = None
+        context.pages = [page]
         context.new_page = AsyncMock(return_value=page)
 
         async def send(method: str, path: str, body: str = "") -> Mock:

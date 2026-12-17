@@ -98,6 +98,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("shows every recorded issue with deta
     expect(container.querySelector(".scan-findings-note")).toBeNull();
     expect(container.textContent).not.toContain(translate(locale, "autoScan.issuesDescription"));
     expect(container.querySelectorAll("article")).toHaveLength(4);
+    expect([...container.querySelectorAll("article .status-pill")].every((item) => item.textContent === translate(locale, "autoScan.open"))).toBe(true);
     expect(container.querySelector('.scan-finding-filters button[aria-pressed="true"]')?.textContent).toBe(`${translate(locale, "autoScan.open")} 4`);
     expect(container.textContent).not.toContain("Resolved finding");
     expect(container.textContent).not.toContain("Ignored finding");
@@ -112,8 +113,8 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("shows every recorded issue with deta
     const detail = container.querySelector("details");
     expect(detail?.open).toBe(false);
     await act(async () => { detail!.open = true; detail!.dispatchEvent(new Event("toggle")); });
-    expect(detail?.textContent).not.toContain(finding.validation);
-    expect(detail?.textContent).not.toContain(translate(locale, "autoScan.validation"));
+    expect(detail?.textContent).toContain(finding.validation);
+    expect(detail?.textContent).toContain(translate(locale, "autoScan.validation"));
     for (const value of [finding.impact, finding.trigger, finding.root_cause, finding.code_snippet, finding.suggestion, "src/payment.ts:12-18", "latest"]) {
       expect(detail?.textContent).toContain(value);
     }

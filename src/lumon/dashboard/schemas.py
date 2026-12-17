@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from lumon.delivery.model import DeliveryPollState, DeliveryState
 from lumon.flows.store import FlowRun
-from lumon.scan.model import ScanJiraResult
+from lumon.scan.model import IssueStatus, ScanJiraResult
 from lumon.scenarios import AGENT_REASONING_EFFORT_PATTERN, ScenarioOverrides
 from lumon.tools.codex_status import CodexCliUpdateStatus
 from lumon.tools.github_auth import DependencyState
@@ -476,7 +476,7 @@ class WorkspaceSettingsUpdate(StrictModel):
 class ScanFindingIgnoreRequest(StrictModel):
     """Require an explicit JSON write intent for local issue triage."""
 
-    ignored: Literal[True]
+    ignored: bool = Field(strict=True)
 
 
 class ScanFindingResponse(StrictModel):
@@ -494,7 +494,8 @@ class ScanFindingResponse(StrictModel):
     root_cause: str
     validation: str
     issue_id: str
-    issue_status: str
+    issue_status: IssueStatus
+    jira_result: ScanJiraResult | None
     pr_url: str | None
 
 
@@ -513,6 +514,7 @@ class ScanRunResponse(StrictModel):
     failures: list[str]
     hook_results: list[str]
     jira_results: list[ScanJiraResult]
+    can_retry_publish: bool
     html_available: bool
     pdf_available: bool
     duration_seconds: int | None

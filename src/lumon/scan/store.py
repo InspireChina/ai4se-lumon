@@ -12,12 +12,19 @@ from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
+from pydantic import BaseModel, ValidationError
+
 from lumon.errors import InvalidInputError, PreflightError
 from lumon.scan.issues import with_issue_reviews
 from lumon.scan.model import ScanFinding, ScanRun
 from lumon.workspace.layout import WorkspaceLayout
+from lumon.workspace.repository_worktree import PreparedWorktree
 
 _RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+class _Baselines(BaseModel):
+    repositories: list[PreparedWorktree]
 
 
 class ScanRunStore:
@@ -28,7 +35,10 @@ class ScanRunStore:
 
         if _RUN_ID.fullmatch(run_id) is None:
             raise PreflightError("Auto Scan run ID contains unsafe characters.")
-        return WorkspaceLayout.from_root(workspace).scan_runs_dir / run_id
+        directory = WorkspaceLayout.from_root(workspace).scan_runs_dir / run_id
+        if directory.is_symlink() or directory.resolve() != directory:
+            raise PreflightError("Auto Scan run directory is outside this Workspace.")
+        return directory
 
     def save(self, workspace: Path, run: ScanRun) -> None:
         """Atomically write one non-sensitive run receipt."""
@@ -84,13 +94,36 @@ class ScanRunStore:
             raise PreflightError("Auto Scan receipt directory is outside this Workspace.")
         _atomic_write(directory / "repository-baselines.json", payload)
 
+    def repository_snapshots(self, workspace: Path, run_id: str) -> dict[str, PreparedWorktree]:
+        """Read review metadata without opening the removed worktrees."""
+
+        path = self.path_for(workspace, run_id) / "repository-baselines.json"
+        if path.is_symlink():
+            raise PreflightError("Unsafe Auto Scan repository receipt.")
+        try:
+            receipt = _Baselines.model_validate_json(path.read_bytes(), strict=True)
+        except (OSError, ValidationError) as exc:
+            raise PreflightError("Cannot verify the original Auto Scan snapshots.") from exc
+        return {
+            item.repository: item
+            for item in receipt.repositories
+            if item.revision == item.remote_revision
+            and not item.dirty
+            and item.contains_remote
+            and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", item.revision)
+        }
+
     def load(self, workspace: Path, run_id: str) -> ScanRun:
         """Read one scan receipt."""
 
         path = self.path_for(workspace, run_id) / "run.json"
+        if path.is_symlink():
+            raise PreflightError("Unsafe Auto Scan receipt.")
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
             run = ScanRun.from_payload(payload)
+            if run.run_id != run_id:
+                raise ValueError("Mismatched Auto Scan receipt.")
             if (path.parent / "reports.expired").is_file():
                 return replace(run, html_path=None, pdf_path=None)
             return run
@@ -101,7 +134,7 @@ class ScanRunStore:
         """Return valid history entries newest first."""
 
         directory = WorkspaceLayout.from_root(workspace).scan_runs_dir
-        if not directory.is_dir():
+        if directory.resolve() != directory or not directory.is_dir():
             return ()
         runs: list[ScanRun] = []
         for path in directory.iterdir():
@@ -142,6 +175,36 @@ class ScanRunStore:
         _secure_directory(path.parent)
         _atomic_write(path, {"ignored": True})
 
+    def unignore_finding(self, workspace: Path, run_id: str, finding_index: int) -> None:
+        """Remove choices for all aliases, retaining immutable discovery evidence."""
+
+        run = self.load(workspace, run_id)
+        if not 0 <= finding_index < len(run.findings):
+            raise InvalidInputError("Auto Scan finding does not exist in this run.")
+        runs = self.list(workspace)
+        projected = with_issue_reviews(runs)
+        target = next(item for item in projected if item.run_id == run_id).findings[finding_index]
+        for raw, visible in zip(runs, projected, strict=True):
+            for index, issue in enumerate(visible.findings):
+                if (issue.repository, issue.issue_id) != (target.repository, target.issue_id):
+                    continue
+                if issue.issue_id == "untracked" and (raw.run_id, index) != (run_id, finding_index):
+                    continue
+                self._remove_choice(workspace, raw, index)
+
+    def _remove_choice(self, workspace: Path, run: ScanRun, index: int) -> None:
+        finding = run.findings[index]
+        path = self._ignore_path(workspace, run, index, finding)
+        try:
+            # Old receipts can have an embedded ignore instead of a marker.
+            if finding.issue_status == "ignored":
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _secure_directory(path.parent)
+                _atomic_write(path.with_suffix(".restored"), {"ignored": False})
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            raise PreflightError("Unable to restore the Auto Scan issue.") from exc
+
     def with_ignored_findings(
         self, workspace: Path, runs: tuple[ScanRun, ...]
     ) -> tuple[ScanRun, ...]:
@@ -151,8 +214,11 @@ class ScanRunStore:
         for run in runs:
             findings: list[ScanFinding] = []
             for index, finding in enumerate(run.findings):
-                if self._ignore_path(workspace, run, index, finding).is_file():
+                path = self._ignore_path(workspace, run, index, finding)
+                if path.is_file():
                     finding = replace(finding, issue_status="ignored")
+                elif finding.issue_status == "ignored" and path.with_suffix(".restored").is_file():
+                    finding = replace(finding, issue_status="open")
                 findings.append(finding)
             visible_runs.append(replace(run, findings=tuple(findings)))
         return with_issue_reviews(tuple(visible_runs))
@@ -166,7 +232,10 @@ class ScanRunStore:
             ]
         )
         digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
-        return WorkspaceLayout.from_root(workspace).scan_runs_dir / ".ignored" / f"{digest}.json"
+        directory = WorkspaceLayout.from_root(workspace).scan_runs_dir / ".ignored"
+        if directory.is_symlink() or directory.resolve() != directory:
+            raise PreflightError("Unsafe Auto Scan issue choices directory.")
+        return directory / f"{digest}.json"
 
 
 def _atomic_write(path: Path, payload: Mapping[str, object]) -> None:

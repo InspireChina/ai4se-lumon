@@ -7,11 +7,14 @@ import { ScanFailureDetails } from "./ScanFailureDetails";
 
 type ScanStage = "review" | "report" | "publish" | "hooks";
 
-export function ScanProgressPanel({ run, loading, unavailable, stopping = false, onStop, onRefresh }: {
+export function ScanProgressPanel({ run, loading, unavailable, stopping = false, publishing, busy, onRetryPublish, onStop, onRefresh }: {
   run: ScanRun | null;
   loading: boolean;
   unavailable: boolean;
   stopping?: boolean;
+  publishing?: boolean;
+  busy?: boolean;
+  onRetryPublish?: () => void;
   onStop?: () => void;
   onRefresh: () => void;
 }): React.JSX.Element {
@@ -19,10 +22,17 @@ export function ScanProgressPanel({ run, loading, unavailable, stopping = false,
   const [now, setNow] = useState(Date.now());
   const live = run?.state === "running";
   const jiraResults = run?.jira_results ?? [];
-  const jiraLinks = jiraResults.filter((item) => item.jira_url);
+  const jiraLinks = jiraResults.filter((item) => item.jira_url?.startsWith("https://"));
   const stages: ScanStage[] = ["review", "report"];
-  if (run?.phase === "publish" || jiraResults.length > 0) stages.push("publish");
+  const publicationFailed = jiraResults.some((item) => item.status === "failed" || item.status === "unknown")
+    || run?.failures.some((message) => message.startsWith("Jira Bugs: "));
+  if (run?.phase === "publish" || jiraResults.length > 0 || publicationFailed) stages.push("publish");
   else if (run?.phase === "hooks") stages.push("hooks");
+  const partial = run?.state === "completed_with_failures" && run.phase === "completed";
+  const reportFailed = run?.failures.some((message) => message.startsWith("PDF report:"));
+  const reviewFailed = run && (run.repositories_failed > 0 || run.failures.some((message) =>
+    !message.startsWith("PDF report:") && !message.startsWith("Jira Bugs: ")));
+  const failures = { review: reviewFailed, report: reportFailed, publish: publicationFailed, hooks: false };
   const stageIndex = run?.phase === "completed" ? stages.length - 1 : stages.findIndex((stage) => stage === run?.phase);
   const successful = run?.state === "completed" || run?.state === "completed_with_findings";
 
@@ -47,11 +57,14 @@ export function ScanProgressPanel({ run, loading, unavailable, stopping = false,
     <div className="panel-heading">
       <h2>{t("autoScan.progress")}</h2>
       <div className="panel-actions">
+        {run?.can_retry_publish && !live && onRetryPublish && <button className="button button-secondary" type="button" disabled={loading || unavailable || busy} onClick={onRetryPublish}>
+          {publishing && <LoaderCircle size={15} className="spin" aria-hidden="true" />}{t(publishing ? "autoScan.publishing" : "autoScan.retryPublish")}
+        </button>}
         {live && <span className="status-pill status-live"><Clock3 size={13} aria-hidden="true" />{t("autoDelivery.live")}</span>}
         {live && <button className="button button-secondary" type="button" onClick={onStop} disabled={loading || unavailable || stopping || run.stopping !== false} title={run.stopping == null ? t("autoScan.stopUnavailable") : undefined}>
           {stopping || run.stopping ? <LoaderCircle size={15} className="spin" aria-hidden="true" /> : <Square size={15} aria-hidden="true" />}{t(stopping || run.stopping ? "autoScan.stopping" : "autoScan.stop")}
         </button>}
-        <button className="button button-secondary" type="button" disabled={loading} onClick={onRefresh}><RefreshCw size={15} aria-hidden="true" />{t("overview.refresh")}</button>
+        <button className="button button-secondary" type="button" disabled={loading || publishing} onClick={onRefresh}><RefreshCw size={15} aria-hidden="true" />{t("overview.refresh")}</button>
       </div>
     </div>
     {loading ? <div className="loading-inline" role="status"><LoaderCircle size={18} className="spin" />{t("autoScan.loadingHistory")}</div>
@@ -59,7 +72,7 @@ export function ScanProgressPanel({ run, loading, unavailable, stopping = false,
       : run ? <div className="delivery-progress-body">
         <div className="delivery-facts">
           <div><span>{t("autoScan.status")}</span><ScanStatus run={run} /></div>
-          <div><span>{t("autoScan.currentStage")}</span><strong>{successful ? t("autoScan.completed") : labels[stages[stageIndex]] ?? run.phase}</strong></div>
+          <div><span>{t("autoScan.currentStage")}</span><strong>{run.phase === "completed" ? t("autoScan.completed") : labels[stages[stageIndex]] ?? run.phase}</strong></div>
           <div><span>{t("overview.repositories")}</span><strong>{run.repositories_scanned}</strong></div>
           <div><span>{t("autoScan.findings")}</span><strong>{run.findings.length}</strong></div>
           <div><span>{t("autoScan.started")}</span><strong>{new Date(run.started_at).toLocaleString(locale, { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</strong></div>
@@ -67,9 +80,10 @@ export function ScanProgressPanel({ run, loading, unavailable, stopping = false,
         </div>
         <ol className="delivery-stages scan-stages" aria-label={t("autoScan.stages")}>
           {stages.map((stage, index) => {
-            const active = index === stageIndex && !successful;
+            const active = !successful && !partial && index === stageIndex;
             let state: StageState = "pending";
-            if (successful || index < stageIndex) state = "complete";
+            if (partial) state = failures[stage] ? "failed" : "complete";
+            else if (successful || index < stageIndex) state = "complete";
             else if (active && live) state = "running";
             else if (active && run.state === "stopped") state = "stopped";
             else if (active && (run.state === "failed" || run.state === "completed_with_failures")) state = "failed";

@@ -466,6 +466,16 @@ export interface SettingsUpdate {
   };
 }
 
+export interface ScanJiraResult {
+  repository: string;
+  finding_id: string;
+  status: "created" | "existing" | "failed" | "unknown";
+  jira_key: string | null;
+  jira_url: string | null;
+  sprint_id: number | null;
+  detail: string;
+}
+
 export interface ScanFinding {
   title: string;
   severity: string;
@@ -480,6 +490,7 @@ export interface ScanFinding {
   validation: string;
   issue_id: string;
   issue_status: string;
+  jira_result?: ScanJiraResult | null;
   pr_url: string | null;
 }
 
@@ -495,15 +506,8 @@ export interface ScanRun {
   findings: ScanFinding[];
   failures: string[];
   hook_results: string[];
-  jira_results?: {
-    repository: string;
-    finding_id: string;
-    status: "created" | "existing" | "failed" | "unknown";
-    jira_key: string | null;
-    jira_url: string | null;
-    sprint_id: number | null;
-    detail: string;
-  }[];
+  jira_results?: ScanJiraResult[];
+  can_retry_publish?: boolean;
   html_available: boolean;
   pdf_available: boolean;
   duration_seconds: number | null;

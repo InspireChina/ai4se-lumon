@@ -23,6 +23,7 @@ export function AutoScanPage({
   const [tab, setTab] = useState<"issues" | "history">("issues");
   const [runs, setRuns] = useState<ScanRun[]>([]);
   const [starting, setStarting] = useState(false);
+  const [publishing, setPublishing] = useState<string | null>(null);
   const [stopping, setStopping] = useState<string | null>(null);
   const [historyLoading, setHistoryLoading] = useState(true);
   const [historyUnavailable, setHistoryUnavailable] = useState(false);
@@ -54,6 +55,7 @@ export function AutoScanPage({
   const hasRunningScan = runs.some((run) => run.state === "running");
   useEffect(() => {
     let cancelled = false;
+    if (publishing) return;
     let inFlight = false;
     const timer = window.setInterval(() => {
       if (inFlight || document.visibilityState !== "visible") return;
@@ -74,7 +76,7 @@ export function AutoScanPage({
         .finally(() => { inFlight = false; });
     }, hasRunningScan || starting ? 3000 : 15000);
     return () => { cancelled = true; window.clearInterval(timer); };
-  }, [hasRunningScan, starting, onError, t, workspaceId]);
+  }, [hasRunningScan, starting, publishing, onError, t, workspaceId]);
 
   const pageCount = Math.ceil(runs.length / pageSize);
   const visibleRuns = runs.slice(historyPage * pageSize, (historyPage + 1) * pageSize);
@@ -114,9 +116,25 @@ export function AutoScanPage({
     }
   }
 
+  async function retryPublish(run: ScanRun): Promise<void> {
+    if (publishing || hasRunningScan || !window.confirm(t("autoScan.retryPublishConfirm"))) return;
+    setPublishing(run.run_id);
+    onError(null);
+    try {
+      const published = await dashboardApi.retryScanPublish(workspaceId, run.run_id);
+      setRuns((history) => history.map((entry) => entry.run_id === run.run_id ? published : entry));
+    } catch (reason: unknown) {
+      onError(reason instanceof ApiError ? reason.message : t("app.dashboardRequestFailed"));
+    } finally {
+      setPublishing(null);
+    }
+  }
+
   const issues = <ScanFindingsPanel runs={runs} loading={historyLoading} unavailable={historyUnavailable} onIgnore={async (runId, findingIndex) => {
     const next = await dashboardApi.ignoreScanFinding(workspaceId, runId, findingIndex);
     setRuns(next);
+  }} onUnignore={async (runId, findingIndex) => {
+    setRuns(await dashboardApi.ignoreScanFinding(workspaceId, runId, findingIndex, false));
   }} />;
 
   const history = <section className="panel scan-history-panel">
@@ -134,7 +152,10 @@ export function AutoScanPage({
               <td className="scan-artifacts">
                 {run.html_available && <a href={`/api/workspaces/${workspaceId}/scans/${encodeURIComponent(run.run_id)}/artifacts/html`} target="_blank" rel="noreferrer"><FileText size={14} />HTML</a>}
                 {run.pdf_available && <a href={`/api/workspaces/${workspaceId}/scans/${encodeURIComponent(run.run_id)}/artifacts/pdf`} target="_blank" rel="noreferrer"><FileText size={14} />PDF</a>}
-                {!run.html_available && !run.pdf_available && "—"}
+                {run.can_retry_publish && run !== current && <button type="button" className="button button-secondary" disabled={starting || hasRunningScan || !!publishing} onClick={() => void retryPublish(run)}>
+                  {t(publishing === run.run_id ? "autoScan.publishing" : "autoScan.retryPublish")}
+                </button>}
+                {!run.html_available && !run.pdf_available && (!run.can_retry_publish || run === current) && "—"}
               </td>
             </tr>) : <tr><td colSpan={5} className="empty-table">{t("autoScan.noHistory")}</td></tr>}
           </tbody>
@@ -156,13 +177,13 @@ export function AutoScanPage({
           {onSettings && <button className="button button-secondary" type="button" onClick={onSettings}>
             <DashboardIcon name="settings" size={16} />{t("app.settings")}
           </button>}
-          <button className="button button-primary scan-start" type="button" onClick={() => void startScan()} disabled={starting || hasRunningScan}>
+          <button className="button button-primary scan-start" type="button" onClick={() => void startScan()} disabled={starting || hasRunningScan || !!publishing}>
             {starting ? <LoaderCircle size={15} className="spin" /> : <Play size={15} />}{t("autoScan.start")}
           </button>
         </div>
       </div>
 
-      <ScanProgressPanel run={current} loading={historyLoading} unavailable={historyUnavailable} stopping={stopping === current?.run_id} onStop={() => { if (current) void stopScan(current); }} onRefresh={() => setRefresh((value) => value + 1)} />
+      <ScanProgressPanel run={current} publishing={publishing === current?.run_id} busy={starting || !!publishing} onRetryPublish={() => { if (current) void retryPublish(current); }} loading={historyLoading} unavailable={historyUnavailable} stopping={stopping === current?.run_id} onStop={() => { if (current) void stopScan(current); }} onRefresh={() => setRefresh((value) => value + 1)} />
       <SectionTabs<"issues" | "history"> label={t("autoScan.title")} selected={tab} onChange={setTab} items={[
         { id: "issues", label: t("autoScan.issuesTitle"), icon: ListChecks, content: issues },
         { id: "history", label: t("autoScan.historyTitle"), icon: History, count: runs.length, content: history },

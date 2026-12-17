@@ -68,6 +68,14 @@ describe("Dashboard API", () => {
     expect(fetchMock).toHaveBeenCalledWith("/api/workspaces/workspace-1/scans/scan%20%26%20one/findings/2/ignore", {
       method: "POST", body: JSON.stringify({ ignored: true }), headers: { Accept: "application/json", "Content-Type": "application/json" },
     });
+    await dashboardApi.ignoreScanFinding("workspace-1", "scan & one", 2, false);
+    expect(fetchMock).toHaveBeenLastCalledWith("/api/workspaces/workspace-1/scans/scan%20%26%20one/findings/2/ignore", {
+      method: "POST", body: JSON.stringify({ ignored: false }), headers: { Accept: "application/json", "Content-Type": "application/json" },
+    });
+    await dashboardApi.retryScanPublish("workspace-1", "scan & one");
+    expect(fetchMock).toHaveBeenLastCalledWith("/api/workspaces/workspace-1/scans/scan%20%26%20one/retry-publish", {
+      method: "POST", headers: { Accept: "application/json" },
+    });
   });
 
   it("explicitly POSTs a manual run for the selected saved workflow", async () => {

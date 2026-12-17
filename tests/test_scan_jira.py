@@ -180,8 +180,8 @@ class _Twg:
                         "project": {"key": "TEST"},
                         "issuetype": {"name": "Bug"},
                         "summary": "[Lumon] Counter resets",
-                        "description": "Location: app\n**Finding ID:** `SCAN-APP-COUNTER`",
-                        "labels": ["lumon-auto-scan"],
+                        "description": "**位置：** app → file\n**Finding ID：** `SCAN-APP-COUNTER`",
+                        "labels": ["lumon-finding-scan-app-counter"],
                     }
                 ]
                 if self.existing
@@ -206,6 +206,9 @@ class _Twg:
         assert stat.S_IMODE(self.description_path.stat().st_mode) == 0o600
         assert "reviewed123" in description
         assert description.count("## ") == 3
+        assert "## Problem & Impact" in description and "**Trigger Steps**" in description
+        assert "## Root Cause & Fix" in description and "## Evidence & Verification" in description
+        assert "編輯" not in description and "Edit a saved record." in description
         assert "Finding ID" in description and "scan-run" in description
         if self.outcome == "no-response":
             return 1, b""
@@ -256,7 +259,7 @@ def test_auto_scan_creates_bug_in_the_discovered_sprint_and_verifies_readback(
     assert result.status == "created"
     assert result.jira_url == "https://example.atlassian.net/browse/TEST-10"
     assert result.sprint_id == 20
-    assert twg.created["summary"] == "[Lumon] 編輯記錄時計數歸零"
+    assert twg.created["summary"] == "[Lumon] Counter resets"
     assert twg.description_path and not twg.description_path.exists()
 
 
@@ -332,4 +335,31 @@ def test_auto_scan_preserves_partial_jira_results_without_retrying_creation(
     result = twg.publish(monkeypatch)
     assert result.status == status
     assert result.jira_key == ("TEST-10" if outcome == "wrong-sprint" else None)
+    assert sum(call[:2] == ("workitem", "create") for call in twg.calls) == 1
+
+
+def test_legacy_jira_draft_round_trips_without_overriding_english_fields() -> None:
+    run = _run()
+    assert ScanRun.from_payload(run.as_payload()) == run
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+def test_retry_does_not_create_again_when_jira_already_returned_a_key(
+    monkeypatch: pytest.MonkeyPatch, indexed: bool
+) -> None:
+    twg = _Twg(outcome="wrong-sprint")
+    failed = twg.publish(monkeypatch)
+    assert failed.status == "failed" and failed.jira_key == "TEST-10"
+    if not indexed:
+        twg.created.clear()
+    asyncio.run(
+        ScanJiraPublisher(_JIRA, None).publish(
+            replace(_run(), jira_results=(failed,)),
+            {},
+            record=twg.records.append,
+            check_stop=lambda: None,
+        )
+    )
+    assert twg.records[-1].status == ("existing" if indexed else "unknown")
+    assert twg.records[-1].jira_key == "TEST-10"
     assert sum(call[:2] == ("workitem", "create") for call in twg.calls) == 1

@@ -2097,7 +2097,7 @@ def test_dashboard_can_ignore_a_recorded_issue_and_reload_it(tmp_path: Path) -> 
     store.save(workspace, run)
     endpoint = f"/api/workspaces/{workspace_id}/scans/{run.run_id}/findings/0/ignore"
     assert client.post(endpoint).status_code == 422
-    assert client.post(endpoint, json={"ignored": False}).status_code == 422
+    assert client.post(endpoint, json={"ignored": "false"}).status_code == 422
     response = client.post(endpoint, json={"ignored": True})
     assert response.status_code == 200
     assert response.json()[0]["findings"][0]["issue_status"] == "ignored"
@@ -2105,6 +2105,17 @@ def test_dashboard_can_ignore_a_recorded_issue_and_reload_it(tmp_path: Path) -> 
     assert store.load(workspace, run.run_id) == run
     reloaded = _client(_service(tmp_path))
     assert reloaded.get(f"/api/workspaces/{workspace_id}/scans").json() == response.json()
+    assert (
+        reloaded.post(
+            endpoint, json={"ignored": False}, headers={"Origin": "https://untrusted.example"}
+        ).status_code
+        == 403
+    )
+    for _ in range(2):
+        restored = reloaded.post(endpoint, json={"ignored": False})
+        assert restored.json()[0]["findings"][0]["issue_status"] == "open"
+    assert not list((workspace / "lumon/runs/scans/.ignored").glob("*.json"))
+    assert store.load(workspace, run.run_id) == run
     assert (
         client.post(
             endpoint.replace("findings/0", "findings/-1"), json={"ignored": True}

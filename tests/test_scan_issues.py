@@ -169,9 +169,11 @@ def test_missing_recheck_retains_last_state_and_successful_recheck_can_reopen(
     reopened = ScanIssueReview.from_payload(_review(status="open"))
     assert reopened is not None
     store.save(tmp_path, _run(4, reviews=(reopened,)))
+    projected = store.with_ignored_findings(tmp_path, store.list(tmp_path))[-1].findings[0]
+    assert "Reopened" in projected.validation and projected.reopened_in == "scan-4"
     assert (
         store.with_ignored_findings(tmp_path, store.list(tmp_path))[-1].findings[0].issue_status
-        == "reopened"
+        == "open"
     )
 
 
@@ -442,7 +444,7 @@ def test_semantic_history_merges_and_preserves_any_ignore_after_restart(
     assert reopened is not None
     reloaded.save(tmp_path, _run(3, reviews=(reopened,)))
     known = latest_findings(reloaded.with_ignored_findings(tmp_path, reloaded.list(tmp_path)))
-    assert known[0].issue_status == ("reopened" if ignored_index is None else "ignored")
+    assert known[0].issue_status == ("open" if ignored_index is None else "ignored")
 
 
 @pytest.mark.parametrize("second", ["open", "unverified", "missing"])
@@ -509,3 +511,40 @@ def test_ignore_action_on_merged_history_uses_original_receipt_index(tmp_path: P
     known = latest_findings(store.with_ignored_findings(tmp_path, store.list(tmp_path)))
     assert len(known) == 1
     assert known[0].issue_status == "ignored"
+
+
+@pytest.mark.parametrize("legacy", ["reopened", "in_progress", "pr_open", "unverified", "open"])
+def test_old_issue_status_normalizes_on_read(legacy: str) -> None:
+    assert _finding(issue_status=legacy).issue_status == "open"
+
+
+def test_unignore_restores_legacy_and_merged_issues_without_rewriting_history(
+    tmp_path: Path,
+) -> None:
+    store = ScanRunStore()
+    original = _run(1, findings=(_finding(issue_status="ignore"), _finding(issue_id="SECOND")))
+    assert original.findings[0].issue_status == "ignored"
+    store.save(tmp_path, original)
+    match = ScanIssueMatch("app", "SECOND", "ISSUE-1", "Same cause", "master", "a" * 40)
+    store.save(tmp_path, _run(2, matches=(match,)))
+    store.ignore_finding(tmp_path, original.run_id, 0)
+    store.unignore_finding(tmp_path, original.run_id, 1)
+    visible = store.with_ignored_findings(tmp_path, store.list(tmp_path))
+    assert [item.issue_status for item in latest_findings(visible)] == ["open"]
+    assert store.load(tmp_path, original.run_id) == original
+
+
+def test_unignore_rejects_unsafe_marker_directory(tmp_path: Path) -> None:
+    from lumon.errors import PreflightError
+
+    store = ScanRunStore()
+    run = _run(1, findings=(_finding(),))
+    store.save(tmp_path, run)
+    store.ignore_finding(tmp_path, run.run_id, 0)
+    directory = tmp_path / "lumon/runs/scans/.ignored"
+    moved = tmp_path / "moved"
+    directory.rename(moved)
+    directory.symlink_to(moved, target_is_directory=True)
+    with pytest.raises(PreflightError, match="Unsafe"):
+        store.unignore_finding(tmp_path, run.run_id, 0)
+    assert len(list(moved.iterdir())) == 1

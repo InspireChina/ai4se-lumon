@@ -158,7 +158,7 @@ it("refreshes active scans, skips hidden tabs and backs off after completion", a
     expect(container.querySelector('.scan-finding-filters button[aria-pressed="true"]')?.textContent).toBe("Open 0");
     await act(async () => container.querySelectorAll<HTMLButtonElement>(".scan-finding-filters button")[2].click());
     expect(container.querySelector(".scan-finding-tags")?.textContent).toContain("Resolved");
-    expect(container.querySelector(".scan-finding dl")?.textContent).not.toContain("Latest issue recheck");
+    expect(container.querySelector(".scan-finding dl")?.textContent).toContain("Latest issue recheck");
     expect(container.querySelector(".scan-finding-ignore")).toBeNull();
     await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
     expect(list).toHaveBeenCalledTimes(2);
@@ -347,10 +347,61 @@ it("persists an ignore choice and replaces the displayed history with the server
     expect(container.querySelectorAll(".scan-finding")).toHaveLength(0);
     await act(async () => container.querySelectorAll<HTMLButtonElement>(".scan-finding-filters button")[3].click());
     expect(container.querySelector(".scan-finding .status-pill")?.textContent).toBe("Ignored");
-    expect(container.querySelector(".scan-finding-ignore")).toBeNull();
+    const restore = container.querySelector<HTMLButtonElement>(".scan-finding-ignore")!;
+    expect(restore.textContent).toBe("Unignore");
+    ignore.mockResolvedValue([run]);
+    await act(async () => restore.click());
+    expect(ignore).toHaveBeenLastCalledWith("workspace-id", "scan-1", 0, false);
+    expect(container.querySelector(".scan-finding")).toBeNull();
+    await act(async () => container.querySelectorAll<HTMLButtonElement>(".scan-finding-filters button")[1].click());
+    expect(container.querySelector(".scan-finding .status-pill")?.textContent).toBe("Open");
   } finally {
     await act(async () => root.unmount());
     list.mockRestore(); ignore.mockRestore(); confirm.mockRestore();
     vi.unstubAllGlobals(); localStorage.removeItem("lumon.locale");
+  }
+});
+
+it("retries a pending publication and updates the issue's Jira link and validation", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  localStorage.setItem("lumon.locale", "en");
+  const pending = {
+    repository: "app", finding_id: "one", status: "unknown" as const, detail: "Timeout",
+    jira_url: null, jira_key: null, sprint_id: null,
+  };
+  const finding: ScanFinding = {
+    title: "Regression", severity: "High", repository: "app", impact: "Impact", trigger: "",
+    file: "index.ts", line_range: "10", code_snippet: "", suggestion: "", root_cause: "",
+    validation: "Reopened in scan 2. Branch: main. Commit: abc.", issue_id: "one",
+    issue_status: "open", pr_url: null, jira_result: pending,
+  };
+  const run: ScanRun = {
+    run_id: "scan-1", state: "completed_with_failures", phase: "completed", started_at: "2026-10-22T00:00:00Z",
+    finished_at: null, lookback_days: 7, repositories_scanned: 1, repositories_failed: 0, findings: [finding],
+    failures: ["Jira Bugs: Timeout"], hook_results: [], html_available: false, pdf_available: false,
+    duration_seconds: 10, can_retry_publish: true, jira_results: [pending],
+  };
+  const linked = { ...pending, status: "existing" as const, jira_key: "TEST-10", jira_url: "https://test.atlassian.net/browse/TEST-10" };
+  vi.spyOn(dashboardApi, "listScans").mockResolvedValue([run]);
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  const retry = vi.spyOn(dashboardApi, "retryScanPublish").mockResolvedValue({
+    ...run, findings: [{ ...finding, jira_result: linked }], failures: [], state: "completed_with_findings",
+    jira_results: [linked], can_retry_publish: false,
+  });
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<I18nProvider><AutoScanPage workspaceId="workspace-id" onError={vi.fn()} /></I18nProvider>));
+    expect(container.querySelector(".scan-finding-meta")?.textContent).toContain("Unconfirmed");
+    expect(container.querySelector("article details")?.textContent).toContain(finding.validation);
+    const retryButton = [...container.querySelectorAll("button")].find((button) => button.textContent === "Retry Jira publish");
+    await act(async () => retryButton!.click());
+    expect(retry).toHaveBeenCalledExactlyOnceWith("workspace-id", "scan-1");
+    expect(container.querySelector(".scan-finding-meta a")?.getAttribute("href")).toBe(linked.jira_url);
+    expect(container.querySelector(".scan-finding-meta")?.textContent).toContain("Linked");
+    expect(container.textContent).not.toContain("Retry Jira publish");
+  } finally {
+    await act(async () => root.unmount());
+    vi.restoreAllMocks(); vi.unstubAllGlobals(); localStorage.clear();
   }
 });

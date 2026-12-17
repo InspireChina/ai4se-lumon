@@ -75,6 +75,34 @@ def poll(
         raise typer.Exit(code=exc.exit_code) from exc
 
 
+@scan_app.command("retry-publish")
+def retry_publish(
+    run_id: Annotated[str, typer.Option("--run-id")],
+    workspace: Annotated[Path, typer.Option("--workspace", dir_okay=True)] = Path("."),
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Retry pending Jira Bugs without repeating the review or notification."""
+
+    try:
+        root, workspace_id = _workspace_identity(workspace)
+        service = ScanService()
+        registration = service.registry.find(workspace_id)
+        if registration is None or registration.path != root:
+            raise PreflightError("The requested Workspace does not match its registration.")
+        result = service.retry_publish(workspace_id, run_id)
+        _emit(result, json_output)
+        if not json_output:
+            for item in result.jira_results:
+                typer.echo(
+                    f"{item.repository}/{item.finding_id}  {item.status}  {item.jira_key or ''}"
+                )
+        if any(item.status in {"failed", "unknown"} for item in result.jira_results):
+            raise typer.Exit(code=1)
+    except LumonError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=exc.exit_code) from exc
+
+
 @scan_app.command("history")
 def history(
     workspace: Annotated[Path, typer.Option("--workspace", dir_okay=True)] = Path("."),
@@ -84,7 +112,8 @@ def history(
 
     try:
         root, _workspace_id = _workspace_identity(workspace)
-        runs = ScanService().list_runs(root)
+        service = ScanService()
+        runs = service.run_store.with_ignored_findings(root, service.list_runs(root))
         payload = [run.as_payload() for run in runs]
         if json_output:
             typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))

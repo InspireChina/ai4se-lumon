@@ -28,7 +28,7 @@ _SPRINT_FIELD = "com.pyxis.greenhopper.jira:gh-sprint"
 _BUG_FIELDS = "summary,project,issuetype,description"
 _ISSUE_KEY = r"^[A-Z][A-Z0-9_]{1,63}-[1-9][0-9]*$"
 _UNKNOWN = "Jira Bug creation could not be confirmed. Check Jira before retrying."
-_HEADINGS = ("問題與影響", "根因與修正方向", "證據與驗證")
+_HEADINGS = ("Problem & Impact", "Root Cause & Fix", "Evidence & Verification")
 
 
 class _Board(BaseModel):
@@ -241,6 +241,14 @@ class ScanJiraPublisher:
             )
             return
 
+        # Jira search can lag behind creation. A recorded key rules out a second create.
+        for previous in run.jira_results:
+            if (previous.repository, previous.finding_id) == (
+                finding.repository,
+                finding.issue_id,
+            ) and previous.jira_key:
+                record(previous.model_copy(update={"detail": _UNKNOWN, "status": "unknown"}))
+                return
         check_stop()
         pending = _result(finding, "unknown", _UNKNOWN)
         record(pending)
@@ -293,9 +301,8 @@ class ScanJiraPublisher:
         for bug in issues:
             self._check_bug(bug, bug.key)
             description = _description_text(bug.description)
-            if (
-                _has_marker(description, "Finding ID", finding.issue_id)
-                and finding.repository in description
+            if _has_marker(description, "Finding ID", finding.issue_id) and _has_repository(
+                description, finding.repository
             ):
                 matches.append(bug.key)
             elif label in bug.labels:
@@ -364,7 +371,7 @@ class ScanJiraPublisher:
             or not _has_marker(text, "Finding ID", finding.issue_id)
             or not _has_marker(text, "Run ID", run.run_id)
             or not 0 <= headings[0] < headings[1] < headings[2]
-            or finding.repository not in text
+            or not _has_repository(text, finding.repository)
         ):
             raise PreflightError("The created Jira Bug did not match the expected finding details.")
         sprints = _validated(TypeAdapter(list[_Sprint]), payload.get(destination.sprint_field, []))
@@ -445,47 +452,47 @@ def _description_text(value: object) -> str:
     return ""
 
 
+def _has_repository(text: str, repository: str) -> bool:
+    # Historical descriptions can use localized headings and full-width punctuation.
+    return re.search(rf"(?<![\w.-]){re.escape(repository)}(?![\w.-])", text) is not None
+
+
 def _has_marker(text: str, name: str, value: str) -> bool:
     pattern = rf"{re.escape(name)}[：:]\s*(?:\*\*\s*)?`?{re.escape(value)}(?=`|\s|$)"
     return re.search(pattern, text) is not None
 
 
 def _summary(finding: ScanFinding) -> str:
-    title = (finding.jira_draft.title if finding.jira_draft else "") or finding.title
-    clean = " ".join(title.replace("\x00", "").split())
+    clean = " ".join(finding.title.replace("\x00", "").split())
     clean = re.sub(r"^(?:\[Lumon\]\s*)+", "", clean, flags=re.I)
     return f"[Lumon] {clean or 'Auto Scan finding'}"[:255]
 
 
 def _description(run: ScanRun, finding: ScanFinding, snapshot: PreparedWorktree | None) -> str:
-    draft = finding.jira_draft
-    impact = (draft.impact if draft else "") or finding.impact
-    trigger = (draft.trigger if draft else "") or finding.trigger
-    cause = (draft.root_cause if draft else "") or finding.root_cause
-    suggestion = (draft.suggestion if draft else "") or finding.suggestion
     unknown = "Not established by the scan"
     started = run.started_at.astimezone(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
     evidence = (
-        f"{finding.repository} → `{finding.file}`，{finding.line_range}"
+        f"{finding.repository} / `{finding.file}`:{finding.line_range}"
         if finding.file
         else finding.repository
     )
-    revision = f"`{snapshot.revision}`，掃描分支 `{snapshot.branch}`" if snapshot else unknown
+    revision = f"`{snapshot.revision}` on branch `{snapshot.branch}`" if snapshot else unknown
     snippet = finding.code_snippet.replace("\x00", "").strip()
     ticks = "`" * max(3, 1 + max((len(match) for match in re.findall(r"`+", snippet)), default=0))
     fragments = [
-        f"## 問題與影響\n\n{impact or unknown}",
-        f"**觸發步驟**\n\n{trigger or unknown}",
-        f"## 根因與修正方向\n\n{cause or unknown}",
+        f"## {_HEADINGS[0]}\n\n{finding.impact or unknown}",
+        f"**Trigger Steps**\n\n{finding.trigger or unknown}",
+        f"## {_HEADINGS[1]}\n\n{finding.root_cause or unknown}",
         f"{ticks}\n{snippet}\n{ticks}" if snippet else "",
-        f"**建議：** {suggestion or unknown}",
-        f"## 證據與驗證\n\n- **位置：** {evidence}\n- **相關提交：** {revision}\n"
-        "- **驗證：** 本次為靜態程式碼審閱，未執行測試或動態重現",
+        f"**Suggested Fix:** {finding.suggestion or unknown}",
+        f"## {_HEADINGS[2]}\n\n- **Location:** {evidence}\n- **Reviewed Commit:** {revision}\n"
+        "- **Verification:** Static review only. No tests or runtime reproduction. "
+        "Production impact has not been verified.",
         "---",
-        f"**掃描來源：** {started}，回溯 {run.lookback_days} 天",
-        f"**嚴重程度：** {finding.severity}",
-        f"**Finding ID：** `{finding.issue_id}`",
-        f"**Run ID：** `{run.run_id}`",
+        f"**Scan:** {started}, lookback of {run.lookback_days} days",
+        f"**Severity:** {finding.severity}",
+        f"**Finding ID:** `{finding.issue_id}`",
+        f"**Run ID:** `{run.run_id}`",
     ]
     return sanitize_output("\n\n".join(fragment for fragment in fragments if fragment)).replace(
         "\x00", ""

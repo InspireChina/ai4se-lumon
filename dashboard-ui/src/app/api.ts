@@ -424,8 +424,12 @@ export const dashboardApi = {
     return request(`/api/workspaces/${workspaceId}/scans/${encodeURIComponent(runId)}/stop`, { method: "POST" });
   },
 
-  ignoreScanFinding(workspaceId: string, runId: string, findingIndex: number): Promise<ScanRun[]> {
-    return request<ScanRun[]>(`/api/workspaces/${workspaceId}/scans/${encodeURIComponent(runId)}/findings/${findingIndex}/ignore`, { method: "POST", body: JSON.stringify({ ignored: true }) });
+  retryScanPublish(workspaceId: string, runId: string): Promise<ScanRun> {
+    return request<ScanRun>(`/api/workspaces/${workspaceId}/scans/${encodeURIComponent(runId)}/retry-publish`, { method: "POST" });
+  },
+
+  ignoreScanFinding(workspaceId: string, runId: string, findingIndex: number, ignored = true): Promise<ScanRun[]> {
+    return request<ScanRun[]>(`/api/workspaces/${workspaceId}/scans/${encodeURIComponent(runId)}/findings/${findingIndex}/ignore`, { method: "POST", body: JSON.stringify({ ignored }) });
   },
 
   testJira(workspaceId: string, settings: JiraSettings): Promise<{ success: boolean; detail: string }> {

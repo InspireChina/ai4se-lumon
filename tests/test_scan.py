@@ -23,6 +23,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from typer.testing import CliRunner
 
 from lumon.agents.agent.config import AgentConfig, AgentConfigStore
 from lumon.agents.agent.model import AgentResult
@@ -32,6 +33,7 @@ from lumon.agents.agent.runner import (
     CodexAgentRunner,
     ProgressCallback,
 )
+from lumon.cli.commands.scan import scan_app
 from lumon.dashboard.routes import create_app
 from lumon.dashboard.service import DashboardService
 from lumon.errors import AgentRuntimeError, InvalidInputError, PreflightError
@@ -40,7 +42,7 @@ from lumon.scan.model import IssueReviewStatus, ScanFinding, ScanJiraResult, Sca
 from lumon.scan.notification import build_scan_card
 from lumon.scan.report import ReportResult, write_report
 from lumon.scan.scheduler import LaunchdScanScheduler
-from lumon.scan.service import ScanRepositories, ScanService
+from lumon.scan.service import ScanRepositories, ScanService, scan_lock
 from lumon.scan.store import ScanRunStore
 from lumon.scenarios import ScenarioOverride
 from lumon.skills.installer import SkillInstaller
@@ -308,16 +310,11 @@ def test_scan_service_keeps_review_provider_neutral_and_publishes_jira_bugs(
     notification_fails: bool,
     webhook_change: str,
 ) -> None:
-    state_root = tmp_path / "state"
-    registry = WorkspaceRegistry(state_root)
-    settings_store = WorkspaceSettingsStore(state_root)
-    workspace = tmp_path / "workspace"
-    WorkspaceInitializer(
-        skill_installer=SkillInstaller(tmp_path / "skills"),
-        registry=registry,
-        settings_store=settings_store,
-    ).initialize(InitRequest(workspace, name="scan-lab"))
-    registration = registry.list()[0]
+    service, workspace, _workspace_id = _scan_service(tmp_path)
+    _configure_app(workspace)
+    settings_store = service.settings_store
+    state_root = service.state_root
+    registration = service.registry.list()[0]
     settings_store.save(
         WorkspaceSettings(
             registration.workspace_id,
@@ -388,13 +385,6 @@ def test_scan_service_keeps_review_provider_neutral_and_publishes_jira_bugs(
         return cast(AgentRunner, runner)
 
     monkeypatch.setattr("lumon.scan.service.create_agent_runner", create_runner)
-    service = ScanService(
-        state_root=state_root,
-        registry=registry,
-        settings_store=settings_store,
-        agent_config_store=AgentConfigStore(state_root),
-    )
-
     result = service.run(registration.workspace_id)
 
     assert result.state is ScanState.COMPLETED_WITH_FINDINGS
@@ -430,7 +420,8 @@ def test_scan_service_keeps_review_provider_neutral_and_publishes_jira_bugs(
     assert service.list_runs(workspace)[0].hook_results == result.hook_results
     assert len(runner.prompts) == 1
     assert "scan-result.json" in runner.prompts[0]
-    assert "jira_draft object" in runner.prompts[0]
+    assert "jira_draft" not in runner.prompts[0]
+    assert "Traditional Chinese" not in runner.prompts[0]
 
 
 _TEST_JIRA = JiraSettings("test.atlassian.net", "TEST")
@@ -482,6 +473,13 @@ def test_repository_receipt_does_not_follow_a_symlink(tmp_path: Path) -> None:
 
     assert outside.read_text(encoding="utf-8") == "preserve"
     assert json.loads(receipt.read_text(encoding="utf-8")) == {"repositories": []}
+
+
+def _configure_app(workspace: Path) -> None:
+    WorkspaceConfig(
+        "scan-recovery",
+        (RepositoryRecord("app", "https://example.test/app.git", "repos/app", "master"),),
+    ).write(WorkspaceLayout.from_root(workspace).workspace_config)
 
 
 def _scan_service(
@@ -698,11 +696,18 @@ def test_scan_never_accepts_findings_from_an_unavailable_repository(
 
     monkeypatch.setattr("lumon.scan.service.write_report", no_report)
 
+    service.settings_store.save(
+        WorkspaceSettings(
+            workspace_id, auto_scan=AutoScanSettings(create_jira_bugs=True), jira=_TEST_JIRA
+        )
+    )
+    publication = _record_jira_publication(monkeypatch)
     result = service.run(workspace_id, force=True)
 
     assert result.state == ScanState.COMPLETED_WITH_FAILURES
     assert result.repositories_scanned == 1 and result.repositories_failed == 1
     assert [finding.repository for finding in result.findings] == ["app"]
+    assert publication == [good]
     assert any("missing" in failure for failure in result.failures)
 
 
@@ -877,8 +882,10 @@ def test_scan_rechecks_old_issues_and_projects_only_evidence_backed_outcomes(
     visible = store.with_ignored_findings(workspace, service.list_runs(workspace))
     issue = next(run for run in visible if run.run_id == original.run_id).findings[0]
     assert issue.issue_status == ("resolved" if outcome == "resolved" else "open")
-    if outcome != "failed":
-        assert "Latest issue recheck" in issue.validation
+    assert "Latest issue recheck" in issue.validation
+    if not verified:
+        assert result.issue_reviews[0].evidence in issue.validation
+        assert any(result.issue_reviews[0].evidence in failure for failure in result.failures)
     assert store.load(workspace, original.run_id) == original
 
 
@@ -991,7 +998,7 @@ def test_semantic_rediscovery_does_not_repeat_reports_notifications_or_jira_bugs
     if ignored:
         assert result.issue_reviews == ()
         assert result.failures == ()
-    assert publication == ([unique] if novel and (complete_recheck or ignored) else [])
+    assert publication == ([unique] if novel else [])
     card = json.dumps(build_scan_card(result, "fake"))
     assert duplicate.title not in card
     assert (unique.title in card) is novel
@@ -1070,7 +1077,7 @@ def test_agent_filtered_duplicates_allow_new_findings_and_preserve_history(
     assert publication == [unique]
     visible = service.run_store.with_ignored_findings(workspace, service.list_runs(workspace))
     old = next(run for run in visible if run.run_id == original.run_id).findings[0]
-    assert old.issue_status == ("ignored" if ignored else "reopened")
+    assert old.issue_status == ("ignored" if ignored else "open")
     assert service.run_store.load(workspace, original.run_id) == original
 
 
@@ -1116,7 +1123,8 @@ def test_jira_publication_requires_the_switch_and_new_findings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_findings: bool, setting: str
 ) -> None:
     runner = _FakeRunner(has_findings=has_findings)
-    service, _, workspace_id = _scan_service(tmp_path, cast(AgentRunner, runner))
+    service, workspace, workspace_id = _scan_service(tmp_path, cast(AgentRunner, runner))
+    _configure_app(workspace)
     service.settings_store.save(
         WorkspaceSettings(
             workspace_id,
@@ -1150,6 +1158,7 @@ def test_jira_publication_failure_preserves_report_and_failed_result(
 ) -> None:
     runner = _FakeRunner()
     service, workspace, workspace_id = _scan_service(tmp_path, cast(AgentRunner, runner))
+    _configure_app(workspace)
     service.settings_store.save(
         WorkspaceSettings(
             workspace_id,
@@ -1173,6 +1182,13 @@ def test_jira_publication_failure_preserves_report_and_failed_result(
     assert result.jira_results[0].status == "failed"
     assert result.failures == ("Jira Bugs: Jira denied access",)
     assert service.run_store.load(workspace, result.run_id) == result
+    retried = _record_jira_publication(monkeypatch)
+    updated = service.retry_publish(workspace_id, result.run_id)
+    assert retried == list(result.findings)
+    assert updated.state == ScanState.COMPLETED_WITH_FINDINGS
+    assert not updated.failures and len(runner.prompts) == 1
+    assert updated.hook_results == result.hook_results
+    assert service.run_store.load(workspace, result.run_id) == updated
 
 
 @pytest.mark.parametrize("phase", ["review", "report", "publish", "hooks"])
@@ -1460,7 +1476,8 @@ def test_stop_during_publication_keeps_review_and_completed_jira_results(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runner = _FakeRunner()
-    service, _workspace, workspace_id = _scan_service(tmp_path, runner)
+    service, workspace, workspace_id = _scan_service(tmp_path, runner)
+    _configure_app(workspace)
     service.settings_store.save(
         WorkspaceSettings(
             workspace_id, auto_scan=AutoScanSettings(create_jira_bugs=True), jira=_TEST_JIRA
@@ -1660,3 +1677,206 @@ def test_dashboard_starts_detached_scan_and_honors_early_stop(
         pytest.fail("Scan worker did not stop")
     assert run.run_id == run_id
     assert run.state == ScanState.STOPPED
+
+
+@pytest.mark.parametrize("channel", ["cli", "dashboard"])
+def test_retry_only_pending_publications_and_preserve_other_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, channel: str
+) -> None:
+    service, workspace, workspace_id = _scan_service(tmp_path)
+    store = service.run_store
+    findings = tuple(replace(_finding(), issue_id=str(number)) for number in range(5))
+    linked = ScanJiraResult(
+        repository="app",
+        finding_id="0",
+        status="existing",
+        detail="Linked.",
+        jira_key="TEST-7",
+        jira_url="https://test.atlassian.net/browse/TEST-7",
+    )
+    run = replace(
+        ScanRun.start("retry", 7),
+        state=ScanState.COMPLETED_WITH_FAILURES,
+        phase="completed",
+        findings=findings,
+        failures=("Repository other unavailable.", "Jira Bugs: timeout"),
+        jira_results=(
+            linked,
+            ScanJiraResult(repository="app", finding_id="1", status="failed", detail="timeout"),
+            ScanJiraResult(repository="app", finding_id="2", status="unknown", detail="timeout"),
+        ),
+        html_path="report.html",
+        hook_results=("notification: sent",),
+    )
+    store.save(workspace, run)
+    store.ignore_finding(workspace, run.run_id, 4)
+    publication = _record_jira_publication(monkeypatch)
+    with pytest.raises(PreflightError, match="enable"):
+        service.retry_publish(workspace_id, run.run_id)
+    service.settings_store.save(
+        WorkspaceSettings(
+            workspace_id, auto_scan=AutoScanSettings(create_jira_bugs=True), jira=_TEST_JIRA
+        )
+    )
+    with pytest.raises(PreflightError, match="snapshots"):
+        service.retry_publish(workspace_id, run.run_id)
+    snapshot = PreparedWorktree("app", "main", "a" * 40, "a" * 40, "", "", False, False, True)
+    store.save_repository_baselines(workspace, run.run_id, {"repositories": [snapshot.to_dict()]})
+    with (
+        scan_lock(service.state_root, workspace_id),
+        pytest.raises(PreflightError, match="running"),
+    ):
+        service.retry_publish(workspace_id, run.run_id)
+    assert not publication
+    if channel == "dashboard":
+        endpoint = f"/api/workspaces/{workspace_id}/scans/retry/retry-publish"
+        with TestClient(create_app(DashboardService(state_root=service.state_root))) as client:
+            assert (
+                client.post(endpoint, headers={"Origin": "https://other.test"}).status_code == 403
+            )
+            response = client.post(endpoint)
+            assert response.status_code == 200
+            assert response.json()["findings"][1]["jira_result"]["jira_key"] == "TEST-1"
+            assert not response.json()["can_retry_publish"]
+    else:
+        monkeypatch.setenv("LUMON_HOME", str(service.state_root))
+        response = CliRunner().invoke(
+            scan_app,
+            ["retry-publish", "--workspace", str(workspace), "--run-id", run.run_id, "--json"],
+        )
+        assert response.exit_code == 0, response.output
+        assert json.loads(response.stdout)["jira_results"][1]["status"] == "created"
+    updated = store.load(workspace, run.run_id)
+    assert publication == list(findings[1:4])
+    assert updated.jira_results[0] == linked
+    assert updated == replace(
+        run, jira_results=updated.jira_results, failures=("Repository other unavailable.",)
+    )
+    with pytest.raises(PreflightError):
+        service.retry_publish(workspace_id, run.run_id)
+    assert len(publication) == 3
+
+
+def test_webhook_reports_reopened_and_unverified_legacy_issues_without_new_findings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lumon.tools.feishu_webhook import WebhookSendResult
+
+    runner = _FakeRunner(
+        review_payload={
+            "scan_status": "completed",
+            "repositories_scanned": 1,
+            "issue_matches": [],
+            "issue_reviews": [
+                {
+                    "repository": "app",
+                    "issue_id": "recurs",
+                    "status": "open",
+                    "fresh": True,
+                    "branch": "master",
+                    "revision": "a" * 40,
+                    "evidence": "Guard was removed.",
+                },
+                {
+                    "repository": "app",
+                    "issue_id": "fixed",
+                    "status": "resolved",
+                    "fresh": True,
+                    "branch": "master",
+                    "revision": "a" * 40,
+                    "evidence": "Guard now blocks the trigger.",
+                },
+                {
+                    "repository": "app",
+                    "issue_id": "pending",
+                    "status": "unverified",
+                    "evidence": "No access to dependency.",
+                },
+            ],
+        }
+    )
+    service, workspace, workspace_id = _scan_service(tmp_path, runner)
+    _configure_app(workspace)
+    service.settings_store.save(
+        WorkspaceSettings(
+            workspace_id, feishu_webhook=FeishuWebhookSettings(True, "https://example.test/hook")
+        )
+    )
+    old = replace(
+        ScanRun.start("old", 7),
+        state=ScanState.COMPLETED_WITH_FINDINGS,
+        findings=(
+            replace(_finding(), issue_id="recurs", issue_status="resolved", title="Regression"),
+            replace(_finding(), issue_id="pending", severity="Low", title="Pending guard"),
+            replace(_finding(), issue_id="fixed", title="Now fixed"),
+            replace(_finding(), issue_id="mute", title="Muted bug"),
+        ),
+        jira_results=(
+            ScanJiraResult(
+                repository="app",
+                finding_id="recurs",
+                status="existing",
+                detail="Linked.",
+                jira_key="TEST-7",
+                jira_url="https://test.atlassian.net/browse/TEST-7",
+            ),
+        ),
+    )
+    service.run_store.save(workspace, old)
+    service.run_store.ignore_finding(workspace, old.run_id, 3)
+    sent: list[str] = []
+
+    def send(_url: str, card: Mapping[str, object]) -> WebhookSendResult:
+        sent.append(json.dumps(card))
+        return WebhookSendResult(True, "sent")
+
+    monkeypatch.setattr(service.webhook_sender, "send_card", send)
+
+    def no_report(_run: ScanRun, _directory: Path) -> ReportResult:
+        return ReportResult(None, None)
+
+    monkeypatch.setattr("lumon.scan.service.write_report", no_report)
+    result = service.run(workspace_id, force=True)
+    assert result.state == ScanState.COMPLETED_WITH_FAILURES
+    assert "No access to dependency." in result.failures[0]
+    assert len(sent) == 1
+    card = sent[0]
+    assert '"template": "red"' in card and '"expanded": true' in card
+    assert "No confirmed new findings" in card and "2 Open" in card
+    assert "Regression" in card and "*(reopened)*" in card and "TEST-7" in card
+    assert "Pending guard" in card and "*(not rechecked this run)*" in card
+    assert "Now fixed" not in card and "Muted bug" not in card
+
+
+def test_card_limits_utf8_payload_and_preserves_totals() -> None:
+    huge = replace(
+        _finding(),
+        title="🔥" * 500,
+        file="🔥" * 1000,
+        code_snippet="🔥" * 12000 + "SNIPPET_END_SENTINEL",
+        impact="🔥" * 8000,
+        trigger="🔥" * 8000,
+        suggestion="🔥" * 8000,
+    )
+    run = replace(
+        ScanRun.start("size", 7),
+        state=ScanState.COMPLETED_WITH_FAILURES,
+        findings=(huge,) * 30,
+        failures=("🔥" * 2000,) * 100,
+    )
+    content = json.dumps(build_scan_card(run, "fake", (huge,) * 60), ensure_ascii=False)
+    assert len(content.encode()) <= 18_000
+    assert "60 Open" in content and "High: **30**" in content
+    assert "more unresolved issues" in content and "SNIPPET_END_SENTINEL" not in content
+    assert 1 <= content.count("Code Snippet") <= 5
+    assert "Failures (100)" in content
+
+
+@pytest.mark.parametrize(("level", "color"), [("Medium", "orange"), ("Low", "blue"), ("", "green")])
+def test_card_color_includes_legacy_severity(level: str, color: str) -> None:
+    run = replace(ScanRun.start("color", 7), state=ScanState.COMPLETED)
+    issues = (replace(_finding(), severity=level),) if level else ()
+    assert f'"template": "{color}"' in json.dumps(build_scan_card(run, "fake", issues))
+    failed = replace(run, state=ScanState.FAILED)
+    assert '"template": "red"' in json.dumps(build_scan_card(failed, "fake", issues))

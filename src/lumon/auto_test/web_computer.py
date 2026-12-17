@@ -1,4 +1,4 @@
-"""Keep native Computer Use on the recorded Playwright page and fill credentials locally."""
+"""Keep native Computer Use on the recorded Playwright page and enter text locally."""
 
 from __future__ import annotations
 
@@ -6,11 +6,11 @@ import asyncio
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Literal
 
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Locator, Page
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
 from lumon.auto_test.codex_runner import (
     COMPUTER_USE_SERVER,
@@ -27,13 +27,8 @@ from lumon.auto_test.platforms import PlatformLogin
 from lumon.errors import PreflightError
 
 
-class _FocusSession(Protocol):
-    # Playwright leaves CDP payloads untyped. Only the focus override is needed here.
-    async def send(self, method: str, params: dict[str, bool]) -> object: ...
-
-
-async def _disable_focus_emulation(session: _FocusSession) -> None:
-    await session.send("Emulation.setFocusEmulationEnabled", {"enabled": False})
+class _WebText(Record):
+    text: str = Field(min_length=1, max_length=2000, repr=False)
 
 
 class _LoginField(Record):
@@ -59,29 +54,35 @@ class WebWindow(SetupTarget):
         if self.page.is_closed():
             raise PreflightError("The Auto Test browser page closed.")
 
-    async def focused(self) -> bool:
-        await self.require_target()
-        try:
-            async with asyncio.timeout(5):
-                return (
-                    await self.page.evaluate(
-                        "document.visibilityState === 'visible' && document.hasFocus()"
-                    )
-                    is True
-                )
-        except (PlaywrightError, TimeoutError):
-            # Navigation can destroy the execution context while checking focus.
-            return False
+    def _other_pages(self) -> set[Page]:
+        browser = self.page.context.browser
+        contexts = browser.contexts if browser else [self.page.context]
+        return {
+            page
+            for context in contexts
+            for page in context.pages
+            if page is not self.page and not page.is_closed()
+        }
 
-    async def focus(self) -> None:
+    async def _select_target(self, log: RunLog | None) -> ComputerUseRecovery:
         await self.require_target()
-        try:
-            async with asyncio.timeout(10):
-                await self.page.bring_to_front()
-                while not await self.focused():
-                    await asyncio.sleep(0.1)
-        except (PlaywrightError, TimeoutError) as exc:
-            raise PreflightError("Cannot focus the original Chromium test page.") from exc
+        others = self._other_pages()
+        if others:
+            # Native actions address the app. Select the recorded page once per target turn.
+            try:
+                async with asyncio.timeout(10):
+                    await self.page.bring_to_front()
+            except (PlaywrightError, TimeoutError) as exc:
+                raise PreflightError("Cannot select the Chromium test page.") from exc
+
+        async def check_target() -> None:
+            await self.require_target()
+            if self._other_pages() - others:
+                raise PreflightError("Another Chromium page opened during the Web test.")
+
+        return ComputerUseRecovery(
+            self.require_target, log, needs_screen=True, check_target=check_target
+        )
 
     async def capture_png(self) -> bytes:
         await self.require_target()
@@ -144,9 +145,7 @@ class WebWindow(SetupTarget):
             except ValidationError:
                 raise PreflightError("Invalid Web login field.") from None
             recovery.needs_screen = True
-            if not await self.focused():
-                await self.focus()
-                return {"type": "inputText", "text": "Focus restored. Inspect the page again."}
+            await self.require_target()
             password = request.field == "password"
             value = account.username
             if password:
@@ -164,6 +163,73 @@ class WebWindow(SetupTarget):
             None,
         )
 
+    def _text_tool(
+        self, login: PlatformLogin | None, recovery: ComputerUseRecovery
+    ) -> AutoTestTool:
+        restricted: tuple[str, ...] = ()
+        if login:
+            credentials = login.placeholders()
+            restricted = (*credentials, *credentials.values(), *login.credentials.values())
+
+        async def insert(arguments: object) -> dict[str, str]:
+            try:
+                text = _WebText.model_validate(arguments).text
+            except ValidationError:
+                raise PreflightError("Invalid Web text input.") from None
+            if self.redactor(text) != text or any(item and item in text for item in restricted):
+                raise PreflightError("Use only non-credential Web text.")
+            recovery.needs_screen = True
+            await self._insert_text(text)
+            return {"type": "inputText", "text": "Check the field with get_app_state."}
+
+        return AutoTestTool(
+            "insert_web_text",
+            "Insert non-credential text at the cursor in the focused editable field.",
+            _WebText.model_json_schema(),
+            insert,
+            32,
+        )
+
+    async def _insert_text(self, text: str) -> None:
+        await self.require_target()
+        # set_content on a fresh about:blank page has an opaque origin. Never treat
+        # an empty endpoint as permission to write on an arbitrary site.
+        if self.endpoint:
+            if origin(self.page.url) != self.endpoint:
+                raise PreflightError("Enter text only on the configured QA origin.")
+        elif self.page.url != "about:blank":
+            raise PreflightError("No configured QA origin for Web text.")
+        try:
+            # Check focus and insert in the same task. A second keyboard call could
+            # send text to a different field after navigation or a focus change.
+            async with asyncio.timeout(5):
+                inserted: object = await self.page.evaluate(
+                    """({origin, text}) => {
+                        if (location.origin !== origin ||
+                            (origin === 'null' && location.href !== 'about:blank')) return false;
+                        const field = document.activeElement;
+                        if (!field?.matches(':focus') ||
+                            field.closest('[data-lumon-login], [autocomplete$="password" i]'))
+                            return false;
+                        if (field instanceof HTMLInputElement) {
+                            if (!['text', 'search', 'email', 'tel', 'url'].includes(field.type))
+                                return false;
+                        } else if (!(field instanceof HTMLTextAreaElement)) {
+                            const selection = document.getSelection();
+                            if (!field.isContentEditable || !selection ||
+                                !field.contains(selection.anchorNode) ||
+                                !field.contains(selection.focusNode)) return false;
+                        }
+                        if (field.disabled || field.readOnly) return false;
+                        return document.execCommand('insertText', false, text);
+                    }""",
+                    {"origin": self.endpoint or "null", "text": text},
+                )
+        except (PlaywrightError, TimeoutError):
+            raise PreflightError("Could not enter Web text.") from None
+        if inserted is not True:
+            raise PreflightError("Click an editable non-password field on the QA page.")
+
     async def explore(
         self,
         codex: CodexTestRunner,
@@ -176,14 +242,10 @@ class WebWindow(SetupTarget):
         instructions: str,
         timeout: float | None = None,
     ) -> WebReply:
-        await self.require_target()
-        # Playwright enables focus emulation by default, even for background tabs.
-        cdp = await self.page.context.new_cdp_session(self.page)
-        await _disable_focus_emulation(cdp)
-        await self.focus()
-        recovery = ComputerUseRecovery(self.focus, log, needs_screen=True, focused=self.focused)
+        recovery = await self._select_target(log)
         async with codex.session(computer_use=self.host, workspace=workspace) as session:
             session.recovery = recovery
+            session.local_tools = (self._text_tool(login, recovery),)
             reply = await session.turn(
                 prompt,
                 self._login_tool(login, recovery),
@@ -192,13 +254,14 @@ class WebWindow(SetupTarget):
                     f"Use Computer Use with app={json.dumps(self.host.target)} on the current QA "
                     "page only. Start with get_app_state. Stay in this tab. Never use browser "
                     "chrome, DevTools or reveal credentials. Judge only visible evidence. "
-                    + instructions
+                    "For Chinese or other non-ASCII text, click the field, use insert_web_text, "
+                    "then verify with get_app_state. Never use it for credentials. " + instructions
                 ),
                 timeout=timeout,
             )
+            if recovery.check_target:
+                await recovery.check_target()
             confirmed = (
-                not recovery.needs_screen
-                and COMPUTER_USE_SERVER in session.successful_mcp_servers
-                and await self.focused()
+                not recovery.needs_screen and COMPUTER_USE_SERVER in session.successful_mcp_servers
             )
             return WebReply(reply, confirmed, recovery.uncertain_action)

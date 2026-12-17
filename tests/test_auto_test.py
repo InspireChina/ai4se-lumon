@@ -311,9 +311,8 @@ _PASS = '{"status":"passed","detail":"Saved"}'
 def _window() -> WebWindow:
     page = Mock(spec=Page, frames=[], url="https://qa.example.test")
     page.is_closed.return_value = False
-    page.evaluate = AsyncMock(return_value=True)
-    page.bring_to_front = AsyncMock()
-    page.context.new_cdp_session = AsyncMock(return_value=Mock(send=AsyncMock()))
+    page.context.browser = None
+    page.context.pages = [page]
     page.screenshot = AsyncMock(return_value=_PNG)
     return WebWindow(page, _HOST, page.url, Redactor())
 
@@ -4795,6 +4794,7 @@ def test_public_preflight_and_cli_report_only_credential_presence(
         yield cast(
             Browser, Mock(spec=Browser, version="fixture", new_page=AsyncMock(return_value=page))
         )
+        page.bring_to_front.assert_not_awaited()
 
     monkeypatch.setattr("lumon.auto_test.preflight.local_chromium", chromium)
     monkeypatch.setattr("lumon.auto_test.preflight.chromium_host", Mock(return_value=_HOST))

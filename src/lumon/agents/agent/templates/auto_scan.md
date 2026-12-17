@@ -116,7 +116,8 @@ Add this field to the result JSON alongside findings and failures:
 Lumon preserves original scan receipts and reports. It records these rechecks
 separately and projects the latest issue status plus evidence into Dashboard
 history. Missing or invalid required rechecks stay unverified, never implicitly resolved,
-and make the scan incomplete. Only complete reviews are eligible for Jira publication.
+and make the scan incomplete. Lumon can still publish confirmed new findings
+from verified snapshots when other repositories or rechecks fail.
 
 ## Semantic identity and duplicates
 

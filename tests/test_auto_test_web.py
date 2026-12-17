@@ -9,7 +9,8 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from playwright.async_api import Browser, Page
+from playwright.async_api import Browser, Page, async_playwright
+from playwright.async_api import Error as PlaywrightError
 from pydantic import SecretStr
 
 from lumon.auto_test import codex_runner
@@ -88,10 +89,10 @@ class _BrowserStory:
         self.root = root
         self.page = Mock(spec=Page, url=_URL, frames=[])
         self.page.is_closed.return_value = False
-        self.page.evaluate = AsyncMock(return_value=True)
+        self.page.evaluate = AsyncMock(return_value=False)
         self.page.bring_to_front = AsyncMock()
-        self.cdp = Mock(send=AsyncMock())
-        self.page.context.new_cdp_session = AsyncMock(return_value=self.cdp)
+        self.page.context.pages = [self.page]
+        self.page.context.browser.contexts = [self.page.context]
         self.actions = AsyncMock(return_value=_IMAGE)
         self.model = AsyncMock(return_value="{}")
         self.scope = CodexTestSession(CodexTool("fake"), root, computer_use=_HOST)
@@ -126,7 +127,7 @@ class _BrowserStory:
 
 
 async def _call(qa: AutoTestTool, name: str, **arguments: str) -> dict[str, str]:
-    if name != "fill_web_login":
+    if name not in {"fill_web_login", "insert_web_text"}:
         name = "computer-use/" + name
         arguments.setdefault("app", _HOST.value)
     return await qa.handle({"tool": name, "arguments_json": json.dumps(arguments)})
@@ -150,25 +151,20 @@ def test_web_native_shortcuts_require_fresh_images_and_reject_other_apps(tmp_pat
 
     worker.model.side_effect = model
     assert worker.explore()
-    worker.cdp.send.assert_awaited_once_with(
-        "Emulation.setFocusEmulationEnabled", {"enabled": False}
-    )
+    worker.page.context.new_cdp_session.assert_not_called()
+    worker.page.bring_to_front.assert_not_awaited()
+    worker.page.evaluate.assert_not_awaited()
+    assert worker.scope.recovery and worker.scope.recovery.reconnections == 0
     assert worker.actions.await_count == 21
     worker.actions.assert_awaited_with("press_key", {"app": _HOST.value, "key": "CMD+A"})
 
 
-@pytest.mark.parametrize("failure", ["disconnect", "timeout", "focus"])
+@pytest.mark.parametrize("failure", [CodexRpcError, TimeoutError, OSError])
 def test_web_recovery_never_replays_a_click(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: type[Exception]
 ) -> None:
     worker = _BrowserStory(tmp_path)
-    if failure == "focus":
-        worker.page.evaluate.side_effect = [True, True, True, False, True, True, True, True]
-    else:
-        worker.actions.side_effect = [
-            _IMAGE,
-            TimeoutError() if failure == "timeout" else CodexRpcError(),
-        ]
+    worker.actions.side_effect = [_IMAGE, failure()]
     after = AsyncMock(return_value=_IMAGE)
     monkeypatch.setattr(codex_runner, "CodexRpc", Mock(return_value=_rpc(after)))
     monkeypatch.setattr(worker.scope, "_start_thread", AsyncMock(return_value="second"))
@@ -176,7 +172,7 @@ def test_web_recovery_never_replays_a_click(
     async def model(prompt: str, qa: AutoTestTool, *args: object, **kwargs: object) -> str:
         await _call(qa, "get_app_state")
         message = (await _call(qa, "click"))["text"]
-        assert ("Action not sent" if failure == "focus" else "Do not repeat") in message
+        assert "Do not repeat" in message
         assert "get_app_state" in (await _call(qa, "click"))["text"]
         assert not worker.scope.successful_mcp_servers
         assert (await _call(qa, "get_app_state"))["type"] == "inputImage"
@@ -184,11 +180,258 @@ def test_web_recovery_never_replays_a_click(
 
     worker.model.side_effect = model
     assert worker.explore()
-    assert worker.page.bring_to_front.await_count == 2
+    worker.page.bring_to_front.assert_not_awaited()
     worker.page.goto.assert_not_called()
-    assert worker.actions.await_count == (1 if failure == "focus" else 2)
+    assert worker.actions.await_count == 2
     after.assert_awaited_once_with("get_app_state", {"app": _HOST.value})
-    assert worker.scope.recovery and worker.scope.recovery.uncertain_action == (failure != "focus")
+    assert worker.scope.recovery and worker.scope.recovery.uncertain_action
+
+
+def test_web_selects_only_competing_live_pages_and_stops_on_popup(tmp_path: Path) -> None:
+    worker = _BrowserStory(tmp_path)
+    other = Mock(spec=Page)
+    other.is_closed.return_value = True
+    worker.page.context.browser.contexts.append(Mock(pages=[other]))
+
+    async def observe(prompt: str, qa: AutoTestTool, *args: object, **kwargs: object) -> str:
+        await _call(qa, "get_app_state")
+        await _call(qa, "click")
+        return "{}"
+
+    worker.model.side_effect = observe
+    assert worker.explore()
+    worker.page.bring_to_front.assert_not_awaited()
+    other.is_closed.return_value = False
+    assert worker.explore()
+    worker.page.bring_to_front.assert_awaited_once()
+
+    async def popup(prompt: str, qa: AutoTestTool, *args: object, **kwargs: object) -> str:
+        await _call(qa, "get_app_state")
+        worker.page.context.pages.append(Mock(is_closed=Mock(return_value=False)))
+        await _call(qa, "click")
+        return "{}"
+
+    worker.model.side_effect = popup
+    with pytest.raises(PreflightError, match="Another Chromium page"):
+        worker.explore()
+    assert worker.actions.await_count == 5
+    assert worker.scope.recovery and worker.scope.recovery.reconnections == 0
+
+
+def test_web_only_screen_errors_reconnect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    worker = _BrowserStory(tmp_path)
+    error = {"isError": True, "content": [{"type": "text", "text": "private"}]}
+    worker.actions.side_effect = [_IMAGE, error, error]
+    after = AsyncMock(return_value=_IMAGE)
+    monkeypatch.setattr(codex_runner, "CodexRpc", Mock(return_value=_rpc(after)))
+    monkeypatch.setattr(worker.scope, "_start_thread", AsyncMock(return_value="second"))
+
+    async def model(prompt: str, qa: AutoTestTool, *args: object, **kwargs: object) -> str:
+        await _call(qa, "get_app_state")
+        recovery = worker.scope.recovery
+        assert recovery
+        assert "get_app_state" in (await _call(qa, "click"))["text"]
+        assert recovery.needs_screen and recovery.reconnections == 0
+        assert "private" not in (await _call(qa, "get_app_state"))["text"]
+        assert recovery.needs_screen and not recovery.uncertain_action
+        assert not worker.scope.successful_mcp_servers
+        assert (await _call(qa, "get_app_state"))["type"] == "inputImage"
+        return "{}"
+
+    worker.model.side_effect = model
+    assert worker.explore()
+    assert worker.scope.recovery and worker.scope.recovery.reconnections == 1
+    worker.page.bring_to_front.assert_not_awaited()
+
+
+def test_web_reconnect_stops_if_the_page_closed_during_dispatch(tmp_path: Path) -> None:
+    worker = _BrowserStory(tmp_path)
+
+    async def disconnect(*args: object) -> None:
+        worker.page.is_closed.return_value = True
+        raise CodexRpcError()
+
+    async def model(prompt: str, qa: AutoTestTool, *args: object, **kwargs: object) -> str:
+        await _call(qa, "get_app_state")
+        return "{}"
+
+    worker.actions.side_effect = disconnect
+    worker.model.side_effect = model
+    with pytest.raises(PreflightError, match="closed"):
+        worker.explore()
+    worker.page.bring_to_front.assert_not_awaited()
+    worker.actions.assert_awaited_once()
+
+
+def test_web_does_not_send_unfiltered_native_tools_to_a_model(tmp_path: Path) -> None:
+    worker = _BrowserStory(tmp_path)
+    worker.scope.story = None
+    with pytest.raises(PreflightError, match="story"):
+        worker.explore()
+    worker.actions.assert_not_awaited()
+
+
+def test_web_text_limit_applies_across_screen_checks(tmp_path: Path) -> None:
+    worker = _BrowserStory(tmp_path)
+    worker.page.evaluate.return_value = True
+
+    async def model(prompt: str, qa: AutoTestTool, *args: object, **kwargs: object) -> str:
+        for _ in range(33):
+            await _call(qa, "get_app_state")
+            await _call(qa, "insert_web_text", text="測試")
+        return "{}"
+
+    worker.model.side_effect = model
+    with pytest.raises(PreflightError, match="call limit"):
+        worker.explore()
+    assert worker.page.evaluate.await_count == 32
+
+
+@pytest.mark.parametrize("verify", [False, True])
+def test_web_inserts_chinese_locally_and_requires_a_fresh_screen(
+    tmp_path: Path, verify: bool
+) -> None:
+    worker = _BrowserStory(tmp_path)
+    worker.page.evaluate.return_value = True
+    text = "【活動通知】明天 10:00 見！📣"
+
+    async def model(prompt: str, qa: AutoTestTool, *args: object, **kwargs: object) -> str:
+        assert "insert_web_text" in prompt and "non-ASCII" in prompt
+        assert "get_app_state" in (await _call(qa, "insert_web_text", text=text))["text"]
+        worker.page.evaluate.assert_not_awaited()
+        await _call(qa, "get_app_state")
+        await _call(qa, "click")
+        reply = await _call(qa, "insert_web_text", text=text)
+        assert "get_app_state" in reply["text"] and text not in reply["text"]
+        assert "get_app_state" in (await _call(qa, "click"))["text"]
+        if verify:
+            assert (await _call(qa, "get_app_state"))["type"] == "inputImage"
+        return "{}"
+
+    worker.model.side_effect = model
+    assert worker.explore() == verify
+    worker.page.evaluate.assert_awaited_once()
+    assert worker.page.evaluate.await_args.args[1] == {"origin": _URL, "text": text}
+    assert text not in (tmp_path / "run.log").read_text()
+    assert [call.args[0] for call in worker.actions.await_args_list] == (
+        ["get_app_state", "click"] + (["get_app_state"] if verify else [])
+    )
+
+
+def test_web_text_rejects_secrets_and_invalid_targets_without_echo(tmp_path: Path) -> None:
+    worker = _BrowserStory(tmp_path)
+    worker.window = WebWindow(worker.page, _HOST, _URL, Redactor(passwords=("private-other",)))
+    account = SavedLoginProfile(username="private.user", password=SecretStr("private-password"))
+    login = PlatformLogin((), {}, (("QA-1-1-1", account),), "QA-1-1-1")
+
+    async def model(prompt: str, qa: AutoTestTool, *args: object, **kwargs: object) -> str:
+        assert "private" not in prompt and "fill_web_login" in prompt
+        await _call(qa, "get_app_state")
+        for text in (
+            "",
+            "字" * 2001,
+            "private.user",
+            "活動private-password",
+            "private-other",
+            "{{QA-1-1-1.password}}",
+            "token=private-token",
+        ):
+            with pytest.raises(PreflightError) as caught:
+                await _call(qa, "insert_web_text", text=text)
+            assert "private" not in str(caught.value)
+        with pytest.raises(PreflightError, match="Invalid"):
+            await _call(qa, "insert_web_text", text="通知", selector="#other")
+        worker.page.url = "https://other.example.test"
+        with pytest.raises(PreflightError, match="origin"):
+            await _call(qa, "insert_web_text", text="通知")
+        worker.page.evaluate.assert_not_awaited()
+        worker.page.url = _URL
+        await _call(qa, "get_app_state")
+        with pytest.raises(PreflightError, match="non-password"):
+            await _call(qa, "insert_web_text", text="通知")
+        await _call(qa, "get_app_state")
+        worker.page.evaluate.side_effect = PlaywrightError("private error")
+        with pytest.raises(PreflightError, match="Could not enter") as caught:
+            await _call(qa, "insert_web_text", text="通知")
+        assert "private" not in str(caught.value)
+        return "{}"
+
+    worker.model.side_effect = model
+    assert not worker.explore(login)
+    assert "private" not in (tmp_path / "run.log").read_text()
+
+
+def test_web_text_without_endpoint_is_limited_to_blank_pages(tmp_path: Path) -> None:
+    worker = _BrowserStory(tmp_path)
+    worker.window = WebWindow(worker.page, _HOST, "", Redactor())
+    worker.page.evaluate.return_value = True
+
+    async def model(prompt: str, qa: AutoTestTool, *args: object, **kwargs: object) -> str:
+        for url in (_URL, "data:text/html,<input>"):
+            worker.page.url = url
+            await _call(qa, "get_app_state")
+            with pytest.raises(PreflightError, match="origin"):
+                await _call(qa, "insert_web_text", text="通知")
+        worker.page.url = "about:blank"
+        await _call(qa, "get_app_state")
+        await _call(qa, "insert_web_text", text="通知")
+        return "{}"
+
+    worker.model.side_effect = model
+    assert not worker.explore()
+    worker.page.evaluate.assert_awaited_once()
+    assert worker.page.evaluate.await_args.args[1]["origin"] == "null"
+
+
+def test_web_text_in_chromium_edits_only_the_focused_field(tmp_path: Path) -> None:
+    worker = _BrowserStory(tmp_path)
+    text = "【活動通知】明天見！"
+
+    async def model(prompt: str, qa: AutoTestTool, *args: object, **kwargs: object) -> str:
+        page = worker.window.page
+        for selector in ("#plain", "textarea", "div"):
+            await page.locator(selector).click()
+            await _call(qa, "get_app_state")
+            await _call(qa, "insert_web_text", text=text)
+        assert await page.locator("#plain").input_value() == text
+        assert await page.locator("textarea").input_value() == text
+        assert await page.locator("div").inner_text() == text
+        for selector in ("[type=password]", "[readonly]", "[data-lumon-login]", "button"):
+            await page.locator(selector).click()
+            await _call(qa, "get_app_state")
+            with pytest.raises(PreflightError, match="non-password"):
+                await _call(qa, "insert_web_text", text=text)
+        assert await page.locator("[type=password]").input_value() == ""
+        return "{}"
+
+    async def exercise() -> None:
+        async with async_playwright() as playwright:
+            try:
+                browser = await playwright.chromium.launch(timeout=10000)
+            except PlaywrightError as exc:
+                if "bootstrap_check_in" in str(exc) or "Executable doesn't exist" in str(exc):
+                    pytest.skip("Local Chromium is unavailable or sandboxed.")
+                raise
+            async with browser:
+                page = await browser.new_page()
+                await page.set_content(
+                    '<input id="plain"><textarea></textarea><div contenteditable></div>'
+                    '<input type="password"><input readonly><input data-lumon-login>'
+                    "<button>Go</button>"
+                )
+                worker.window = WebWindow(page, _HOST, "", Redactor())
+                worker.model.side_effect = model
+                await worker.window.explore(
+                    Mock(spec=CodexTestRunner, session=worker.session),
+                    tmp_path,
+                    login=None,
+                    log=None,
+                    prompt="QA",
+                    schema={},
+                    instructions="Explore",
+                )
+
+    asyncio.run(exercise())
 
 
 def test_web_rejects_text_only_evidence_and_closed_pages(tmp_path: Path) -> None:
@@ -234,6 +477,8 @@ def test_web_login_requires_a_local_masked_input_and_new_observation(tmp_path: P
 
     worker.model.side_effect = model
     assert not worker.explore(login)
+    worker.page.bring_to_front.assert_not_awaited()
+    worker.page.evaluate.assert_not_awaited()
     worker.page.locator.assert_called_with("input:focus")
     field.fill.assert_awaited_once_with("private-password", timeout=15000)
     assert "private" not in (tmp_path / "run.log").read_text()
