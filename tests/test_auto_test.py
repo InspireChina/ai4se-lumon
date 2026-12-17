@@ -823,6 +823,7 @@ def test_web_and_ios_mesh_builds_and_records_the_selected_custom_app(
             "steps": (
                 Step(platform="web", target=admin, action="Save the draft in Admin."),
                 Step(platform="ios", target=mobile, action="Open the draft in the app."),
+                Step(platform="web", target=admin, action="Remove this draft."),
             ),
         }
     )
@@ -922,6 +923,11 @@ def test_web_and_ios_mesh_builds_and_records_the_selected_custom_app(
         ) -> str:
             if computer_use == _HOST:
                 assert tool is None and workspace == root
+                if json.loads(prompt)["web_scenario"] == ["Remove this draft."]:
+                    assert json.loads(prompt)["prior_observations"][-1]["target"] == mobile
+                    scope.recovery.needs_screen = False
+                    events.append("Web cleanup")
+                    return _PASS
                 assert json.loads(prompt)["web_scenario"] == ["Save the draft in Admin."]
                 assert "Open the draft in the app." not in prompt
                 assert "screenshot" not in options
@@ -974,12 +980,9 @@ def test_web_and_ios_mesh_builds_and_records_the_selected_custom_app(
     assert [(item.platform, item.target, item.matched) for item in result.observations] == [
         ("web", admin, True),
         ("ios", mobile, not missed),
+        ("web", admin, True),
     ] * attempts
     assert result.observations[1].expected == case.expected
-    web_execution = [
-        "Web step",
-        "finish Web video",
-    ]
     ios_execution = [
         "launch",
         "open",
@@ -993,8 +996,10 @@ def test_web_and_ios_mesh_builds_and_records_the_selected_custom_app(
         "create",
         "bootstatus",
         "install",
-        *web_execution,
+        "Web step",
         *ios_execution,
+        "Web cleanup",
+        "finish Web video",
     ]
     assert events == [*expected_events, "shutdown", "delete"]
     artifacts = {(item.target, item.kind): item for item in result.artifacts}
@@ -3236,7 +3241,10 @@ def test_dashboard_workflow_saves_a_sequence_and_uses_it_for_planning(
     assert "@startuml\nAlice -> Bob: Group cases by behavior\n@enduml\n" in instructions
     assert "Editor comment" not in instructions
     assert "A database is optional" in instructions
-    assert all(method in instructions for method in ("lookup", "fixture", "portal", "mock_api"))
+    assert "portal" not in instructions.lower()
+    assert all(
+        method in instructions for method in ("lookup", "fixture", "Computer Use", "mock_api")
+    )
     assert "Legacy guidance for case planning." not in runner.turn.await_args_list[-1].args[0]
     assert "Legacy guidance for case planning." in legacy.read_text(encoding="utf-8")
 

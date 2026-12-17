@@ -28,7 +28,7 @@ function setup() {
   const dirty = vi.fn();
   function Panel({ project }: { project: string }) {
     const board = useJiraColumns("ws", saved.jira_site, project);
-    return <AutoTestSettingsPanel board={board} settings={saved} onSave={save} onDirtyChange={dirty} />;
+    return <AutoTestSettingsPanel workspaceId="ws" board={board} settings={saved} onSave={save} onDirtyChange={dirty} />;
   }
   const render = (project: string) => act(async () => {
     root.render(<I18nProvider><Panel project={project} /></I18nProvider>);
@@ -92,6 +92,29 @@ it("ignores late results from the old project and never substitutes the first co
     expect(ui.mount.textContent).toContain("no longer on the board");
     expect(ui.dirty).toHaveBeenLastCalledWith(false);
     expect(ui.save).not.toHaveBeenCalled();
+  } finally {
+    await ui.unmount();
+  }
+});
+
+it("runs environment checks only on request inside test tools", async () => {
+  vi.spyOn(dashboardApi, "autoTestJiraColumns").mockResolvedValue(choices);
+  const check = vi.spyOn(dashboardApi, "autoTestPreflight").mockResolvedValue({
+    ready: false, checks: [{ name: "iOS", status: "blocked", detail: "Check Computer Use" }],
+    qa_variables: { LUMON_QA_PASSWORD: false },
+  });
+  const ui = setup();
+  try {
+    await ui.render("TEST");
+    const tools = ui.mount.querySelector("details")!;
+    expect(tools.open).toBe(false);
+    expect(check).not.toHaveBeenCalled();
+    await act(async () => tools.querySelector("summary")!.click());
+    await act(async () => tools.querySelector("button")!.click());
+    expect(check).toHaveBeenCalledWith("ws");
+    expect(tools.textContent).toContain("Check Computer Use");
+    expect(tools.textContent).toContain("LUMON_QA_PASSWORDMissing");
+    expect(tools.textContent).toContain("Workflow");
   } finally {
     await ui.unmount();
   }

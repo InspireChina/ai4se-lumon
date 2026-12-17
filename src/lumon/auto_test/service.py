@@ -50,6 +50,7 @@ from lumon.auto_test.diagnostics import (
     redact_diagnostic,
     report_text,
 )
+from lumon.auto_test.fixtures import CleanupError
 from lumon.auto_test.ios_computer import approved_link, open_qa_link
 from lumon.auto_test.ios_host import IosHost
 from lumon.auto_test.ios_preview import IosPreview
@@ -74,6 +75,7 @@ from lumon.auto_test.model import (
     PollResult,
     PreflightReport,
     Record,
+    Step,
     TestRun,
     VisualStatus,
     platform_label,
@@ -447,7 +449,9 @@ class AutoTestService:
             )
         else:
             run = store.load(run.run_id)
-            tested = any(result.status in {"passed", "failed", "review"} for result in run.results)
+            tested = any(
+                result.status in {"passed", "failed", "review"} for result in run.primary_results
+            )
             run = run.model_copy(update={"status": "completed" if tested else "blocked"})
         finally:
             await sources.close()
@@ -707,7 +711,7 @@ async def _append_follow_up(builds: _CaseBuilds, agent: StoryAgent, goal: str) -
 
 
 def _execution_plan(plan: CasePlan, *, start: int = 1) -> CasePlan:
-    # Keep only the requirement in receipts. Raw mock payloads and portal instructions
+    # Keep only the requirement in receipts. Raw preparation options
     # are execution inputs and must not be persisted or published.
     plan = plan.model_copy(
         update={
@@ -749,7 +753,7 @@ def _missing_probes(
         try:
             kinds: set[TestEnvironment] = set()
             for platform, target in case.targets():
-                _, kind = _planned_target(settings, planned, platform, target)
+                _, kind, _ = _planned_target(settings, planned, platform, target)
                 if kind is not None:
                     kinds.add(kind)
             backend_probes(settings, case.backend_repositories, kinds)
@@ -760,7 +764,11 @@ def _missing_probes(
 
 def _planned_target(
     settings: AutoTestSettings, planned: PlannedTest, platform: Platform, target: str | None
-) -> tuple[WebChoice | MobileEnvironmentChoice | None, TestEnvironment | None]:
+) -> tuple[
+    WebChoice | MobileEnvironmentChoice | None,
+    TestEnvironment | None,
+    tuple[PlatformProfile, PlatformEnvironment] | None,
+]:
     """Use the same target and environment for probe validation and building."""
     if platform == "web":
         web = _target_choice(
@@ -773,7 +781,7 @@ def _planned_target(
         selection = select_web_environment(settings, web, target_name=target)
         fallback = web or settings.web
         kind = fallback.environment if fallback else None
-        return web, selection[1].kind if selection else kind
+        return web, selection[1].kind if selection else kind, selection
     if platform == "android":
         android = _target_choice(
             settings,
@@ -783,7 +791,7 @@ def _planned_target(
             select_android_environment,
         )
         selection = select_android_environment(settings, android, target_name=target)
-        return android, selection[1].kind if selection else None
+        return android, selection[1].kind if selection else None, selection
     ios = _target_choice(
         settings,
         target,
@@ -793,7 +801,7 @@ def _planned_target(
     )
     selection = select_ios_environment(settings, ios, target_name=target)
     legacy = ios_environment(settings.ios) if settings.ios else None
-    return ios, selection[1].kind if selection else legacy
+    return ios, selection[1].kind if selection else legacy, selection
 
 
 @dataclass(slots=True)
@@ -804,6 +812,7 @@ class _CaseBuilds:
     fixture_root: Path | None
     built: set[PlatformTarget] = field(default_factory=set[PlatformTarget])
     blockers: dict[PlatformTarget, str] = field(default_factory=dict[PlatformTarget, str])
+    unresolved_cleanup: set[int] = field(default_factory=set[int])
 
     @asynccontextmanager
     async def prepare(
@@ -820,10 +829,11 @@ class _CaseBuilds:
             yield PreparedCase(case)
             return
         self.progress.update(phase="preparing")
-        kinds: set[TestEnvironment | None] = {
-            _planned_target(self.runtime.settings, self.planned, *target)[1]
+        targets = tuple(
+            _planned_target(self.runtime.settings, self.planned, *target)
             for target in case.targets()
-        }
+        )
+        kinds: set[TestEnvironment | None] = {kind for _, kind, _ in targets}
         kind = next(iter(kinds), None)
         if kind is None or len(kinds) != 1:
             raise PreflightError("Test data needs a single verified QA environment.")
@@ -834,6 +844,9 @@ class _CaseBuilds:
             self.fixture_root,
             kind,
             f"qa-{run.run_id.hex}-{run.results[index].case_id}-{attempt}",
+            selections=tuple(
+                (selection[0].name, selection[1].name) for _, _, selection in targets if selection
+            ),
         )
         async with session.prepare(case, rejected=rejected) as prepared:
             assert run.plan
@@ -865,7 +878,7 @@ class _CaseBuilds:
     async def _build(self, selected: PlatformTarget) -> None:
         platform, target = selected
         async with asyncio.timeout(BUILD_TIMEOUT_SECONDS):
-            choice, _ = _planned_target(self.runtime.settings, self.planned, platform, target)
+            choice, _, _ = _planned_target(self.runtime.settings, self.planned, platform, target)
             identity = await self.runtime.build(platform, choice=choice, target_name=target)
         self.record_build(selected, identity)
 
@@ -912,6 +925,46 @@ def _target_choice[Choice](
     return legacy if default[0].name == target else None
 
 
+def _covers_blocked_case(original: Case, follow_up: Case) -> bool:
+    # An AC may have independent negative paths, roles and backend checks.
+    return (
+        set(original.ac_refs) <= set(follow_up.ac_refs)
+        and original.primary_platform == follow_up.primary_platform
+        and original.path == follow_up.path
+        and set(original.targets()) <= set(follow_up.targets())
+        and original.web_login_account == follow_up.web_login_account
+        and original.ios_login_account == follow_up.ios_login_account
+        and original.android_login_account == follow_up.android_login_account
+        and set(original.backend_repositories) <= set(follow_up.backend_repositories)
+        and set(original.capability_checks) <= set(follow_up.capability_checks)
+    )
+
+
+def _supersede_blockers(builds: _CaseBuilds, results: list[CaseResult], index: int) -> None:
+    replacement = results[index]
+    if replacement.status != "passed" or replacement.simulated is not False:
+        return
+    cases = builds.planned.plan.cases
+    follow_up = cases[index]
+    candidates: list[int] = []
+    for position, earlier in enumerate(results[:index]):
+        if earlier.status != "blocked" or earlier.superseded_by or earlier.question:
+            continue
+        if position in builds.unresolved_cleanup:
+            continue
+        if _covers_blocked_case(cases[position], follow_up):
+            candidates.append(position)
+
+    # A single AC can describe several distinct outcomes. Do not retire all of them
+    # on a single pass when the intended replacement is ambiguous.
+    if len(candidates) > 1:
+        candidates = [i for i in candidates if cases[i].expected == follow_up.expected]
+    for position in candidates:
+        results[position] = results[position].model_copy(
+            update={"superseded_by": replacement.case_id}
+        )
+
+
 async def _execute_cases(
     builds: _CaseBuilds,
     codex: CodexTestRunner,
@@ -941,9 +994,13 @@ async def _execute_cases(
                 progress.update(results=tuple(results))
                 raise
         results[index] = result
-        detail = progress.run.detail
+        if start:
+            _supersede_blockers(builds, results, index)
+        detail = next(
+            (r.detail for r in reversed(results) if r.status == "blocked" and not r.superseded_by),
+            "",
+        )
         if result.status == "blocked":
-            detail = result.detail
             progress.log.append(f"{case_id} blocked: {detail}\n")
         progress.update(
             results=tuple(results),
@@ -1058,6 +1115,8 @@ async def _test_case(
             )
         ) from exc
     except (LumonError, *_DRIVER_ERRORS, TimeoutError) as exc:
+        if isinstance(exc, CleanupError):
+            builds.unresolved_cleanup.add(index)
         status, detail = "blocked", diagnostic_detail(case_id, exc, runtime.redactor)
     if rejected and rejected.reason not in detail:
         detail = f"Initial prerequisite rejected · {rejected.reason}. {detail}"
@@ -1167,34 +1226,7 @@ async def _attempt(
         paths[platform, target] = evidence / name
     files = _AttemptFiles(case_id, attempt, paths, mock)
     try:
-        web = await _web_attempt(runtime, codex, run, case, files, on_step)
-        observations = list(web)
-        for target in files.paths:
-            if target[0] == "web":
-                continue
-            on_step(_mobile_step_number(case, target))
-            if runtime.log is not None:
-                label = platform_label(*target)
-                runtime.log.append(f"{case_id} attempt {attempt} · Explore {label}\n")
-            account = (
-                case.android_login_account if target[0] == "android" else case.ios_login_account
-            )
-            preserve = target[0] == "ios" and case.ios_preserve_data
-            async with files.record(runtime, target, account, preserve=preserve) as recording:
-                assert isinstance(recording, (IosRecording, AndroidRecording))
-                try:
-                    observation = await _explore(
-                        runtime, codex, run, case, recording, target[1], attempt, web
-                    )
-                    if observation.startup_stalled and not recording.visual_evidence:
-                        await files.capture_launch(target, recording, runtime)
-                        if recording.path.is_file():
-                            observation = observation.model_copy(
-                                update={"recording": recording.path.name}
-                            )
-                    observations.append(observation)
-                finally:
-                    await files.screenshot(target)
+        observations = await _ordered_steps(runtime, codex, run, case, files, on_step)
     finally:
         artifacts.extend(_finalized_recordings(files.recordings, case_id, attempt))
         artifacts.extend(files.screenshots)
@@ -1212,7 +1244,7 @@ async def _attempt(
     return tuple(observations)
 
 
-async def _web_attempt(
+async def _ordered_steps(
     runtime: TestRuntime,
     codex: CodexTestRunner,
     run: TestRun,
@@ -1220,57 +1252,61 @@ async def _web_attempt(
     files: _AttemptFiles,
     on_step: Callable[[int | None], None],
 ) -> tuple[Observation, ...]:
-    # Keep each context alive across A -> B -> A, without replaying earlier steps.
-    steps = (step for step in case.steps if step.platform == "web")
-    recordings: dict[PlatformTarget, Recording] = {}
+    def destination(step: Step) -> PlatformTarget:
+        return step.platform, step.target
+
+    accounts = {
+        "web": case.web_login_account,
+        "android": case.android_login_account,
+        "ios": case.ios_login_account,
+    }
+    remaining = Counter(map(destination, case.steps))
     observations: list[Observation] = []
+    sessions: dict[PlatformTarget, AsyncExitStack] = {}
     index = 1
     async with AsyncExitStack() as stack:
-        try:
-            for name, group in groupby(steps, key=lambda step: step.target):
-                target: PlatformTarget = ("web", name)
-                scenario = tuple(group)
-                on_step(index)
-                if target not in recordings:
-                    recording = await stack.enter_async_context(
-                        files.record(runtime, target, case.web_login_account)
-                    )
-                    assert isinstance(recording, Recording)
-                    recordings[target] = recording
-                if runtime.log:
-                    runtime.log.append(
-                        f"{files.case_id} attempt {files.attempt} · Explore "
-                        f"{platform_label(*target)}\n"
-                    )
-                observation = await _explore(
-                    runtime,
-                    codex,
-                    run,
-                    case.model_copy(update={"steps": scenario}),
-                    recordings[target],
-                    name,
-                    files.attempt,
-                    tuple(observations),
+        for target, group in groupby(case.steps, key=destination):
+            platform, name = target
+            scenario = tuple(group)
+            on_step(index)
+            if runtime.log:
+                runtime.log.append(
+                    f"{files.case_id} attempt {files.attempt} · Explore {platform_label(*target)}\n"
                 )
-                observations.append(observation)
-                index += len(scenario)
-        finally:
-            for target in recordings:
-                await files.screenshot(target)
+            if target not in sessions:
+                session = await stack.enter_async_context(AsyncExitStack())
+                sessions[target] = session
+                preserve = platform == "ios" and case.ios_preserve_data
+                await session.enter_async_context(
+                    files.record(runtime, target, accounts[platform], preserve=preserve)
+                )
+                session.push_async_callback(files.screenshot, target)
+            recording = files.recordings[target]
+            observation = await _explore(
+                runtime,
+                codex,
+                run,
+                case.model_copy(update={"steps": scenario}),
+                recording,
+                name,
+                files.attempt,
+                tuple(observations),
+            )
+            if (
+                isinstance(recording, (IosRecording, AndroidRecording))
+                and observation.startup_stalled
+                and not recording.visual_evidence
+            ):
+                await files.capture_launch(target, recording, runtime)
+                if recording.path.is_file():
+                    observation = observation.model_copy(update={"recording": recording.path.name})
+            observations.append(observation)
+            index += len(scenario)
+            remaining[target] -= len(scenario)
+            # Keep the same session for a later return, including cleanup after another device.
+            if platform != "web" and not remaining[target]:
+                await sessions[target].aclose()
     return tuple(observations)
-
-
-def _mobile_step_number(case: Case, target: PlatformTarget) -> int | None:
-    web_count = sum(step.platform == "web" for step in case.steps)
-    steps = (step for step in case.steps if step.platform != "web")
-    return next(
-        (
-            index
-            for index, step in enumerate(steps, web_count + 1)
-            if (step.platform, step.target) == target
-        ),
-        None,
-    )
 
 
 async def _explore(
@@ -1281,9 +1317,11 @@ async def _explore(
     recording: Recording | IosRecording | AndroidRecording,
     target: str | None,
     attempt: int,
-    web: tuple[Observation, ...],
+    prior: tuple[Observation, ...],
 ) -> Observation:
-    expected, prompt = _visual_prompt(runtime.redactor, run, case, recording, target, web, attempt)
+    expected, prompt = _visual_prompt(
+        runtime.redactor, run, case, recording, target, prior, attempt
+    )
     platform: Platform
     if isinstance(recording, Recording):
         platform = "web"
@@ -1515,7 +1553,7 @@ def _visual_prompt(
     case: Case,
     recording: Recording | IosRecording | AndroidRecording,
     target: str | None,
-    web: tuple[Observation, ...],
+    prior: tuple[Observation, ...],
     attempt: int,
 ) -> tuple[str, str]:
     redact = partial(redact_diagnostic, redact=redactor)
@@ -1558,7 +1596,7 @@ def _visual_prompt(
                 "actual": redact(item.actual),
                 "status": item.status,
             }
-            for item in web
+            for item in prior
         ],
         **_login_context(
             recording.login,

@@ -99,7 +99,7 @@ export function WorkspaceSettingsPanels({
       },
       {
         id: "auto-test", label: t("app.autoTest"), icon: dashboardIcons["auto-test"], dirty: testDirty || platformDirty,
-        content: <AutoTestSettingsPanel board={board} settings={tests}
+        content: <AutoTestSettingsPanel workspaceId={settings.workspace_id} board={board} settings={tests}
           onSave={saveAutoTest} onDirtyChange={setTestDirty} />,
       },
       { id: "agent", label: t("app.agentSettings"), icon: dashboardIcons.agent, dirty: agentDirty, content: children },

@@ -38,18 +38,12 @@ export function AutoTestCasePage({ item, cases, detail, run, copy, onSelectCase,
 }): React.JSX.Element {
   const { locale } = useI18n();
   const title = useRef<HTMLHeadingElement>(null);
-  const selectedRow = useRef<HTMLButtonElement>(null);
   const index = cases.indexOf(item);
   const targets = caseTargets(item);
 
   useLayoutEffect(() => {
     title.current?.focus({ preventScroll: true });
     if (window.scrollY) window.scrollTo(0, 0);
-    const row = selectedRow.current;
-    const list = row?.parentElement;
-    if (row && list && list.scrollHeight > list.clientHeight) {
-      list.scrollTop = row.offsetTop - (list.clientHeight - row.offsetHeight) / 2;
-    }
   }, [item.case_id]);
 
   return <div className="auto-test-case-view" onKeyDown={event => {
@@ -89,6 +83,22 @@ export function AutoTestCasePage({ item, cases, detail, run, copy, onSelectCase,
     <div className="auto-test-report">
       <div className="auto-test-report-main">
         {children}
+        {item.ac_refs.length > 0 && <section className="auto-test-case-criteria">
+          <h2>{copy.criteria}</h2>
+          <dl>{item.ac_refs.map(id => {
+            const criterion = detail.criteria.find(entry => entry.id === id);
+            return <div key={id}><dt>{id}</dt><dd>{criterion?.quote}
+              {criterion?.gap && <p>{criterion.gap}</p>}
+            </dd></div>;
+          })}</dl>
+        </section>}
+        {(item.steps.length > 0 || item.artifacts.length > 0) && <section className="auto-test-case-steps">
+          <div className="auto-test-step-heading"><h2>{item.steps.length ? copy.steps : copy.files}</h2>{evidence}</div>
+          <ol>{item.steps.map((step, i) => <li key={i}>
+            {targets.length > 1 && <strong>{testTargetLabel(step.platform, step.target, locale)}</strong>}
+            <p>{step.action}</p>
+          </li>)}</ol>
+        </section>}
         <section className="auto-test-case-outcome">
           <h2>{copy.expected}</h2>
           <p>{item.expected}</p>
@@ -104,50 +114,21 @@ export function AutoTestCasePage({ item, cases, detail, run, copy, onSelectCase,
                 </strong>
                 {observation.expected && observation.expected !== item.expected &&
                   <p className="auto-test-check-expected">{copy.expected} · {observation.expected}</p>}
-                <p>{observation.actual}</p>
+                <p>{/\n|Traceback|Exception|Error:|\bat \S+\(|timed out|Test data unavailable/i.test(observation.actual)
+                  ? copy.diagnostics : observation.actual}</p>
               </div>;
             })}
           </section>}
         </section>
-        {(item.preconditions || item.test_data) && <div className="auto-test-case-setup">
-          {item.preconditions && <section><h2>{copy.preconditions}</h2><p>{item.preconditions}</p></section>}
-          {item.test_data && <section><h2>{copy.testData}</h2><p>{item.test_data}</p></section>}
-        </div>}
-        {item.steps.length > 0 && <section className="auto-test-case-steps">
-          <h2>{copy.steps}<span className="auto-test-count">{item.steps.length}</span></h2>
-          <ol>{item.steps.map((step, i) => <li key={i}>
-            {targets.length > 1 && <strong>{testTargetLabel(step.platform, step.target, locale)}</strong>}
-            <p>{step.action}</p>
-          </li>)}</ol>
-        </section>}
         {!!item.capability_checks?.length && <section className="auto-test-case-steps">
           <h2>{copy.capabilityChecks}</h2>
           <ol>{item.capability_checks.map((check, i) => <li key={i}><p>{check}</p></li>)}</ol>
         </section>}
-        {item.ac_refs.length > 0 && <section className="auto-test-case-criteria">
-          <h2>{copy.criteria}</h2>
-          <dl>{item.ac_refs.map(id => {
-            const criterion = detail.criteria.find(entry => entry.id === id);
-            return <div key={id}><dt>{id}</dt><dd>{criterion?.quote}
-              {criterion?.gap && <p>{criterion.gap}</p>}
-            </dd></div>;
-          })}</dl>
-        </section>}
+        {(item.preconditions || item.test_data) && <div className="auto-test-case-setup">
+          {item.preconditions && <section><h2>{copy.preconditions}</h2><p>{item.preconditions}</p></section>}
+          {item.test_data && <section><h2>{copy.testData}</h2><p>{item.test_data}</p></section>}
+        </div>}
       </div>
-      <aside className="auto-test-report-side auto-test-case-context">
-        <nav aria-label={copy.cases}>
-          <h2>{copy.cases}<span className="auto-test-count">{cases.length}</span></h2>
-          <div className="auto-test-case-index">
-            {cases.map(candidate => <button key={candidate.case_id} type="button"
-              ref={candidate === item ? selectedRow : undefined} aria-current={candidate === item ? "page" : undefined}
-              onClick={() => onSelectCase(candidate.case_id)}>
-              <CaseStatus run={run} item={candidate} copy={copy} compact />
-              <span><small>{candidate.case_id}</small>{caseTitle(candidate)}</span>
-            </button>)}
-          </div>
-        </nav>
-        {evidence}
-      </aside>
     </div>
   </div>;
 }

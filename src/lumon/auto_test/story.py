@@ -189,7 +189,6 @@ class StoryAgent:
         reasons: list[str],
         *,
         correcting: bool,
-        creators: tuple[tuple[str, str], ...] = (),
     ) -> tuple[DataOption, ...]:
         assert case.preparation is not None
         context = {
@@ -200,17 +199,15 @@ class StoryAgent:
             "attempts": reasons,
             "backend_required": case.requires_backend,
             "isolated_screen_only": case.isolated_screen,
-            "approved_portal_roles": creators,
         }
         reply = await self._reflect(
             """Diagnose the failed prerequisite. Correct filters or try another authorized route.
-Check role, links, dates and history. Viewing needs no ownership tag or cleanup.
+Check role, links, dates and history.
 Do not substitute mocks for real checks. For isolated_screen_only correct only ios_screen.
-No fixture scripts. Prefer existing records. Before UI steps you may propose one
-removable tagged row via an approved_portal_roles pair without external effects.
-Never create it yourself or repeat creation. Return [] if stuck.""",
+No fixture scripts. Skip inapplicable databases and timed-out routes. If ordinary UI
+steps can find or create the record instead, return [] and use a follow-up case.""",
             context,
-            case_schema(_Alternatives, case.platforms, allow_portal_create=bool(creators)),
+            case_schema(_Alternatives, case.platforms),
         )
         options = _Alternatives.model_validate_json(reply).options
         routes: list[DataOption] = []
@@ -223,10 +220,6 @@ Never create it yourself or repeat creation. Return [] if stuck.""",
                 continue
             if self.redact(option.model_dump_json()) != option.model_dump_json():
                 continue
-            if option.kind == "portal" and option.mode == "create":
-                if correcting or (option.target, option.account) not in creators:
-                    continue
-                creators = ()  # At most one temporary creation per recovery.
             routes.append(option)
         return tuple(routes)
 
@@ -263,7 +256,7 @@ change, or no remaining action can help. Never retry just to see what happens.""
     ) -> CoverageReview:
         assert run.plan is not None
         gaps = run.plan.gaps
-        receipts = {item.case_id: item for item in run.results}
+        receipts = {item.case_id: item for item in run.primary_results}
         covered = {ref for case in run.plan.cases for ref in case.ac_refs}
         protected = {
             f"{ac.id} · {ac.gap or ac.quote}"[:1200]
@@ -302,13 +295,15 @@ change, or no remaining action can help. Never retry just to see what happens.""
                     ],
                 }
                 for case, result in zip(run.plan.cases, run.results, strict=True)
+                if not result.superseded_by
             ],
         }
         reply = await self._reflect(
             """Review the whole Story. Cite executed cases to retire progress notes and verified
 real passes to close proven gaps. Keep verdicts, exclusions, blockers and pending sign-off.
 Skip unavailable_build_targets even for mocks. With budget and a new route, specify one
-criterion, target and missing observation for follow_up. Otherwise return null.
+criterion, target and missing observation for follow_up. Prefer ordinary UI steps to
+remedy unavailable lookups. Omit resolved blockers from the summary. Otherwise return null.
 After real routes fail, allow one separate mock per missing UI outcome on the same target.
 
 Write the Jira summary in the issue script. Apply ASD-STE100 with short active sentences.
@@ -352,7 +347,10 @@ and counts.""",
         reply = await self._reflect(
             """Plan one new case for this gap with existing AC IDs, target names and roles.
 Use distinct steps and title. Return null for unsafe, excluded or verified outcomes.
-Prefer real entry. For missing DEV iOS UI evidence after a real blocker, use a separate
+Prefer real entry. Use ordered Computer Use steps for Web search, creation, verification
+and cleanup. Omit preparation for UI-only data access. Match the original path, roles,
+targets and all criteria when replacing a blocked case.
+For missing DEV iOS UI evidence after a real blocker, use a separate
 ios_screen without login or backend checks. Explain fallback_reason and retain real gaps.
 With preparation, use {{fixture}} in test_data or a step and in ios_screen params.
 Correct any supplied validation error within scope. Never repeat a submission or mock.""",

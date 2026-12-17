@@ -119,6 +119,7 @@ class RunSummary(Record):
 
 class RunCaseDetail(Record):
     case_id: str
+    superseded_by: str | None
     title: str
     path: Literal["Happy", "Alternative", "Sad", "Sad(Edge)"]
     primary_platform: Platform
@@ -423,6 +424,7 @@ def add_auto_test_routes(
                         expected=case.expected,
                         capability_checks=case.capability_checks,
                         status=result.status,
+                        superseded_by=result.superseded_by,
                         simulated=simulated,
                         detail=report_text(result.detail),
                         observations=tuple(
@@ -594,7 +596,7 @@ def _issue_history(
 
 def _summary(run: TestRun, stopping: bool, *, attempt_count: int = 1) -> RunSummary:
     counts: dict[CaseStatus, int] = {}
-    for result in run.results:
+    for result in run.primary_results:
         counts[result.status] = counts.get(result.status, 0) + 1
     return RunSummary(
         run_id=run.run_id,

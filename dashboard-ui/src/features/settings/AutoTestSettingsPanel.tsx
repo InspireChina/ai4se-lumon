@@ -1,11 +1,14 @@
 import { ChevronDown, LoaderCircle, Save } from "lucide-react";
 import { useEffect, useState } from "react";
-import { ApiError } from "../../app/api";
+import { ApiError, dashboardApi } from "../../app/api";
 import { IconTile } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import { describeSchedule } from "../../shared/schedule";
-import type { AutoTestSettings, JiraColumn } from "../../shared/types";
+import type { AutoTestPreflight, AutoTestSettings, JiraColumn } from "../../shared/types";
 import type { JiraColumns } from "./jiraColumns";
+import { AutoTestWorkflowDialog } from "../autoTest/AutoTestWorkflowDialog";
+import { messages } from "../autoTest/autoTestLabels";
+import "../autoTest/autoTest.css";
 import { platformLabels } from "./platformLabels";
 
 const statusLabels = {
@@ -23,7 +26,8 @@ function resolveColumn(columns: JiraColumn[] | null | undefined, saved: string):
   ))?.status ?? "";
 }
 
-export function AutoTestSettingsPanel({ board, settings, onDirtyChange, onSave }: {
+export function AutoTestSettingsPanel({ workspaceId, board, settings, onDirtyChange, onSave }: {
+  workspaceId: string;
   board: JiraColumns;
   settings?: AutoTestSettings;
   onDirtyChange: (dirty: boolean) => void;
@@ -155,6 +159,7 @@ export function AutoTestSettingsPanel({ board, settings, onDirtyChange, onSave }
               </button>
             </div>}
           </form>
+          <TestTools key={workspaceId} workspaceId={workspaceId} />
         </div>
       ) : (
         <div className="loading-inline"><LoaderCircle className="spin" size={17} aria-hidden="true" />
@@ -163,4 +168,47 @@ export function AutoTestSettingsPanel({ board, settings, onDirtyChange, onSave }
       )}
     </section>
   );
+}
+
+function TestTools({ workspaceId }: { workspaceId: string }): React.JSX.Element {
+  const { locale, t } = useI18n();
+  const copy = messages[locale];
+  const [workflowOpen, setWorkflowOpen] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const [preflight, setPreflight] = useState<AutoTestPreflight>();
+  const [failed, setFailed] = useState(false);
+  async function check(): Promise<void> {
+    setChecking(true);
+    setFailed(false);
+    setPreflight(undefined);
+    try {
+      setPreflight(await dashboardApi.autoTestPreflight(workspaceId));
+    } catch {
+      setFailed(true);
+    } finally {
+      setChecking(false);
+    }
+  }
+  return <details className="auto-test-tools">
+    <summary>{copy.tools}</summary>
+    <button className="button button-secondary" type="button" disabled={checking} onClick={() => void check()}>
+      {checking ? copy.checkingEnvironment : copy.checkEnvironment}
+    </button>
+    <button className="button button-secondary" type="button" aria-haspopup="dialog" onClick={() => setWorkflowOpen(true)}>
+      {copy.workflow}
+    </button>
+    {failed && <p role="alert">{t("app.dashboardRequestFailed")}</p>}
+    {preflight && <ul className="auto-test-checks" aria-live="polite">
+      {preflight.checks.map(check => <li key={check.name}>
+        <strong>{check.name}</strong><p>{check.detail}</p>
+        <span className={`status-pill status-${check.status === "ready" ? "ready" : check.status === "blocked" ? "warning" : "neutral"}`}>
+          {copy[check.status]}
+        </span>
+      </li>)}
+      {Object.entries(preflight.qa_variables).map(([name, present]) => <li key={name}>
+        <code>{name}</code><span className="status-pill">{present ? copy.ready : copy.missing}</span>
+      </li>)}
+    </ul>}
+    {workflowOpen && <AutoTestWorkflowDialog workspaceId={workspaceId} onClose={() => setWorkflowOpen(false)} />}
+  </details>;
 }

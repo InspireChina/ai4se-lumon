@@ -204,7 +204,23 @@ def _write_workbook(run: TestRun, evidence_dir: Path) -> Artifact:
         versions += "\n" + "\n".join(f"{side}: {name}" for side, name in run.builds.items())
         criteria = {item.id: item.quote for item in run.plan.criteria}
         evidence_row = 1
-        for row, (case, result) in enumerate(zip(run.plan.cases, run.results, strict=True), 1):
+        row = 0
+        for case, result in zip(run.plan.cases, run.results, strict=True):
+            if result.superseded_by:
+                details.write_row(
+                    evidence_row,
+                    0,
+                    (
+                        result.case_id,
+                        ", ".join(case.ac_refs),
+                        f"superseded by {result.superseded_by}",
+                        report_text(result.detail),
+                    ),
+                    text,
+                )
+                evidence_row += 1
+                continue
+            row += 1
             platform = next(
                 (step.target for step in case.steps if step.platform == case.primary_platform),
                 None,
@@ -281,7 +297,7 @@ def _write_workbook(run: TestRun, evidence_dir: Path) -> Artifact:
         for gap in run.plan.gaps:
             details.write_row(evidence_row, 0, ("", report_text(gap), "coverage_gap"), text)
             evidence_row += 1
-        end = max(len(run.plan.cases), 1)
+        end = max(row, 1)
         cases.autofilter(0, 0, end, 14)
         cases.data_validation(
             1,

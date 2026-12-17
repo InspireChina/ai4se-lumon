@@ -8,13 +8,11 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from playwright.async_api import Error as PlaywrightError
 from pydantic import ValidationError
 
 from lumon.auto_test.capability_checks import lookup_reference
 from lumon.auto_test.codex_runner import CodexTestRunner
 from lumon.auto_test.config import TestEnvironment
-from lumon.auto_test.data_portal import portal_reference
 from lumon.auto_test.diagnostics import redact_diagnostic, report_text
 from lumon.auto_test.fixtures import CleanupError, run_fixture
 from lumon.auto_test.ios_preview import IosPreview, ios_preview
@@ -24,10 +22,9 @@ from lumon.auto_test.model import (
     FixtureData,
     LookupData,
     MockData,
-    PortalData,
     ScreenData,
 )
-from lumon.auto_test.platforms import portal_creators, select_ios_environment
+from lumon.auto_test.platforms import select_ios_environment
 from lumon.auto_test.runtime import TestRuntime
 from lumon.auto_test.story import StoryAgent
 from lumon.auto_test.web_mock import WebMock, web_mock
@@ -54,14 +51,6 @@ class PreparedCase:
 
 def _is_mock(option: DataOption) -> bool:
     return isinstance(option, (MockData, ScreenData))
-
-
-def _recovery_priority(option: DataOption) -> int:
-    if _is_mock(option):
-        return 2
-    if isinstance(option, PortalData) and option.mode == "create":
-        return 1
-    return 0
 
 
 def _bind(case: Case, reference: str) -> Case:
@@ -91,6 +80,7 @@ class DataSession:
     fixture_root: Path | None
     environment: TestEnvironment
     tag: str
+    selections: tuple[tuple[str, str], ...] = ()
 
     async def _resolve(
         self, case: Case, option: DataOption, tag: str, stack: AsyncExitStack
@@ -101,7 +91,13 @@ class DataSession:
         mock = None
         if isinstance(option, LookupData):
             reference = await lookup_reference(
-                self.runtime, self.codex, option, self.environment, requirement, case
+                self.runtime,
+                self.codex,
+                option,
+                self.environment,
+                requirement,
+                case,
+                selections=self.selections,
             )
             source = (
                 f"lookup · {option.server}" if option.server else f"CLI · {option.capability_id}"
@@ -111,18 +107,6 @@ class DataSession:
                 run_fixture(self.fixture_root, self.environment, option.name, tag)
             )
             source = f"fixture · {option.name}"
-        elif isinstance(option, PortalData):
-            reference = await stack.enter_async_context(
-                portal_reference(
-                    self.runtime,
-                    self.codex,
-                    option,
-                    self.environment,
-                    requirement,
-                    tag,
-                )
-            )
-            source = f"portal · {option.target} · {option.mode}"
         elif isinstance(option, ScreenData):
             if self.environment != "development" or case.targets() != (("ios", option.target),):
                 raise PreflightError("An isolated screen needs a single matching DEV iOS target.")
@@ -147,39 +131,22 @@ class DataSession:
             raise PreflightError("The reference contains restricted values.")
         return PreparedCase(_bind(case, reference), source, simulated, mock, reference)
 
-    def _recovery_creators(self, planned: tuple[DataOption, ...]) -> tuple[tuple[str, str], ...]:
-        if all(_is_mock(option) for option in planned):
-            return ()
-        if any(isinstance(option, PortalData) and option.mode == "create" for option in planned):
-            return ()
-        return portal_creators(self.runtime.settings, self.environment)
-
     async def _options(self, case: Case, reasons: list[str]) -> AsyncGenerator[DataOption]:
         assert case.preparation is not None
         correcting = bool(reasons)
         planned = case.preparation.options
-        creators = () if correcting else self._recovery_creators(planned)
         if not correcting:
-            for option in sorted(planned, key=_is_mock):
-                if creators and _is_mock(option):
-                    break
+            for option in sorted(dict.fromkeys(planned), key=_is_mock):
                 yield option
         agent = getattr(self.codex, "story", None)
         if isinstance(agent, StoryAgent) and agent.thread is not None:
             self._log("Reconsider prerequisites using the failed routes.")
             try:
-                alternatives = await agent.reconsider(
-                    case, reasons, correcting=correcting, creators=creators
-                )
+                alternatives = await agent.reconsider(case, reasons, correcting=correcting)
             except (LumonError, TimeoutError, ValidationError):
                 reasons.append("Could not verify another data route.")
             else:
-                for option in sorted(alternatives, key=_recovery_priority):
-                    yield option
-        # Give authorized real preparation a chance before the planned UI fallback.
-        if creators:
-            for option in planned:
-                if _is_mock(option):
+                for option in sorted(alternatives, key=_is_mock):
                     yield option
 
     @asynccontextmanager
@@ -206,8 +173,10 @@ class DataSession:
                             raise PreflightError("The same ineligible record was returned.")
                 except CleanupError:
                     raise
-                except (LumonError, PlaywrightError, OSError, ValueError, TimeoutError) as exc:
+                except (LumonError, OSError, ValueError, TimeoutError) as exc:
                     reason = str(exc) if isinstance(exc, PreflightError) else "Unavailable."
+                    if isinstance(exc, TimeoutError) or isinstance(exc.__cause__, TimeoutError):
+                        reason = "The data request timed out."
                     if isinstance(exc, ValidationError):
                         reason = "Invalid test data."
                     reasons.append(

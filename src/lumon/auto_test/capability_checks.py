@@ -12,6 +12,7 @@ from lumon.auto_test.config import Identifier, TestEnvironment
 from lumon.auto_test.diagnostics import Redact, redact_diagnostic
 from lumon.auto_test.model import CapabilityCheckOutcome, Case, LookupData, Observation, Record
 from lumon.auto_test.planning import read_enabled_capability
+from lumon.auto_test.platforms import platform_account_pool, platform_profiles
 from lumon.auto_test.runtime import TestRuntime
 from lumon.capabilities.catalog import CapabilityCatalog
 from lumon.errors import LumonError, PreflightError
@@ -35,6 +36,45 @@ class _LookupResult(Record):
     reason: str | None = Field(default=None, max_length=240)
 
 
+def _lookup_accounts(
+    runtime: TestRuntime,
+    case: Case,
+    kind: TestEnvironment,
+    selections: tuple[tuple[str, str], ...],
+) -> dict[str, dict[str, str]]:
+    roles = {
+        "web": case.web_login_account,
+        "ios": case.ios_login_account,
+        "android": case.android_login_account,
+    }
+    accounts: dict[str, dict[str, str]] = {}
+    for number, profile in enumerate(platform_profiles(runtime.settings), 1):
+        platform = profile.platform
+        reference = roles[platform]
+        if platform not in case.platforms or not reference:
+            continue
+        if (platform, profile.name) not in case.targets() and (
+            platform,
+            None,
+        ) not in case.targets():
+            continue
+        for index, env in enumerate(profile.environments, 1):
+            if env.kind != kind or (selections and (profile.name, env.name) not in selections):
+                continue
+            account = platform_account_pool(number, index, env).get(reference)
+            if account:
+                accounts[platform] = {
+                    "id": reference,
+                    "target": runtime.redactor(profile.name),
+                    "environment": runtime.redactor(env.name),
+                    "username": runtime.lookup_username(account),
+                    "note": redact_diagnostic(account.note, runtime.redactor),
+                }
+    if any(roles[p] and p not in accounts for p in case.platforms):
+        raise PreflightError("No matching QA account for this lookup.")
+    return accounts
+
+
 async def lookup_reference(
     runtime: TestRuntime,
     codex: CodexTestRunner,
@@ -42,6 +82,8 @@ async def lookup_reference(
     environment: TestEnvironment,
     requirement: str,
     case: Case,
+    *,
+    selections: tuple[tuple[str, str], ...] = (),
 ) -> str:
     workspace = runtime.sources.workspace
     if option.server is None and not option.capability_id:
@@ -60,15 +102,16 @@ async def lookup_reference(
             "environment": environment,
             "requirement": requirement,
             "capability": guidance,
-            "roles": {
-                "web": case.web_login_account,
-                "ios": case.ios_login_account,
-                "android": case.android_login_account,
-            },
+            "accounts": _lookup_accounts(runtime, case, environment, selections),
+            "case": runtime.redactor(case.title),
+            "preconditions": redact_diagnostic(case.preconditions, runtime.redactor),
         },
         ensure_ascii=False,
     )
     rules = """Query read-only in the selected QA scope. Check scoped records when authorized.
+Use the supplied usernames only as private query parameters, never as result IDs.
+Do not search unrelated accounts. If this source cannot verify the requested state,
+return null promptly with a short reason. Do not retry a timed-out query.
 Verify role, eligibility, dates, state and history through business relationships.
 Respect project restrictions. Schema alone cannot prove access. Prove absence explicitly.
 Return a verified ID or null with a brief reason. Never guess or expose private fields."""
@@ -82,7 +125,7 @@ Return a verified ID or null with a brief reason. Never guess or expose private 
     servers = (option.server,) if option.server else ()
     async with codex.session(allowed_mcp_servers=servers, workspace=workspace) as session:
         reply = await session.turn(
-            prompt, None, _LookupResult.model_json_schema(), instructions=rules, timeout=180
+            prompt, None, _LookupResult.model_json_schema(), instructions=rules, timeout=90
         )
         try:
             lookup = _LookupResult.model_validate_json(reply)

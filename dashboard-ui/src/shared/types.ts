@@ -102,6 +102,7 @@ export interface AutoTestRun {
 }
 
 export interface AutoTestCaseDetail {
+  superseded_by?: string | null;
   case_id: string; title: string; path: string; primary_platform: TestPlatform;
   platforms: TestPlatform[]; ac_refs: string[]; preconditions: string; test_data: string;
   targets?: [TestPlatform, string | null][];

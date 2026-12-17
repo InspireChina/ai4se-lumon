@@ -1,18 +1,17 @@
 import {
   ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronRight, Clock3,
-  History, ListFilter, LoaderCircle, Play, RotateCw, Square, Stethoscope,
-  RotateCcw, X,
+  History, ListFilter, LoaderCircle, Play, RotateCw, Square, CircleAlert,
+  RotateCcw,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, dashboardApi } from "../../app/api";
 import { DashboardIcon, IconTile } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import { describeSchedule } from "../../shared/schedule";
-import type { AutoTestHistory, AutoTestPreflight, AutoTestRun, AutoTestSettings } from "../../shared/types";
+import type { AutoTestHistory, AutoTestRun, AutoTestSettings } from "../../shared/types";
 import { WorkflowStage } from "../../shared/WorkflowStage";
 import { messages, type Copy } from "./autoTestLabels";
 import { caseStates, caseTotals, stages } from "./reportStatus";
-import { AutoTestWorkflowDialog } from "./AutoTestWorkflowDialog";
 import { AutoTestReport } from "./AutoTestReport";
 import "./autoTest.css";
 import "./autoTestReport.css";
@@ -52,15 +51,11 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
   const copy = messages[locale];
   const [history, setHistory] = useState<AutoTestHistory>();
   const [selection, setSelection] = useState<{ issue: AutoTestRun; run: AutoTestRun }>();
-  const [workflowOpen, setWorkflowOpen] = useState(false);
   const returnTo = useRef<{ origin: string; row: string } | undefined>(undefined);
   const [settings, setSettings] = useState<AutoTestSettings>();
   const [pending, setPending] = useState(false);
   const [resetKey, setResetKey] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
-  const preflightButton = useRef<HTMLButtonElement>(null);
-  const [preflight, setPreflight] = useState<AutoTestPreflight>();
-  const [preflightPending, setPreflightPending] = useState(false);
   const [now, setNow] = useState(Date.now);
   const issueRunId = selection?.issue.run_id;
   const reportError = useCallback((error: unknown) => {
@@ -110,21 +105,9 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
     }
   }
 
-  async function checkEnvironment(): Promise<void> {
-    setPreflight(undefined);
-    setPreflightPending(true);
-    onError(null);
-    try {
-      setPreflight(await dashboardApi.autoTestPreflight(workspaceId));
-    } catch (error: unknown) {
-      reportError(error);
-    } finally {
-      setPreflightPending(false);
-    }
-  }
-
   const jiraConfigured = Boolean(settings?.jira_site && settings.jira_project);
-  const configured = settings && jiraConfigured && Boolean(settings.trigger_jql);
+  const missingEnvironment = settings?.platforms?.every(profile => !profile.environments.length);
+  const configured = settings && jiraConfigured && Boolean(settings.trigger_jql.trim()) && !missingEnvironment;
   const runs = history?.runs ?? [];
   const active = history?.active_run ?? undefined;
   const hasRunning = Boolean(active);
@@ -140,8 +123,7 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
   const checking = Boolean(history?.starting && !hasRunning);
   const schedule = settings?.enabled
     ? describeSchedule(settings.schedule_expression, t) ?? (settings.schedule_expression || t("settings.enabled"))
-    : copy.scheduleOff;
-  const idleMessage = status?.status === "idle" ? copy.idle : copy.noActive;
+    : "";
   const date = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" });
 
   useEffect(() => {
@@ -211,57 +193,31 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
       <div className="page-heading auto-test-heading">
         <div>
           <h1>{t("app.autoTest")}</h1>
-          {settings && <div className="auto-test-schedule">
+          {schedule && <div className="auto-test-schedule">
             <Clock3 size={14} aria-hidden="true" />
             <span>{schedule}</span>
-            {history && !active && (checking || !status?.detail) && <span role="status">{checking ? copy.waiting : idleMessage}</span>}
           </div>}
         </div>
         <div className="auto-test-toolbar">
           <button className="button button-secondary" type="button" onClick={onSettings}>
             <DashboardIcon name="settings" size={15} />{copy.settings}
           </button>
-          <button className="button button-secondary" type="button" onClick={() => setWorkflowOpen(true)}>
-            <DashboardIcon name="flows" size={15} />{copy.workflow}
-          </button>
-          <button ref={preflightButton} className="button button-secondary" type="button" disabled={preflightPending}
-            aria-busy={preflightPending} aria-label={preflightPending ? copy.checkingEnvironment : undefined}
-            onClick={() => void checkEnvironment()}>
-            {preflightPending ? <LoaderCircle size={15} className="spin" aria-hidden="true" />
-              : <Stethoscope size={15} aria-hidden="true" />}
-            {copy.checkEnvironment}
-          </button>
           <button className="button button-primary" type="button" disabled={pending || busy || !configured || !history}
             onClick={() => void perform(() => dashboardApi.startAutoTest(workspaceId))}>
-            {checking ? <LoaderCircle size={15} className="spin" aria-hidden="true" /> : <Play size={15} aria-hidden="true" />}
-            {copy.run}
+            {busy ? <LoaderCircle size={15} className="spin" aria-hidden="true" /> : <Play size={15} aria-hidden="true" />}
+            {checking ? copy.waiting : busy ? copy.running : copy.run}
           </button>
         </div>
       </div>
-      {!busy && status?.detail && <p className="auto-test-poll" role="status">{status.detail}</p>}
+      {!busy && settings && (!configured || status?.status === "failed") &&
+        <div className="auto-test-warning" role="status">
+          <CircleAlert size={17} aria-hidden="true" />
+          <span>{missingEnvironment ? copy.chooseEnvironment : !configured ? copy.configure : copy.checkFailed}</span>
+          <button type="button" onClick={onSettings}>{copy.settings}<ChevronRight size={15} aria-hidden="true" /></button>
+        </div>}
+      {!busy && configured && status?.status === "idle" && <p className="auto-test-idle" role="status">{copy.idle}</p>}
       {resetKey && !busy && !runs.some(run => run.issue_key === resetKey && run.jira_site === settings?.jira_site) &&
         <p className="auto-test-reset-done" role="status"><Check size={15} aria-hidden="true" />{copy.resetDone.replace("{key}", resetKey)}</p>}
-      {preflight && <section className="panel auto-test-diagnostics" aria-label={copy.checkEnvironment} aria-live="polite">
-        <div className="panel-heading">
-          <h2>{copy.checkEnvironment}</h2>
-          <button type="button" className="auto-test-file-action" aria-label={t("app.close")} onClick={() => {
-            setPreflight(undefined);
-            preflightButton.current?.focus();
-          }}><X size={17} aria-hidden="true" /></button>
-        </div>
-        <ul className="auto-test-checks">
-          {preflight.checks.map(check => <li key={check.name}>
-            <strong>{check.name}</strong>
-            <span className={`status-pill status-${check.status === "ready" ? "ready" : check.status === "blocked" ? "warning" : "neutral"}`}>
-              {copy[check.status]}
-            </span>
-            <p>{check.detail}</p>
-          </li>)}
-          {Object.entries(preflight.qa_variables).map(([name, present]) => <li key={name}>
-            <code>{name}</code><span className={`status-pill ${present ? "status-ready" : "status-neutral"}`}>{present ? copy.ready : copy.missing}</span>
-          </li>)}
-        </ul>
-      </section>}
       {active && <RunningProgress run={active} pending={pending} copy={copy} date={date} now={now}
         onOpen={(run) => openIssue(run, "auto-test-running-open")} onStop={stop} />}
       <section className="panel auto-test-runs" aria-labelledby="auto-test-runs-title">
@@ -285,11 +241,10 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
           <div className="auto-test-empty" role="status">
             <IconTile name="auto-test" className="auto-test-empty-icon" />
             <h3>{history ? emptyHeading : copy.loading}</h3>
-            {history && !runs.length && <p>{configured === false ? copy.configure : copy.next}</p>}
+            {history && !runs.length && configured && <p>{copy.next}</p>}
           </div>
         )}
       </section>
-      {workflowOpen && <AutoTestWorkflowDialog workspaceId={workspaceId} onClose={() => setWorkflowOpen(false)} />}
     </div>
   );
 }

@@ -393,7 +393,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     expect(container.querySelector("#auto-test-run-title")).toBeNull();
     await click('.auto-test-history button[id$="-TEST-2"]');
     expect(container.querySelector("#auto-test-run-title")?.textContent).toBe("Checkout draft");
-    expect(container.querySelector('.auto-test-evidence a[href$="/draft.xlsx"]')).not.toBeNull();
+    expect(container.querySelector('.auto-test-summary a[download][href$="/draft.xlsx"]')).not.toBeNull();
     expect(container.querySelector(".auto-test-history")).toBeNull();
     await click(".auto-test-back");
     await click('.auto-test-history button[id$="-TEST-1"]');

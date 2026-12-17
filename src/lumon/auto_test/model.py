@@ -50,14 +50,6 @@ class FixtureData(Record):
     name: Identifier
 
 
-class PortalData(Record):
-    kind: Literal["portal"]
-    target: ProfileName
-    account: LoginAccountRef | None
-    mode: Literal["find", "create"]
-    instruction: Text
-
-
 class MockData(Record):
     kind: Literal["mock_api"]
     target: ProfileName | None
@@ -87,7 +79,7 @@ class ScreenData(Record):
     overlay: Text | None = None
 
 
-DataOption = LookupData | FixtureData | PortalData | MockData | ScreenData
+DataOption = LookupData | FixtureData | MockData | ScreenData
 
 
 class DataPreparation(Record):
@@ -155,8 +147,6 @@ class Case(Record):
 def case_schema(
     output: type[Record],
     platforms: Collection[Platform],
-    *,
-    allow_portal_create: bool = False,
 ) -> dict[str, object]:
     """Limit model choices without changing stored plans or legacy validation."""
     schema = output.model_json_schema()
@@ -185,8 +175,6 @@ def case_schema(
     else:
         # Prerequisite recovery proposes alternatives without rerunning fixture scripts.
         definitions.pop("FixtureData")
-        if not allow_portal_create:
-            definitions["PortalData"]["properties"]["mode"]["enum"] = ["find"]
     preparation = definitions.get("DataPreparation", schema)
     options = preparation["properties"]["options"]["items"]
     options["anyOf"] = [
@@ -261,6 +249,7 @@ def platform_label(platform: str | None, target: str | None) -> str:
 class CaseResult(Record):
     case_id: str
     status: CaseStatus
+    superseded_by: str | None = Field(default=None, pattern=r"^TC-[0-9]{3}$")
     detail: str
     simulated: bool | None = None
     question: Text | None = None
@@ -288,6 +277,23 @@ class StorySummary(Record):
     mock: Annotated[str, Field(max_length=180)] | None = None
     next_step: Annotated[str, Field(max_length=180)] | None = None
     preview_case: Annotated[str, Field(pattern=r"^TC-[0-9]{3}$")] | None = None
+
+
+def _legacy_case(case: JsonValue) -> JsonValue:
+    if not isinstance(case, dict):
+        return case
+    fields = {k: v for k, v in case.items() if k not in {"read_only", "checks"}}
+    prep = fields.get("preparation")
+    if isinstance(prep, dict) and isinstance(options := prep.get("options"), list):
+        fields["preparation"] = {
+            **prep,
+            "options": [
+                option
+                for option in options
+                if not isinstance(option, dict) or option.get("kind") != "portal"
+            ],
+        }
+    return fields
 
 
 class TestRun(Record):
@@ -324,28 +330,28 @@ class TestRun(Record):
         # Discard obsolete case fields in saved JSON. New plans remain strict.
         if not isinstance(plan, dict) or not isinstance(cases := plan.get("cases"), list):
             return plan
-        return {
-            **plan,
-            "cases": [
-                {k: v for k, v in case.items() if k not in {"read_only", "checks"}}
-                if isinstance(case, dict)
-                else case
-                for case in cases
-            ],
-        }
+        return {**plan, "cases": [_legacy_case(case) for case in cases]}
+
+    @property
+    def primary_results(self) -> tuple[CaseResult, ...]:
+        return tuple(result for result in self.results if not result.superseded_by)
 
     @property
     def has_blockers(self) -> bool:
-        return self.status == "blocked" or any(case.status == "blocked" for case in self.results)
+        return self.status == "blocked" or any(
+            case.status == "blocked" for case in self.primary_results
+        )
 
     @property
     def needs_block_transition(self) -> bool:
         if self.has_blockers:
             return True
-        if any(case.status == "failed" and case.simulated is False for case in self.results):
+        if any(
+            case.status == "failed" and case.simulated is False for case in self.primary_results
+        ):
             return True
         # UI previews alone cannot verify the real entry path.
-        return bool(self.results) and all(case.simulated is True for case in self.results)
+        return bool(self.results) and all(case.simulated is True for case in self.primary_results)
 
     @property
     def acceptance_passed(self) -> bool:
@@ -358,6 +364,8 @@ class TestRun(Record):
         for number, (case, outcome) in enumerate(zip(plan.cases, self.results, strict=True), 1):
             if outcome.case_id != f"TC-{number:03d}" or outcome.question:
                 return False
+            if outcome.superseded_by:
+                continue
             if outcome.status != "passed" or outcome.simulated is not False:
                 return False
             covered.update(case.ac_refs)

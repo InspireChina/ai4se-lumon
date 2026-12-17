@@ -38,9 +38,11 @@ from lumon.auto_test.config import (
     IDENTIFIER_PATTERN,
     AutoTestSettings,
     IosTarget,
+    LoginProfile,
     Platform,
     PlatformEnvironment,
     PlatformProfile,
+    SavedLoginProfile,
     TargetSetup,
     TestEnvironment,
     WebTarget,
@@ -58,7 +60,6 @@ from lumon.auto_test.platforms import (
     PlatformLogin,
     ios_environment,
     platform_login,
-    portal_creators,
     select_android_environment,
     select_ios_environment,
     select_web_environment,
@@ -200,6 +201,16 @@ class TestRuntime:
         self._ios_choices: dict[
             str | None, tuple[str, PlatformEnvironment | None, IosChoice | None, str]
         ] = {}
+
+    def lookup_username(self, account: LoginProfile) -> str:
+        # Resolve only the selected username. Never pass login variables or passwords.
+        if isinstance(account, SavedLoginProfile):
+            username = account.username
+        else:
+            username = os.environ.get(account.username_variable, "")
+        if not username or any(secret in username for secret in self.redactor.passwords if secret):
+            raise PreflightError("The selected QA username is unavailable for lookup.")
+        return username
 
     @property
     def web(self) -> WebBuild | None:
@@ -501,38 +512,6 @@ class TestRuntime:
                 local_chromium(redact=self.redactor)
             )
         return self._browser
-
-    async def data_portal(
-        self, target: str, kind: TestEnvironment, account: str | None, *, create: bool
-    ) -> tuple[WebBuild, PlatformLogin]:
-        candidates = [
-            (profile, env)
-            for profile in self.settings.platforms or ()
-            if profile.platform == "web" and profile.name == target
-            for env in profile.environments
-            if env.kind == kind and (env.app_url or env.startup_command)
-        ]
-        if len(candidates) != 1:
-            raise PreflightError(
-                "Select one configured business portal in the same QA environment."
-            )
-        profile, env = candidates[0]
-        login = platform_login(self.settings, "web", (target, env), env.setup, account)
-        if create and (target, account) not in portal_creators(self.settings, kind):
-            raise PreflightError("No account approved to create temporary records on this portal.")
-        choice = WebChoice(
-            repository=profile.repository,
-            target=target,
-            environment=kind,
-            environment_name=env.name,
-            directory=".",
-            script=None,
-            output=".",
-            base_path="/",
-            start_path="/",
-        )
-        await self._prepare_web(choice, target_name=target)
-        return self.webs[target], login
 
     async def _build_ios(
         self,

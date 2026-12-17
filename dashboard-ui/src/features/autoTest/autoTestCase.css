@@ -69,7 +69,7 @@
 .auto-test-case-setup section p { font-size: 13px; }
 .auto-test-observations { margin-top: 20px; }
 .auto-test-observations > div { margin-top: 12px; border-left: 2px solid var(--line); padding-left: 14px; }
-.auto-test-observations strong { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.auto-test-observations strong { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; }
 .auto-test-observations .is-matched { color: #22744e; }
 .auto-test-observations .is-unmatched { color: #ad4037; }
 .auto-test-observations strong span { margin-inline-start: auto; }
@@ -113,37 +113,20 @@
 .auto-test-case-view .auto-test-case-steps li p { margin: 0; }
 
 
-.auto-test-case-context nav { padding: 17px 10px 10px; }
-.auto-test-case-context nav h2 { margin-inline: 10px; }
-.auto-test-case-index {
-  position: relative;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  margin-top: 10px;
-  max-height: max(320px, 42dvh);
-  overflow: auto;
-  overscroll-behavior: contain;
-}
-.auto-test-case-index button {
+.auto-test-step-heading {
   display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  min-width: 0;
-  text-align: start;
-  padding: 10px;
-  border-radius: 8px;
-  border: 0;
-  background: transparent;
-  color: var(--ink);
-  line-height: 1.55;
-  overflow-wrap: anywhere;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
 }
-.auto-test-case-index .auto-test-case-status { margin-top: 2px; }
-.auto-test-case-index small { display: block; color: var(--muted); font-size: 12px; margin-bottom: 2px; }
-.auto-test-case-index button[aria-current] { background: var(--accent-soft); color: var(--accent-ink); font-weight: 500; }
-.auto-test-case-index button[aria-current] small { color: inherit; }
-.auto-test-case-index button:focus-visible { outline-offset: -3px; }
-.auto-test-case-criteria { border-top: 1px solid var(--line-soft); padding-top: 18px; }
+.auto-test-case-steps, .auto-test-case-outcome {
+  padding: clamp(14px, 3cqi, 22px);
+  background: var(--panel);
+  border-radius: 12px;
+  border: 1px solid var(--line);
+}
+.auto-test-case-criteria { padding-inline: 4px; }
 .auto-test-case-criteria dl { margin: 12px 0 0; }
 .auto-test-case-criteria dl > div { display: grid; grid-template-columns: 48px minmax(0, 1fr); line-height: 1.65; gap: 8px; }
 .auto-test-case-criteria dl > div + div { margin-top: 12px; }
@@ -151,11 +134,10 @@
 .auto-test-case-criteria dd { margin: 0; white-space: pre-wrap; }
 .auto-test-case-view .auto-test-case-criteria p { margin-top: 3px; font-size: 13px; color: var(--copper); }
 @media (hover: hover) and (pointer: fine) {
-  .auto-test-case-index button:not([aria-current]):hover,
   .auto-test-case-pager button:enabled:hover { background: #f6f6f3; }
 }
 @media (prefers-reduced-motion: no-preference) {
-  .auto-test-case-pager button, .auto-test-case-index button { transition: background-color 150ms ease-out; }
+  .auto-test-case-pager button { transition: background-color 150ms ease-out; }
 }
 @container auto-test (max-width: 720px) {
   .auto-test-case-heading h1 { font-size: 22px; }

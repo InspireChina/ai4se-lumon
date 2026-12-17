@@ -78,7 +78,7 @@ def _plain(text: str) -> str:
 
 def previews(run: TestRun) -> tuple[Artifact, ...]:
     case_id = run.summary.preview_case if run.summary else None
-    case = next((r for r in run.results if r.case_id == case_id), None)
+    case = next((r for r in run.primary_results if r.case_id == case_id), None)
     if not case or not case.artifacts:
         return ()
     last = case.artifacts[-1]
@@ -91,7 +91,7 @@ def previews(run: TestRun) -> tuple[Artifact, ...]:
 
 
 def _verdict(run: TestRun, labels: _Labels) -> str:
-    statuses = {item.status for item in run.results}
+    statuses = {item.status for item in run.primary_results}
     if run.has_blockers:
         return labels.verdicts[0]
     if "failed" in statuses:
@@ -107,7 +107,7 @@ def _lines(run: TestRun, labels: _Labels) -> list[tuple[str, str]]:
     summary = run.summary
     if summary:
         lines = [(labels.finding, summary.finding)]
-        if summary.mock and any(r.simulated for r in run.results):
+        if summary.mock and any(r.simulated for r in run.primary_results):
             lines.append((labels.simulated, summary.mock))
         if summary.next_step:
             lines.append((labels.action, summary.next_step))
@@ -152,7 +152,7 @@ def _files(run: TestRun, labels: _Labels) -> list[tuple[str, Artifact]]:
     files = [(labels.workbook, run.workbook)] if run.workbook else []
     if run.summary and not selected:
         return files
-    for case in run.results:
+    for case in run.primary_results:
         for file in reversed(case.artifacts):
             if file not in selected and (selected or file.kind != "video"):
                 continue
@@ -169,11 +169,11 @@ def report(run: TestRun, marker: str) -> Report:
     statuses = ("passed", "failed", "review", "blocked", "not_run")
     counts = (
         " · ".join(
-            f"{sum(r.status == status for r in run.results)} {name}"
+            f"{sum(r.status == status for r in run.primary_results)} {name}"
             for status, name in zip(statuses, labels.counts, strict=True)
-            if status != "not_run" or any(r.status == status for r in run.results)
+            if status != "not_run" or any(r.status == status for r in run.primary_results)
         )
-        if run.results
+        if run.primary_results
         else ""
     )
     links: list[tuple[str, str]] = []

@@ -2494,6 +2494,23 @@ def test_auto_test_detail_and_log_support_old_receipts_and_block_unsafe_paths(
     assert [item["simulated"] for item in detail.json()["cases"]] == [False, True]
     assert "{{fixture" not in client.get(path + "/log").text
     assert store.load(run.run_id) == original and log.read_text() == reason
+    recovered = original.model_copy(
+        update={
+            "status": "completed",
+            "detail": "",
+            "results": (
+                original.results[0].model_copy(update={"superseded_by": "TC-002"}),
+                CaseResult(case_id="TC-002", status="passed", simulated=False, detail="Verified"),
+            ),
+        }
+    )
+    store.save(recovered)
+    report = client.get(path).json()
+    assert report["counts"] == {"passed": 1}
+    assert report["cases"][0]["superseded_by"] == "TC-002"
+    assert report["cases"][0]["status"] == "blocked"
+    history = client.get(f"/api/workspaces/{workspace_id}/auto-test/runs").json()
+    assert history["runs"][0]["counts"] == {"passed": 1}
     store.save(
         run.model_copy(
             update={

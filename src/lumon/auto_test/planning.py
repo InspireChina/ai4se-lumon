@@ -28,7 +28,6 @@ from lumon.auto_test.model import (
     CasePlan,
     LookupData,
     MockData,
-    PortalData,
     Record,
     ScreenData,
     case_schema,
@@ -51,10 +50,14 @@ _PLANNER_CONTRACT = """Plan cases from exact issue quotes. Respect current crite
 Use pinned source_context "compare" for affected paths. History informs expectations only.
 Flag missing baselines or sign-off only when required. Check copy at its entry.
 Use configured targets, default environments and role IDs (null guest, unavailable if
-missing). Put Web before mobile. Split independent states and writes. Cover outcomes once.
-One case binds one record. Use {{fixture}} only for its ID in steps or test_data.
-Plan real entry first. A database is optional. Check Capabilities for lookup.capability_id,
-fixture or portal. Use capability_checks only for required post-UI checks.
+missing). Split independent states and writes. Cover outcomes once.
+Use ordinary ordered steps for Computer Use across platforms, including Web searches,
+creating authorized QA records and cleaning up only those records after verification.
+Use no preparation when steps can obtain the data or no record ID is needed.
+A database is optional. One case binds one record.
+Use {{fixture}} in steps or test_data only when necessary.
+Use lookup only with an applicable read-only MCP or enabled CLI capability_id, or use
+an approved fixture. Use capability_checks only for required post-UI checks.
 Defer mock_api and ios_screen to review unless explicitly required. Plan mocks separately.
 Request the build or mock guide. Return plain cases without commands, usernames or notes."""
 
@@ -69,9 +72,6 @@ Use relaunch for in-case persistence. Put an approved HTTPS Universal Link alone
 test_data for open_url. Never include secrets.""",
     "android": """Use the configured Android build only. Omit the default choice. For a named
 environment supply target, repository and environment_name in android_targets.""",
-    "portal": """Use a configured Web target and QA role in the same environment. Prefer find.
-Create only with [auto-test:create], a unique visible run tag and reversible row removal.
-Provide navigation and verification hints. Do not repeat preparation in test steps.""",
     "mock_api": """Single Web target, same-origin GET fetch/XHR. Match the pinned contract.
 Supply synthetic JSON in body, or an empty body with repository and fixture_file under
 fixtures or mocks. Never simulate permissions, login, required integration or UI verdicts.""",
@@ -340,7 +340,7 @@ def _redact_case(case: Case, redact: Redact) -> Case:
         options = tuple(
             option
             for option in preparation.options
-            if not isinstance(option, (MockData, PortalData, ScreenData))
+            if not isinstance(option, (MockData, ScreenData))
             or redact(option.model_dump_json()) == option.model_dump_json()
         )
         reason = preparation.fallback_reason
