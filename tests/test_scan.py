@@ -402,9 +402,7 @@ def test_scan_service_keeps_review_provider_neutral_and_publishes_jira_bugs(
         assert urls == [expected_url]
         assert len(cards) == 1
         assert "scan-model" in json.dumps(cards)
-        assert "Lumon — Code Quality & Security Scan Report" in json.dumps(
-            cards, ensure_ascii=False
-        )
+        assert "Code quality & security scan" in json.dumps(cards, ensure_ascii=False)
         assert "secret-value" not in json.dumps(cards)
         if notification_fails:
             assert result.hook_results[-1] == (
@@ -1842,8 +1840,9 @@ def test_webhook_reports_reopened_and_unverified_legacy_issues_without_new_findi
     assert "No access to dependency." in result.failures[0]
     assert len(sent) == 1
     card = sent[0]
-    assert '"template": "red"' in card and '"expanded": true' in card
-    assert "No confirmed new findings" in card and "2 Open" in card
+    assert '"template": "orange"' in card and '"expanded": false' in card
+    assert "No new findings" in card and "No access to dependency." in card
+    assert "unchecked" not in card
     assert "Regression" in card and "*(reopened)*" in card and "TEST-7" in card
     assert "Pending guard" in card and "*(not rechecked this run)*" in card
     assert "Now fixed" not in card and "Muted bug" not in card
@@ -1867,16 +1866,142 @@ def test_card_limits_utf8_payload_and_preserves_totals() -> None:
     )
     content = json.dumps(build_scan_card(run, "fake", (huge,) * 60), ensure_ascii=False)
     assert len(content.encode()) <= 18_000
-    assert "60 Open" in content and "High: **30**" in content
-    assert "more unresolved issues" in content and "SNIPPET_END_SENTINEL" not in content
-    assert 1 <= content.count("Code Snippet") <= 5
+    assert "30 new findings" in content and "60 previously reported issues" in content
+    assert "more unresolved issues" in content and "more new findings" in content
+    assert "SNIPPET_END_SENTINEL" not in content
+    assert 1 <= content.count("Suggested fix") <= 5
     assert "Failures (100)" in content
 
 
-@pytest.mark.parametrize(("level", "color"), [("Medium", "orange"), ("Low", "blue"), ("", "green")])
-def test_card_color_includes_legacy_severity(level: str, color: str) -> None:
-    run = replace(ScanRun.start("color", 7), state=ScanState.COMPLETED)
-    issues = (replace(_finding(), severity=level),) if level else ()
-    assert f'"template": "{color}"' in json.dumps(build_scan_card(run, "fake", issues))
-    failed = replace(run, state=ScanState.FAILED)
-    assert '"template": "red"' in json.dumps(build_scan_card(failed, "fake", issues))
+@pytest.mark.parametrize(
+    ("state", "new", "prior", "unchecked", "color", "status", "headline", "detail"),
+    [
+        (
+            ScanState.COMPLETED,
+            0,
+            0,
+            0,
+            "green",
+            "✓ Completed",
+            "All clear",
+            "No new findings or outstanding issues.",
+        ),
+        (
+            ScanState.COMPLETED_WITH_FINDINGS,
+            2,
+            0,
+            0,
+            "blue",
+            "✓ Completed",
+            "2 new findings",
+            "1 high · 1 medium",
+        ),
+        (
+            ScanState.COMPLETED,
+            0,
+            5,
+            0,
+            "blue",
+            "✓ Completed",
+            "No new findings",
+            "5 issues remain open",
+        ),
+        (
+            ScanState.COMPLETED_WITH_FINDINGS,
+            2,
+            3,
+            0,
+            "blue",
+            "✓ Completed",
+            "2 new findings",
+            "5 open in total",
+        ),
+        (
+            ScanState.COMPLETED_WITH_FAILURES,
+            1,
+            0,
+            1,
+            "orange",
+            "Incomplete",
+            "1 new finding",
+            "1 repository unchecked",
+        ),
+        (ScanState.FAILED, 0, 0, 13, "red", "Failed", "No results available", "run the scan again"),
+    ],
+)
+def test_compact_scan_card(
+    state: ScanState,
+    new: int,
+    prior: int,
+    unchecked: int,
+    color: str,
+    status: str,
+    headline: str,
+    detail: str,
+) -> None:
+    issue = replace(_finding(), root_cause="Missing guard.")
+    findings = (replace(issue, severity="Medium", title="Second issue"), issue)[:new]
+    legacy = tuple(replace(issue, title=f"Prior {i}", rechecked_in="sample") for i in range(prior))
+    run = replace(
+        ScanRun.start("sample", 7),
+        state=state,
+        repositories_scanned=13 - unchecked,
+        repositories_failed=unchecked,
+        findings=findings,
+        failures=("Repository timeout. token: test-secret",) if unchecked else (),
+    )
+    raw = json.dumps(build_scan_card(run, "test-model", legacy), ensure_ascii=False)
+    card = json.loads(raw)["card"]
+    scope = f"{13 - unchecked} of 13" if unchecked else "13"
+    assert card["header"]["template"] == color
+    assert card["header"]["subtitle"]["content"] == (
+        f"{status}   ·   Last 7 days   ·   {scope} repositories"
+    )
+    elements = card["body"]["elements"]
+    assert f"**{headline}**" in elements[0]["content"] and detail in elements[0]["content"]
+    assert "test-model" in elements[-1]["content"]
+    assert "Preview" not in raw and "test-secret" not in raw and "secret-value" not in raw
+    assert ("Repository timeout." in raw) == bool(unchecked)
+    assert raw.count("collapsible_panel") == new + prior + int(bool(new and prior))
+    assert raw.count('"expanded": true') == 0
+    for label in ("Impact", "Trigger", "Cause", "Suggested fix"):
+        assert raw.count(f"<font color='grey'>**{label}**</font>") == new + prior
+    if new == 2:
+        assert raw.index("Confirmed regression") < raw.index("Second issue")
+        assert "<text_tag color='red'>High</text_tag>" in raw
+        assert "Missing guard." in raw and "src/app.py:10-12" in raw
+        assert "Code review only · No runtime test" in raw
+    if new and prior:
+        group = elements[-3]
+        assert group["header"]["title"]["content"] == "**3 previously reported issues**"
+        assert [row["tag"] for row in group["elements"]].count("collapsible_panel") == prior
+
+
+def test_scan_card_preserves_evidence_and_links_without_markdown_injection() -> None:
+    issue = replace(_finding(), title="Check <at id=all>all</at>", validation="Reviewed manually.")
+    jira = ScanJiraResult(
+        repository="app",
+        finding_id=issue.issue_id,
+        status="created",
+        detail="Linked.",
+        jira_key="TEST-8",
+        jira_url="https://test.atlassian.net/browse/TEST-8",
+    )
+    run = replace(
+        ScanRun.start("evidence", 1),
+        state=ScanState.COMPLETED_WITH_FINDINGS,
+        repositories_scanned=1,
+        findings=(issue,),
+        jira_results=(jira,),
+    )
+    raw = json.dumps(build_scan_card(run, "test-model"), ensure_ascii=False)
+    assert "Last day   ·   1 repository" in raw
+    assert "[TEST-8](https://test.atlassian.net/browse/TEST-8)" in raw
+    assert "<at " not in raw and "Reviewed manually." in raw
+    assert "No runtime test" not in raw
+
+
+def test_scan_card_never_reports_all_clear_without_coverage() -> None:
+    run = replace(ScanRun.start("empty", 7), state=ScanState.COMPLETED)
+    raw = json.dumps(build_scan_card(run, "test-model"))
+    assert "No repositories scanned" in raw and "All clear" not in raw
