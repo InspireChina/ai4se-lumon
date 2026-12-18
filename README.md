@@ -75,7 +75,9 @@ lumon init /path/to/lumon-workspace \
   --repository git@github.com:example/backend.git
 ```
 
-In an interactive terminal, Lumon first checks Git, GitHub CLI and Codex.
+In an interactive terminal, Lumon checks Git, Codex and optional tools.
+The Dashboard also accepts an empty Workspace. You can paste Git URLs (one
+per line), use the GitHub picker, or add repositories later in Repositories.
 When a compatible GitHub CLI has an active login, the default picker lists
 hosts, organizations, repositories and branches as numbered choices. Select
 repositories by number, then choose their target branches and Auto Scan /
@@ -120,6 +122,21 @@ Initialization creates Workspace metadata; it does not start Agent or automation
 The Dashboard completion screen shows missing dependencies and Agent settings.
 `lumon doctor` checks CLI dependencies and logins; `lumon agent doctor` also
 checks Agent configuration. Neither command starts a model turn.
+Optional checks do not block initialization. In JSON, `ok` (doctor) and
+`ready` (Dashboard setup) cover required checks. `all_ready` includes optional tools.
+
+| Feature | Optional prerequisite |
+| --- | --- |
+| GitHub picker | GitHub CLI with an active login |
+| Auto Delivery, Auto Test and Auto Scan Jira bug creation | TWG sign-in and a Jira site and project in Settings → General |
+| Auto Scan PDF | An executable Chrome, Chromium or compatible browser |
+| Web Auto Test | Playwright Chromium for the installed Lumon Python environment |
+
+Follow the commands in Environment checks and select **Check again**. Browser
+checks locate executables. The Auto Test preflight also checks browser startup.
+Use **Preview JQL** in Auto Delivery or Auto Test to query the saved Workspace
+project with the current draft. It shows up to five keys and redacted summaries.
+Preview does not save settings, filter out previously claimed issues or start a run.
 
 Useful commands:
 

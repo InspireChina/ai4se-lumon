@@ -265,6 +265,10 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     ...testSettings, platforms: [adminPortal], platforms_version: "saved-platforms",
   };
   vi.spyOn(dashboardApi, "autoTestSettings").mockImplementation(async () => savedTestSettings);
+  vi.spyOn(dashboardApi, "getSetup").mockResolvedValue({
+    checks: [{ name: "twg", state: "ready", action: null, documentation_url: null }],
+    ready: true, hosts: [], agent_configured: true,
+  });
   const columns = vi.spyOn(dashboardApi, "autoTestJiraColumns").mockResolvedValue(jiraColumns);
   const saveTest = vi.spyOn(dashboardApi, "saveAutoTestSettings").mockImplementation(async (_id, update) => {
     savedTestSettings = { ...savedTestSettings, ...update };
@@ -445,8 +449,17 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     await edit(launchField, "yarn start:dev");
     expect(container.querySelector("#auto-test-schedule-form .settings-actions")).toBeNull();
     expect(container.querySelector(".at-platforms .at-platform-actions")).not.toBeNull();
+    const preview = vi.spyOn(dashboardApi, "previewJql").mockResolvedValue({
+      error: null, issues: [{ key: "TEST-11", summary: "Example draft" }],
+    });
+    await click(".auto-delivery-settings-panel .jql-preview button");
+    expect(preview).toHaveBeenCalledWith("workspace-one", 'status = "Ready for Dev"', expect.any(AbortSignal));
+    expect(container.querySelector(".jql-preview a")?.getAttribute("href")).toBe("https://example.atlassian.net/browse/TEST-11");
     await edit("#auto-test-jql", "not ready");
-    await click("#auto-test-schedule-form .button-secondary");
+    await click("#auto-test-schedule-form .jql-preview button");
+    expect(preview).toHaveBeenLastCalledWith("workspace-one", "not ready", expect.any(AbortSignal));
+    expect(container.querySelector("#auto-test-schedule-form .jql-preview li")?.textContent).toContain("Example draft");
+    await click("#auto-test-schedule-form .settings-actions .button-secondary");
     expect(field("#auto-test-jql").value).toBe(testSettings.trigger_jql);
     expect(field(launchField).value).toBe("yarn start:dev");
     expect(saveTest).not.toHaveBeenCalled();
@@ -468,6 +481,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     const lookupsBeforeSave = columns.mock.calls.length;
     await submit(`${jira} form`);
     expect(columns.mock.calls.length).toBe(lookupsBeforeSave + 1);
+    expect(container.querySelector(".jql-preview li")).toBeNull();
     expect(save).toHaveBeenLastCalledWith("workspace-one", {
       jira: { site: "qa.atlassian.net", project: "QA" },
     });

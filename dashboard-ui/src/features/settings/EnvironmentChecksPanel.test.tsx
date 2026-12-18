@@ -44,6 +44,12 @@ it("waits for General, keeps the result across tabs and prevents overlapping che
     expect(container.textContent).toContain("Lark CLI · Optional");
     expect(container.textContent).toContain("Not installed");
     expect(container.querySelector("code")?.textContent).toBe("install lark");
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const copyButton = container.querySelector<HTMLButtonElement>(".setup-command")!;
+    await act(async () => copyButton.click());
+    expect(writeText).toHaveBeenCalledExactlyOnceWith("install lark");
+    expect(copyButton.title).toBe("Copied");
     expect(container.querySelector("a")?.href).toBe("https://example.test/docs");
     await act(async () => button.click());
     expect(inspect).toHaveBeenCalledTimes(2);

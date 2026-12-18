@@ -5,7 +5,8 @@ import { useI18n } from "../../shared/i18n";
 import type { SettingsUpdate, WorkspaceSettings } from "../../shared/types";
 import { FieldLabelWithHelp, HelpTooltip } from "../shared/HelpTooltip";
 
-export function AutoScanSettingsPanel({ settings, onSave, onDirtyChange }: {
+export function AutoScanSettingsPanel({ settings, twgReady = true, onSave, onDirtyChange }: {
+  twgReady?: boolean;
   settings: WorkspaceSettings;
   onSave: (update: SettingsUpdate) => Promise<boolean>;
   onDirtyChange: (dirty: boolean) => void;
@@ -31,6 +32,8 @@ export function AutoScanSettingsPanel({ settings, onSave, onDirtyChange }: {
     || scheduleExpression !== saved.schedule_expression;
   useEffect(() => { onDirtyChange(hasChanges); }, [hasChanges, onDirtyChange]);
   const jiraConfigured = settings.jira?.configured === true;
+  const jiraReady = jiraConfigured && twgReady;
+  const needsJira = createJiraBugs && (!jiraConfigured || (!twgReady && !saved.create_jira_bugs));
 
   async function save(): Promise<void> {
     setSaving(true);
@@ -81,15 +84,16 @@ export function AutoScanSettingsPanel({ settings, onSave, onDirtyChange }: {
         <div className="field-full">
           <label className={`settings-toggle ${createJiraBugs ? "is-enabled" : ""}`}>
             <span>{t("settings.autoScanCreateJiraBugs")}</span>
-            <input id="auto-scan-create-jira-bugs" type="checkbox" role="switch" checked={createJiraBugs} disabled={!jiraConfigured && !createJiraBugs} aria-describedby={jiraConfigured ? undefined : "auto-scan-jira-setup"} onChange={(event) => setCreateJiraBugs(event.target.checked)} />
+            <input id="auto-scan-create-jira-bugs" type="checkbox" role="switch" checked={createJiraBugs} disabled={!jiraReady && !createJiraBugs}
+              aria-describedby={jiraConfigured ? undefined : "auto-scan-jira-setup"} onChange={(event) => setCreateJiraBugs(event.target.checked)} />
             <span className="settings-switch" aria-hidden="true"><span className="settings-switch-thumb" /></span>
           </label>
-          {!jiraConfigured && <p id="auto-scan-jira-setup" className="field-help">{t("settings.autoScanJiraSetup")}</p>}
+          {!jiraConfigured && <p id="auto-scan-jira-setup" className="sr-only">{t("settings.autoScanJiraSetup")}</p>}
         </div>
       </div>
     </div>
     <div className="settings-actions">
-      <button className="button button-primary" type="button" onClick={() => void save()} disabled={saving || !hasChanges || (createJiraBugs && !jiraConfigured)} aria-label={`${t("settings.webhookSave")} ${t("settings.autoScan")}`}>
+      <button className="button button-primary" type="button" onClick={() => void save()} disabled={saving || !hasChanges || needsJira} aria-label={`${t("settings.webhookSave")} ${t("settings.autoScan")}`}>
         {saving ? <LoaderCircle size={16} className="spin" /> : <Save size={16} />}{t("settings.webhookSave")}
       </button>
     </div>

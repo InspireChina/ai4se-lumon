@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -13,9 +14,11 @@ from typing import cast
 
 from lumon.agents.agent.config import AgentConfigStore
 from lumon.agents.agent.runner import agent_codex_environment
+from lumon.tools.browsers import find_chrome_binary
 from lumon.tools.codex import resolve_codex_binary
 from lumon.tools.github_auth import CommandRunner, DependencyState, github_authentication
 from lumon.tools.github_repositories import resolve_github_binary
+from lumon.tools.twg_jira import resolve_twg_binary, twg_identity_state
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,11 +29,23 @@ class DependencyCheck:
     documentation_url: str | None = None
     required: bool = True
 
+    @property
+    def label(self) -> str:
+        return {
+            "twg": "twg (Jira automation)",
+            "chrome": "Chrome / Chromium (Auto Scan PDF)",
+            "playwright_chromium": "Playwright Chromium (Web Auto Test)",
+        }.get(self.name, self.name)
+
 
 @dataclass(frozen=True, slots=True)
 class SetupReport:
     checks: tuple[DependencyCheck, ...]
     hosts: tuple[str, ...]
+
+    @property
+    def all_ready(self) -> bool:
+        return all(check.state == "ready" for check in self.checks)
 
     @property
     def ready(self) -> bool:
@@ -87,6 +102,72 @@ def _lark_cli_state(run: CommandRunner) -> DependencyState:
     return "error"
 
 
+def _twg_check(run: CommandRunner) -> DependencyCheck:
+    binary = resolve_twg_binary()
+    state: DependencyState
+    if binary == "twg" and not shutil.which(binary):
+        state = "missing"
+    else:
+        try:
+            result = run(
+                [
+                    binary,
+                    "whoami",
+                    "--output",
+                    "json",
+                    "--output-summary",
+                    "none",
+                    "--timeout-ms",
+                    "5000",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=8,
+            )
+            state = twg_identity_state(result.returncode, result.stdout)
+        except FileNotFoundError:
+            state = "missing"
+        except (OSError, subprocess.TimeoutExpired, UnicodeError):
+            state = "error"
+    action = {
+        "missing": "curl -fsSL --retry 2 https://teamwork-graph.atlassian.com/cli/install | bash",
+        "needs_login": "twg login --force",
+        "error": "twg doctor",
+    }.get(state)
+    return DependencyCheck("twg", state, action, required=False)
+
+
+def _browser_checks(run: CommandRunner) -> tuple[DependencyCheck, DependencyCheck]:
+    chrome = find_chrome_binary()
+    pdf = DependencyCheck(
+        "chrome",
+        "ready" if chrome else "missing",
+        None if chrome else "https://www.google.com/chrome/",
+        required=False,
+    )
+    state: DependencyState = "error"
+    try:
+        result = run(
+            [sys.executable, "-I", "-m", "lumon.tools.browsers"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=6,
+        )
+        if result.returncode == 0:
+            state = "ready"
+        elif result.returncode == 2:
+            state = "missing"
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        state = "error"
+    action = f"{shlex.quote(sys.executable)} -m playwright install chromium"
+    return pdf, DependencyCheck(
+        "playwright_chromium", state, None if state == "ready" else action, required=False
+    )
+
+
 class SetupInspector:
     """Inspect executable and login boundaries without starting an Agent."""
 
@@ -103,7 +184,7 @@ class SetupInspector:
             "incompatible": "brew upgrade gh"
             if sys.platform == "darwin"
             else "https://cli.github.com/",
-            "needs_login": "gh auth login --hostname <github-host> --web",
+            "needs_login": "gh auth login --web",
             "error": "gh auth status",
         }.get(github.state)
         git_available = bool(shutil.which("git"))
@@ -119,8 +200,12 @@ class SetupInspector:
         return SetupReport(
             (
                 git,
-                DependencyCheck("gh", github.state, github_action, "https://cli.github.com/"),
+                DependencyCheck(
+                    "gh", github.state, github_action, "https://cli.github.com/", required=False
+                ),
                 self._codex_check(),
+                _twg_check(self._run),
+                *_browser_checks(self._run),
                 inspect_lark_cli(self._run),
             ),
             github.hosts,

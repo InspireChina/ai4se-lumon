@@ -1,6 +1,6 @@
 import {
   ChevronDown, ChevronRight, CircleAlert, CircleCheck, Download, Eye,
-  FileSpreadsheet, Image, ListFilter, LoaderCircle, Video,
+  Clock3, FileSpreadsheet, Image, LoaderCircle, Video,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { dashboardApi } from "../../app/api";
@@ -10,7 +10,7 @@ import type { AutoTestCaseDetail, AutoTestRun, AutoTestRunDetail } from "../../s
 import { testTargetLabel } from "../settings/platformLabels";
 import { AutoTestCasePage, CaseStatus, caseTargets } from "./AutoTestCasePage";
 import type { Copy } from "./autoTestLabels";
-import { caseState, caseStates, caseTitle, caseTotals, pathLabel, phaseLabel, type CaseState } from "./reportStatus";
+import { activeSteps, caseState, caseStates, caseTitle, caseTotals, pathLabel, phaseLabel, type CaseState } from "./reportStatus";
 import { TestNotes } from "./TestNotes";
 import { EvidencePreview, type EvidenceFile } from "./EvidencePreview";
 
@@ -77,10 +77,9 @@ export function AutoTestReport({ run, workspaceId, copy, date, duration, pending
     const siblings = selected.superseded_by ? previous : visibleCases.includes(selected) ? visibleCases : cases;
     return <>
       <AutoTestCasePage item={selected} cases={siblings} detail={detail} run={run} copy={copy}
-        onSelectCase={onSelectCase} evidence={media(selected)}>
+        onSelectCase={onSelectCase} evidence={media(selected)} diagnostics={diagnostics}>
         <Conclusion run={run} copy={copy} item={selected} onSelectCase={id => onSelectCase(id)} />
       </AutoTestCasePage>
-      {diagnostics}
       {evidencePreview}
     </>;
   }
@@ -92,15 +91,14 @@ export function AutoTestReport({ run, workspaceId, copy, date, duration, pending
   const gaps = !!detail?.gaps.length || detail?.criteria.some(ac => ac.gap);
   return <div className="auto-test-report">
     <section className="auto-test-summary" aria-label={copy.summary}>
+      <Conclusion run={run} copy={copy} focus={focus} gaps={gaps} onSelectCase={openCase} />
       <div className="auto-test-metrics">
-        <OutcomeSummary copy={copy} totals={totals} statuses={statuses} />
-        <div className="auto-test-timing">
-          <span>{copy.duration}</span><strong>{duration}</strong>
-        </div>
         <div className="auto-test-run-meta">
           <time dateTime={run.started_at}>{date.format(new Date(run.started_at))}</time>
+          <span><Clock3 size={14} aria-hidden="true" /><span className="sr-only">{copy.duration} </span>{duration}</span>
           {targets.size > 0 && <span>{Array.from(targets).join(", ")}</span>}
         </div>
+        {diagnostics}
         {workbookUrl && <div className="auto-test-media">
           <button type="button" className="auto-test-file-action" title={copy.workbook} aria-label={copy.workbook}
             aria-haspopup="dialog" onClick={() => setPreview({ kind: "workbook", url: workbookUrl, label: copy.workbook })}>
@@ -111,11 +109,10 @@ export function AutoTestReport({ run, workspaceId, copy, date, duration, pending
           </a>
         </div>}
       </div>
-      <Conclusion run={run} copy={copy} focus={focus} gaps={gaps} onSelectCase={openCase} />
     </section>
     {detailError && <p role="alert">{copy.detailFailed}</p>}
     {!detail && !detailError && <p role="status" className="auto-test-notes">{copy.loading}</p>}
-    {detail && <ReportPanels detail={detail} run={run} copy={copy} cases={visibleCases} statuses={statuses}
+    {detail && <ReportPanels detail={detail} run={run} copy={copy} cases={visibleCases} totals={totals} statuses={statuses}
       media={media} previous={previous} expanded={expanded} setExpanded={setExpanded}
       selected={section} setSelected={setSection}
       filter={activeFilter ?? ""} onFilter={setFilter} onSelectCase={openCase} />}
@@ -126,7 +123,6 @@ export function AutoTestReport({ run, workspaceId, copy, date, duration, pending
         {copy.publish}
       </button>
     </div>}
-    {diagnostics}
     {evidencePreview}
   </div>;
 }
@@ -170,8 +166,9 @@ function Conclusion({ run, item, focus, gaps, copy, onSelectCase }: {
   copy: Copy; onSelectCase: OpenCase;
 }): React.JSX.Element {
   const current = run.status === "running" && (!item || run.current_case_id === item.case_id);
-  const showStep = current && run.phase === "testing" && run.current_step && run.total_steps;
   const target = item ?? focus;
+  const steps = activeSteps(run, target);
+  const range = steps && (steps.first === steps.last ? steps.first : `${steps.first}–${steps.last}`);
   const link = item?.superseded_by ?? focus?.case_id;
   const outcome = focus?.status ?? priorities.find(name => run.counts[name]);
   const final = outcome ?? (gaps ? "review" : "completed");
@@ -198,7 +195,7 @@ function Conclusion({ run, item, focus, gaps, copy, onSelectCase }: {
     <div className="auto-test-message" role="status">
       <Icon className={current && !run.stopping ? "spin" : ""} size={17} aria-hidden="true" />
       <strong className={current ? "auto-test-now" : undefined}>
-        {message()}{showStep ? " · " + copy.step + " " + run.current_step + "/" + run.total_steps : ""}
+        {message()}{steps ? " · " + copy.step + " " + range + "/" + run.total_steps : ""}
       </strong>
     </div>
     {link && <button type="button" className="auto-test-current-case" id="auto-test-current-case"
@@ -209,37 +206,35 @@ function Conclusion({ run, item, focus, gaps, copy, onSelectCase }: {
   </div>;
 }
 
-function OutcomeSummary({ totals, statuses, copy }: {
+function OutcomeFilters({ totals, statuses, copy, filter, onFilter }: {
   totals: Partial<Record<CaseState, number>>; statuses: CaseState[]; copy: Copy;
+  filter: string; onFilter: (status: string) => void;
 }): React.JSX.Element | null {
   if (!statuses.length) return null;
   const total = statuses.reduce((sum, state) => sum + (totals[state] ?? 0), 0);
-  return <div className="auto-test-outcomes">
-    <div className="auto-test-case-total">
-      <svg viewBox="0 0 80 80" aria-hidden="true">
-        {statuses.map((name, index) => {
-          const length = 100 * (totals[name] ?? 0) / total;
-          const offset = statuses.slice(0, index).reduce((sum, key) => sum + (totals[key] ?? 0), 0);
-          return <circle key={name} className={`is-${name}`} cx="40" cy="40" r="35" pathLength="100"
-            strokeDasharray={Math.max(0.5, length - (statuses.length > 1 ? 0.8 : 0)) + " 100"} strokeDashoffset={-100 * offset / total} />;
-        })}
-      </svg>
-      <strong>{total}</strong><span>{copy.total}</span>
-    </div>
-    <dl>
-      {statuses.map(name => (
-        <div key={name} className={`is-${name}`}><dt>{copy[name]}</dt><dd>{totals[name]}</dd></div>
-      ))}
-    </dl>
+  if (statuses.length === 1) {
+    const state = statuses[0];
+    return <div className="auto-test-outcomes">
+      <span className={`is-${state}`}>{copy[state]}<strong>{total}</strong></span>
+    </div>;
+  }
+  return <div className="auto-test-outcomes" role="group" aria-label={copy.caseStatus}>
+    <button type="button" aria-pressed={!filter} onClick={() => onFilter("")}>
+      {copy.allCases}<strong>{total}</strong>
+    </button>
+    {statuses.map(state => <button key={state} type="button" className={`is-${state}`}
+      aria-pressed={filter === state} onClick={() => onFilter(filter === state ? "" : state)}>
+      {copy[state]}<strong>{totals[state]}</strong>
+    </button>)}
   </div>;
 }
 
 const sections = ["cases", "criteria", "gaps"] as const;
 type Section = (typeof sections)[number];
 
-function ReportPanels({ media, previous, expanded, setExpanded, detail, run, copy, cases, statuses, filter, onFilter, onSelectCase, selected, setSelected }: {
+function ReportPanels({ media, previous, expanded, setExpanded, detail, run, copy, cases, statuses, totals, filter, onFilter, onSelectCase, selected, setSelected }: {
   detail: AutoTestRunDetail; run: AutoTestRun; copy: Copy; cases: AutoTestCaseDetail[]; statuses: CaseState[];
-  filter: string; onFilter: (status: string) => void; onSelectCase: OpenCase;
+  totals: Partial<Record<CaseState, number>>; filter: string; onFilter: (status: string) => void; onSelectCase: OpenCase;
   media: (item: AutoTestCaseDetail) => React.JSX.Element;
   previous: AutoTestCaseDetail[]; expanded: boolean; setExpanded: (expanded: boolean) => void;
   selected?: Section; setSelected: (section: Section) => void;
@@ -280,7 +275,7 @@ function ReportPanels({ media, previous, expanded, setExpanded, detail, run, cop
   }
 
   function count(name: Section): number {
-    return name === "cases" ? cases.length : detail[name].length;
+    return name === "cases" ? detail.cases.length - previous.length : detail[name].length;
   }
 
   return <section className="auto-test-panels" aria-label={copy.results}>
@@ -294,19 +289,12 @@ function ReportPanels({ media, previous, expanded, setExpanded, detail, run, cop
           </button>
         ))}
       </div> : <h2>{copy[current]}<span className="auto-test-count">{count(current)}</span></h2>}
-      {current === "cases" && statuses.length > 1 && <label className="auto-test-filter">
-        <ListFilter size={14} aria-hidden="true" />
-        <select aria-label={copy.caseStatus} value={filter} onChange={event => onFilter(event.target.value)}>
-          <option value="">{copy.all}</option>
-          {statuses.map(name => <option key={name} value={name}>{copy[name]}</option>)}
-        </select>
-        <ChevronDown size={13} aria-hidden="true" />
-      </label>}
     </div>
     {available.map(name => <div key={name} id={`auto-test-panel-${name}`} hidden={name !== current}
       role={tabbed ? "tabpanel" : undefined} aria-labelledby={tabbed ? `auto-test-tab-${name}` : undefined}
       tabIndex={tabbed && name !== "cases" ? 0 : undefined}>
       {name === "cases" && <div className="auto-test-cases">
+        <OutcomeFilters copy={copy} totals={totals} statuses={statuses} filter={filter} onFilter={onFilter} />
         {cases.map(row)}
         {!filter && previous.length > 0 && <div className="auto-test-superseded">
           <button type="button" className="auto-test-disclosure" aria-expanded={expanded}

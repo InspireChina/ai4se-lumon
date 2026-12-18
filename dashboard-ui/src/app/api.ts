@@ -24,6 +24,7 @@ import type {
   PlanningWorkflow,
   JiraColumn,
   JiraSettings,
+  JqlPreviewResult,
   InitializeWorkspaceRequest,
   InitializeWorkspaceResponse,
   RemoteRepository,
@@ -430,6 +431,12 @@ export const dashboardApi = {
 
   ignoreScanFinding(workspaceId: string, runId: string, findingIndex: number, ignored = true): Promise<ScanRun[]> {
     return request<ScanRun[]>(`/api/workspaces/${workspaceId}/scans/${encodeURIComponent(runId)}/findings/${findingIndex}/ignore`, { method: "POST", body: JSON.stringify({ ignored }) });
+  },
+
+  previewJql(workspaceId: string, jql: string, signal: AbortSignal): Promise<JqlPreviewResult> {
+    return request(`/api/workspaces/${workspaceId}/settings/jira/preview`, {
+      method: "POST", body: JSON.stringify({ jql }), signal, cache: "no-store",
+    });
   },
 
   testJira(workspaceId: string, settings: JiraSettings): Promise<{ success: boolean; detail: string }> {

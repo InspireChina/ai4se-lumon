@@ -1,0 +1,39 @@
+.jira-access, .jira-actions, .jql-preview {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.jira-access, .jql-preview {
+  color: var(--muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.jira-access { padding: 15px 22px; }
+.jira-access strong, .jql-preview li { color: var(--ink); }
+.jira-access p { margin: 3px 0 0; }
+.jira-actions { margin-inline-start: auto; }
+.jira-access .button, .jql-preview .button { min-height: 34px; font-size: 13px; padding: 6px 12px; }
+.jql-preview { margin-top: 10px; }
+.jql-preview [role="alert"] { color: #a43d36; }
+.jql-preview ul { width: 100%; padding: 0 14px; margin: 0; border: 1px solid var(--line); border-radius: 9px; }
+.jql-preview li {
+  display: grid;
+  grid-template-columns: minmax(0, max-content) minmax(60%, 1fr);
+  gap: 12px;
+  border-top: 1px solid var(--line-soft);
+  padding: 9px 0;
+  line-height: 1.5;
+}
+@media (max-width: 640px) {
+  .jira-access { padding: 14px 16px; }
+  .jira-access > div:first-of-type { flex: 1; min-width: 0; }
+  .jira-actions { width: 100%; margin: 0; }
+}
+.jql-preview [role] { display: flex; align-items: center; gap: 8px; line-height: 1.6; }
+.jql-preview [role] svg, .jql-preview strong { flex: none; }
+.jql-preview strong { color: var(--ink); font-weight: 500; }
+.jql-preview li:first-child { border-top: 0; }
+.jql-preview a { color: var(--accent-ink); font-weight: 600; display: inline-flex; align-items: center; gap: 3px; text-decoration: none; }
+.jql-preview a:hover { text-decoration: underline; }
+.jql-preview a svg { flex: none; }

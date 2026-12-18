@@ -7,13 +7,13 @@ from __future__ import annotations
 
 import html
 import re
-import shutil
 import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 from lumon.scan.model import ScanRun
+from lumon.tools.browsers import find_chrome_binary
 
 _SECRET_PATTERNS = (
     re.compile(r"gh[pousr]_[A-Za-z0-9_]{20,}"),
@@ -198,7 +198,7 @@ def _status_label(value: str) -> str:
 
 
 def _convert_via_chrome(html_path: Path, pdf_path: Path) -> None:
-    chrome = _find_chrome_binary()
+    chrome = find_chrome_binary()
     if not chrome:
         raise RuntimeError("Chrome/Chromium/Edge headless was not found")
     subprocess.run(
@@ -215,18 +215,3 @@ def _convert_via_chrome(html_path: Path, pdf_path: Path) -> None:
         text=True,
         timeout=120,
     )
-
-
-def _find_chrome_binary() -> str | None:
-    candidates = (
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-        shutil.which("google-chrome"),
-        shutil.which("chromium"),
-        shutil.which("chromium-browser"),
-    )
-    for candidate in candidates:
-        if candidate and Path(candidate).exists():
-            return candidate
-    return None

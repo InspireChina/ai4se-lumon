@@ -189,3 +189,33 @@ it("prevents duplicate initialization while a request is pending", async () => {
     expect(ui.container.querySelector("h1")!.textContent).toBe("Workspace created");
   } finally { await act(async () => ui.root.unmount()); }
 });
+
+it.each(["", "git@example.org:org/app.git"])("allows an empty or manual workspace without GitHub login (%s)", async (url) => {
+  vi.mocked(dashboardApi.getSetup).mockResolvedValue({
+    ...report, hosts: [], all_ready: false, agent_configured: true,
+    checks: ["gh", "twg", "chrome", "playwright_chromium"].map(name => ({
+      name, required: false, state: name === "gh" ? "needs_login" : "missing", action: null, documentation_url: null,
+    })),
+  });
+  const ui = await mount();
+  try {
+    expect(ui.container.textContent).toContain("GitHub CLI is not connected");
+    expect(dashboardApi.searchRepositories).not.toHaveBeenCalled();
+    const manual = ui.container.querySelector<HTMLTextAreaElement>("#workspace-repositories")!;
+    expect(manual.closest("details")).toBeNull();
+    await edit(ui.container.querySelector("#workspace-path")!, "/workspace");
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(manual, url);
+      manual.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => ui.button("Initialize workspace").click());
+    expect(dashboardApi.initializeWorkspace).toHaveBeenCalledExactlyOnceWith({
+      path: "/workspace", repositories: url ? [url] : [], remote_repositories: [],
+    });
+    expect(ui.container.textContent).toContain("Some optional features still need setup");
+    expect(ui.container.querySelector("#setup-twg")?.textContent).toContain("Not installed");
+    expect(ui.container.querySelector("#setup-chrome")?.textContent).toContain("PDF");
+    await act(async () => ui.button("Open overview").click());
+    expect(ui.ready).toHaveBeenCalledWith(workspace, "overview");
+  } finally { await act(async () => ui.root.unmount()); }
+});

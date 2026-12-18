@@ -2,7 +2,7 @@ import { SlidersHorizontal } from "lucide-react";
 import { SectionTabs } from "../../shared/SectionTabs";
 import { useEffect, useRef, useState } from "react";
 import { ApiError, dashboardApi } from "../../app/api";
-import { dashboardIcons } from "../../shared/DashboardIcon";
+import { dashboardIcons, IconTile } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import type { AutoTestSettings, SettingsUpdate, WorkspaceSettings } from "../../shared/types";
 import { AutoDeliverySettingsPanel } from "./AutoDeliverySettingsPanel";
@@ -10,8 +10,9 @@ import { AutoScanSettingsPanel } from "./AutoScanSettingsPanel";
 import { useJiraColumns } from "./jiraColumns";
 import { AutoTestPlatforms } from "./AutoTestPlatforms";
 import { AutoTestSettingsPanel } from "./AutoTestSettingsPanel";
-import { EnvironmentChecksPanel } from "./EnvironmentChecksPanel";
+import { EnvironmentChecksPanel, type TwgStatus } from "./EnvironmentChecksPanel";
 import { JiraSettingsPanel } from "./JiraSettingsPanel";
+import "./jiraAccess.css";
 import { SettingsPage } from "./SettingsPage";
 
 export type SettingsSection = "general" | "auto-test" | "auto-delivery" | "auto-scan" | "agent";
@@ -38,8 +39,43 @@ export function WorkspaceSettingsPanels({
   const [scanDirty, setScanDirty] = useState(false);
   const [testDirty, setTestDirty] = useState(false);
   const [platformDirty, setPlatformDirty] = useState(false);
-  const board = useJiraColumns(settings.workspace_id,
-    settings.jira?.site ?? tests?.jira_site ?? "", settings.jira?.project ?? tests?.jira_project ?? "");
+  const [twg, setTwg] = useState<TwgStatus>("checking");
+  const jira = settings.jira?.configured ? settings.jira : undefined;
+  const focusTarget = useRef<string | null>(null);
+  useEffect(() => {
+    if (section !== "general" || !focusTarget.current) return;
+    const target = document.getElementById(focusTarget.current) ?? document.querySelector<HTMLButtonElement>(".setup-panel button");
+    target?.focus();
+    target?.scrollIntoView?.({ block: "center" });
+    focusTarget.current = null;
+  }, [section]);
+
+  function openGeneral(id: string) {
+    focusTarget.current = id;
+    onSelect("general");
+  }
+
+  const twgMessage = {
+    checking: t("setup.checking"), ready: "", needs_login: t("settings.twgLogin"),
+    missing: t("settings.twgMissing"), error: t("settings.twgError"), incompatible: t("settings.twgError"),
+  }[twg];
+  const board = useJiraColumns(settings.workspace_id, jira?.site ?? "", jira?.project ?? "", twg === "ready");
+  const jiraAccess = <div className="panel jira-access">
+    <IconTile name="jira" />
+    <div>
+      <strong>{t("settings.sharedJira")}</strong>
+      {jira && <span> · {jira.project} · {jira.site}</span>}
+      {!jira && <p>{t("settings.needJira")}</p>}
+      {twgMessage && <p role="status">{twgMessage}</p>}
+      {jiraDirty && <p>{t("settings.jiraDraft")}</p>}
+      {section === "auto-scan" && !board.configured && <p>{t("settings.scanScope")}</p>}
+    </div>
+    <div className="jira-actions">
+      {twg !== "ready" && twg !== "checking" &&
+        <button type="button" className="button button-secondary" onClick={() => openGeneral("setup-twg")}>{t("settings.fixTwg")}</button>}
+      <button type="button" className="button button-secondary" onClick={() => openGeneral("jira-site")}>{t("settings.editJira")}</button>
+    </div>
+  </div>;
   const pendingSave = useRef(Promise.resolve(true));
   const dirty = webhookDirty || jiraDirty || deliveryDirty || scanDirty || testDirty || platformDirty;
 
@@ -83,7 +119,7 @@ export function WorkspaceSettingsPanels({
       {
         id: "general", label: t("settings.general"), icon: SlidersHorizontal, dirty: webhookDirty || jiraDirty || platformDirty,
         content: <>
-          <EnvironmentChecksPanel visible={section === "general"} />
+          <EnvironmentChecksPanel visible={section !== "agent"} onTwgChange={setTwg} />
           <SettingsPage settings={settings} onSave={saveSettings} onTest={onTest} onDirtyChange={setWebhookDirty} />
           <JiraSettingsPanel workspaceId={settings.workspace_id} settings={settings.jira} onSave={saveSettings}
             onDirtyChange={setJiraDirty} />
@@ -91,16 +127,16 @@ export function WorkspaceSettingsPanels({
       },
       {
         id: "auto-delivery", label: t("app.autoDelivery"), icon: dashboardIcons["auto-delivery"], dirty: deliveryDirty || platformDirty,
-        content: <AutoDeliverySettingsPanel board={board} settings={settings} onSave={saveSettings} onDirtyChange={setDeliveryDirty} />,
+        content: <>{jiraAccess}<AutoDeliverySettingsPanel board={board} settings={settings} onSave={saveSettings} onDirtyChange={setDeliveryDirty} /></>,
       },
       {
         id: "auto-scan", label: t("app.autoScan"), icon: dashboardIcons["auto-scan"], dirty: scanDirty,
-        content: <AutoScanSettingsPanel settings={settings} onSave={saveSettings} onDirtyChange={setScanDirty} />,
+        content: <>{jiraAccess}<AutoScanSettingsPanel twgReady={twg === "ready"} settings={settings} onSave={saveSettings} onDirtyChange={setScanDirty} /></>,
       },
       {
         id: "auto-test", label: t("app.autoTest"), icon: dashboardIcons["auto-test"], dirty: testDirty || platformDirty,
-        content: <AutoTestSettingsPanel workspaceId={settings.workspace_id} board={board} settings={tests}
-          onSave={saveAutoTest} onDirtyChange={setTestDirty} />,
+        content: <>{jiraAccess}<AutoTestSettingsPanel workspaceId={settings.workspace_id} board={board} settings={tests}
+          onSave={saveAutoTest} onDirtyChange={setTestDirty} /></>,
       },
       { id: "agent", label: t("app.agentSettings"), icon: dashboardIcons.agent, dirty: agentDirty, content: children },
     ]} />

@@ -21,6 +21,7 @@ class DoctorCheck:
     name: str
     ok: bool
     detail: str
+    required: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,10 +32,14 @@ class DoctorReport:
 
     @property
     def ok(self) -> bool:
-        return all(check.ok for check in self.checks)
+        return all(check.ok for check in self.checks if check.required)
 
     def to_dict(self) -> dict[str, object]:
-        return {"ok": self.ok, "checks": [asdict(check) for check in self.checks]}
+        return {
+            "ok": self.ok,
+            "all_ready": all(c.ok for c in self.checks),
+            "checks": [asdict(check) for check in self.checks],
+        }
 
 
 class Doctor:
@@ -63,9 +68,15 @@ class Doctor:
         ]
         for dependency in self.setup_inspector.inspect().checks:
             detail = dependency.state
+            if dependency.label != dependency.name:
+                detail += f" • {dependency.label}"
             if dependency.action:
                 detail += f"; {dependency.action}"
-            checks.append(DoctorCheck(dependency.name, dependency.state == "ready", detail))
+            checks.append(
+                DoctorCheck(
+                    dependency.name, dependency.state == "ready", detail, dependency.required
+                )
+            )
         if workspace is None:
             checks.append(DoctorCheck("workspace", True, "not selected"))
         else:

@@ -25,7 +25,7 @@ export function Diagnostics({ workspaceId, run, detail, item, copy, error }: {
   }, [open]);
   const diagnostics = new Set([error, item ? item.detail : run.detail, run.jira.detail,
     ...(item?.observations.map(entry => entry.actual) ?? [])]);
-  return <footer className="auto-test-diagnostics">
+  return <div className="auto-test-diagnostics">
     <button type="button" className="auto-test-disclosure" ref={opener} aria-haspopup="dialog" onClick={() => setOpen(true)}>
       <Terminal size={15} aria-hidden="true" />{copy.diagnostics}
     </button>
@@ -57,7 +57,7 @@ export function Diagnostics({ workspaceId, run, detail, item, copy, error }: {
         </>}
       </div>
     </dialog>}
-  </footer>;
+  </div>;
 }
 
 function RunLog({ workspaceId, runId, active, copy }: {

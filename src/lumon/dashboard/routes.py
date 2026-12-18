@@ -21,6 +21,7 @@ from fastapi import (
     Path as PathParameter,
 )
 from fastapi.responses import FileResponse, JSONResponse
+from pydantic import ValidationError
 
 from lumon import __version__
 from lumon.dashboard.chat_history import ChatInteractionDetail, ChatInteractionPage, ChatKind
@@ -55,6 +56,7 @@ from lumon.dashboard.schemas import (
     JiraSettingsRequest,
     JiraSettingsResponse,
     JiraTestResponse,
+    JqlPreviewRequest,
     McpCreateRequest,
     McpDiscoveryResponse,
     McpInventoryResponse,
@@ -111,6 +113,7 @@ from lumon.tools.github_repositories import (
     search_repositories,
 )
 from lumon.tools.github_repositories import repository_branches as source_repository_branches
+from lumon.tools.jira_delivery import JqlPreview
 from lumon.usage import UsagePage, usage_page
 from lumon.visual.environment import EnvironmentSnapshot
 from lumon.workspace.settings import validate_jira_settings
@@ -163,6 +166,7 @@ def create_app(service: DashboardService | None = None) -> FastAPI:
             ],
             hosts=list(report.hosts),
             ready=report.ready,
+            all_ready=report.all_ready,
             agent_configured=bool(agent.feishu_app_id and agent.feishu_app_configured),
         )
 
@@ -879,6 +883,19 @@ def create_app(service: DashboardService | None = None) -> FastAPI:
             jira=jira,
         )
         return _settings_response(settings)
+
+    @router.post("/workspaces/{workspace_id}/settings/jira/preview")
+    async def preview_jira_query(
+        request: Request, response: Response, workspace_id: UUID
+    ) -> JqlPreview:
+        _require_local_origin(request)
+        response.headers["Cache-Control"] = "no-store"
+        # FastAPI's default validation response echoes the input, which can contain secrets.
+        try:
+            draft = JqlPreviewRequest.model_validate_json(await request.body())
+        except ValidationError:
+            return JqlPreview(error="syntax")
+        return await _service(request).preview_jira_query(workspace_id, draft.jql)
 
     @router.post("/workspaces/{workspace_id}/settings/jira/test")
     async def test_jira_connection(

@@ -61,7 +61,11 @@ export function WorkspaceOnboarding({ onReady, onError, onCancel }: WorkspaceOnb
       setSetup(report);
       setHost((current) => report.hosts.includes(current) ? current : report.hosts[0] ?? "");
     } catch (error) {
-      if (mounted.current && request === setupRequest.current) setSetupError(error instanceof Error ? error.message : t("setup.failed"));
+      if (mounted.current && request === setupRequest.current) {
+        setSetup(null);
+        setHost("");
+        setSetupError(error instanceof Error ? error.message : t("setup.failed"));
+      }
     } finally {
       if (mounted.current && request === setupRequest.current) setChecking(false);
     }
@@ -138,7 +142,6 @@ export function WorkspaceOnboarding({ onReady, onError, onCancel }: WorkspaceOnb
   async function submit(): Promise<void> {
     if (submitPending.current) return;
     if (!path.trim()) { onError(t("onboarding.pathRequired")); return; }
-    if (mode === "initialize" && !Object.keys(selected).length && !repositories.trim()) { onError(t("onboarding.repoRequired")); return; }
     submitPending.current = true; setSubmitting(true);
     try {
       if (mode === "register") setCreated(await dashboardApi.registerWorkspace(path.trim()));
@@ -158,7 +161,9 @@ export function WorkspaceOnboarding({ onReady, onError, onCancel }: WorkspaceOnb
   }
 
   const rows = [...catalog.results, ...Object.values(selected).filter((item) => !catalog.results.some((result) => result.clone_url === item.clone_url))];
-  const ready = setup?.ready && setup.agent_configured;
+  const ready = setup?.ready && setup.agent_configured && !setupError;
+  const optionalPending = setup?.checks.some(check => check.required === false && check.state !== "ready");
+  const github = setup?.checks.find(check => check.name === "gh");
   const title = onCancel ? t("picker.addWorkspace") : t("onboarding.title");
 
   return <main className="onboarding-wrap"><section className={`onboarding-card onboarding-v2 ${created ? "onboarding-complete" : ""}`}>
@@ -168,10 +173,10 @@ export function WorkspaceOnboarding({ onReady, onError, onCancel }: WorkspaceOnb
       {onCancel && !created && <button type="button" className="button button-secondary" disabled={submitting} onClick={onCancel}>{t("onboarding.cancel")}</button>}
     </div>
     {created ? <><p className="onboarding-created-name">{created.name}</p><SetupChecklist report={setup} loading={checking} error={setupError} onRefresh={() => void refreshEnvironment()} />
+      {optionalPending && <p className="setup-pending">{t("setup.optionalPending")}</p>}
       <p className="setup-agent-state">{setup?.agent_configured ? t("setup.agentConfigured") : t("setup.agentPending")}</p>
       <button type="button" className="button button-primary button-wide" disabled={checking} onClick={() => onReady(created, ready ? "overview" : "settings")}>{ready ? t("onboarding.openOverview") : t("onboarding.openSettings")}</button>
     </> : <>
-      <SetupChecklist report={setup} loading={checking} error={setupError} onRefresh={() => void refreshEnvironment()} />
       <div className="segmented-control" role="tablist" aria-label={t("onboarding.operationAria")}>
         <button type="button" role="tab" aria-selected={mode === "initialize"} className={mode === "initialize" ? "active" : ""} disabled={submitting} onClick={() => setMode("initialize")}><FolderPlus size={16} />{t("onboarding.initializeNew")}</button>
         <button type="button" role="tab" aria-selected={mode === "register"} className={mode === "register" ? "active" : ""} disabled={submitting} onClick={() => setMode("register")}><Plus size={16} />{t("onboarding.addExisting")}</button>
@@ -181,6 +186,16 @@ export function WorkspaceOnboarding({ onReady, onError, onCancel }: WorkspaceOnb
           {mode === "initialize" && <div><label className="field-label" htmlFor="workspace-name">{t("onboarding.nameOptional")}</label><input id="workspace-name" className="text-input" value={name} onChange={(event) => setName(event.target.value)} placeholder={t("onboarding.namePlaceholder")} /></div>}
         </div>
         {mode === "initialize" && <>
+          <section className="onboarding-manual">
+            <label htmlFor="workspace-repositories" className="field-label">{t("onboarding.manual")}</label>
+            <p id="manual-repository-tip">
+              {github && github.state !== "ready" && !host ? t("onboarding.ghUnavailable") : t("onboarding.repoLater")}
+            </p>
+            <textarea id="workspace-repositories" className="text-input text-area mono"
+              title={t("onboarding.repositoryUrlOptional")} aria-describedby="manual-repository-tip" value={repositories}
+              onChange={event => setRepositories(event.target.value)}
+              placeholder={t("onboarding.repositoryPlaceholder")} rows={2} spellCheck={false} />
+          </section>
           {host && <section className="onboarding-repositories" aria-label={t("app.repositories")}>
             <div className="onboarding-source-fields"><div><label className="field-label" htmlFor="repository-source">{t("onboarding.source")}</label><select id="repository-source" className="text-input" value={host} onChange={(event) => setHost(event.target.value)}>{setup?.hosts.map((item) => <option value={item} key={item}>{item}</option>)}</select></div>
               <div><label className="field-label" htmlFor="repository-organization">{t("onboarding.organization")}</label><select id="repository-organization" className="text-input" value={organization} disabled={loadingOrganizations} onChange={(event) => { if (event.target.value === "__more__") void loadOrganizations(host, organizationPage + 1); else setOrganization(event.target.value); }}><option value="">{t("onboarding.allRepositories")}</option>{organizations.map((item) => <option key={item} value={item}>{item}</option>)}{moreOrganizations && <option value="__more__">{t("repository.loadMore")}</option>}</select></div>
@@ -194,10 +209,11 @@ export function WorkspaceOnboarding({ onReady, onError, onCancel }: WorkspaceOnb
             })}</tbody></table>{!rows.length && <p className="repository-empty" role="status">{catalog.loading ? t("app.loading") : t("onboarding.repoEmpty")}</p>}</div>
             {catalog.hasMore && <div className="repository-pagination"><button className="button button-secondary" type="button" disabled={catalog.loading} onClick={() => void catalog.loadMore()}>{t("repository.loadMore")}</button></div>}
           </section>}
-          <details className="repository-picker-manual"><summary>{t("onboarding.manual")}</summary><label className="field-label" htmlFor="workspace-repositories">{t("onboarding.repositoryUrlOptional")}</label><textarea id="workspace-repositories" className="text-input text-area" value={repositories} onChange={(event) => setRepositories(event.target.value)} placeholder={t("onboarding.repositoryPlaceholder")} rows={3} /></details>
+
         </>}
       </fieldset>
       <button className="button button-primary button-wide" type="button" onClick={() => void submit()} disabled={submitting || checking}>{submitting ? <LoaderCircle size={17} className="spin" /> : <FolderPlus size={17} />}{submitting ? t("onboarding.processing") : mode === "initialize" ? t("onboarding.initializeAction") : t("onboarding.addAction")}</button>
+      <SetupChecklist report={setup} loading={checking} error={setupError} onRefresh={() => void refreshEnvironment()} />
     </>}
   </section></main>;
 }

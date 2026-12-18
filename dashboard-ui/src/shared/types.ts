@@ -268,6 +268,7 @@ export interface SetupReport {
   checks: { name: string; state: DependencyState; action: string | null; documentation_url: string | null; required?: boolean }[];
   hosts: string[];
   ready: boolean;
+  all_ready?: boolean;
   agent_configured: boolean;
 }
 
@@ -351,6 +352,11 @@ export interface AutoScanSettings {
   create_jira_bugs: boolean;
   schedule_expression: string;
   workflow_description: string;
+}
+
+export interface JqlPreviewResult {
+  issues: { key: string; summary: string }[];
+  error: "configuration" | "missing" | "login" | "permission" | "syntax" | "timeout" | "unavailable" | null;
 }
 
 export interface JiraSettings {

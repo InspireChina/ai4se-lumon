@@ -1,3 +1,4 @@
+import { JqlPreview } from "./JqlPreview";
 import { ChevronDown, LoaderCircle, Save } from "lucide-react";
 import { useEffect, useState } from "react";
 import { ApiError, dashboardApi } from "../../app/api";
@@ -49,7 +50,8 @@ export function AutoTestSettingsPanel({ workspaceId, board, settings, onDirtyCha
   const duplicate = !missing && new Set(selectedStatuses).size !== fields.length;
   const needsColumns = draft.qa_status !== qa_status || draft.blocked_status !== blocked_status || draft.done_status !== done_status
     || (draft.enabled && !enabled);
-  const canSave = !saving && controlsDirty && (!needsColumns || (!missing && !duplicate));
+  const canSave = !saving && controlsDirty && (!draft.enabled || (configured && !!draft.trigger_jql.trim()))
+    && (!needsColumns || (!missing && !duplicate));
   const loading = configured && columns === undefined;
   let columnNotice = "";
   if (columns === null) columnNotice = labels.columnsFailed;
@@ -118,7 +120,7 @@ export function AutoTestSettingsPanel({ workspaceId, board, settings, onDirtyCha
                 const selected = selectedStatuses[index];
                 const saved = draft[field];
                 let placeholder = saved || labels.chooseColumn;
-                if (!configured) placeholder = labels.connectJira;
+                if (!configured) placeholder = board.twgBlocked ? "—" : labels.connectJira;
                 else if (loading) placeholder = labels.loadingColumns;
                 return <label key={field}>
                   <span className="field-label">{t(statusLabels[field])}</span>
@@ -139,12 +141,15 @@ export function AutoTestSettingsPanel({ workspaceId, board, settings, onDirtyCha
                 <span id="at-jira-notice" role="status">{columnNotice}</span>
                 {!duplicate && <button type="button" className="button button-secondary" onClick={retry}>{labels.retryColumns}</button>}
               </div>}
-              <label className="at-jql">
-                <span className="field-label">{t("settings.jiraQuery")}</span>
+              <div className="at-jql">
+                <label className="field-label" htmlFor="auto-test-jql">{t("settings.jiraQuery")}</label>
                 <textarea id="auto-test-jql" className="text-input text-area mono" rows={2} maxLength={8000}
                   placeholder={t("settings.autoTestJqlPlaceholder")} spellCheck={false} value={draft.trigger_jql}
                   onChange={(event) => edit("trigger_jql", event.target.value)} />
-              </label>
+                {draft.enabled && !draft.trigger_jql.trim() &&
+                  <span className="field-help">{t("settings.autoTestJqlPlaceholder")}</span>}
+                <JqlPreview workspaceId={workspaceId} source={board.source} jql={draft.trigger_jql} />
+              </div>
             </fieldset>
             {controlsDirty && <div className="settings-actions">
               {saveError ? <span className="at-save-error" role="alert">{saveError}</span>

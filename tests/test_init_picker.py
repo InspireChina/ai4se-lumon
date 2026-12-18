@@ -116,3 +116,22 @@ def test_json_reports_missing_tools_and_agent_without_prompt(
     assert result.exit_code == 0
     assert '"warnings"' in result.output and "codex: missing; install codex" in result.output
     assert "Agent is not configured" in result.output and "Add a Repository?" not in result.output
+
+
+def test_cli_prints_optional_guidance_once(
+    tmp_path: Path, initializer: WorkspaceInitializer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LUMON_HOME", str(tmp_path / "lumon-home"))
+    monkeypatch.setattr(init_command, "WorkspaceInitializer", lambda: initializer)
+    report = SetupReport(
+        (DependencyCheck("twg", "needs_login", "twg login --force", required=False),), ()
+    )
+
+    def inspect(_self: SetupInspector) -> SetupReport:
+        return report
+
+    monkeypatch.setattr(SetupInspector, "inspect", inspect)
+    result = CliRunner().invoke(app, ["init", str(tmp_path / "workspace")])
+    assert result.exit_code == 0
+    assert result.output.count("twg login --force") == 1
+    assert "Status: initialized" in result.output

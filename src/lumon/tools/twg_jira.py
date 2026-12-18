@@ -8,12 +8,21 @@ import shutil
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
+from lumon.tools.github_auth import DependencyState
 from lumon.workspace.settings import JiraSettings
 
-_AUTH_ERRORS = {"AUTH_INVALID", "AUTH_REQUIRED", "AUTH_MISSING", "AUTH_EXPIRED"}
+_AUTH_ERRORS = {
+    "AUTH_INVALID",
+    "AUTH_REQUIRED",
+    "AUTH_MISSING",
+    "AUTH_EXPIRED",
+    "AUTH_PROFILE_MISSING",
+    "AUTH_NOT_CONFIGURED",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,6 +37,73 @@ class _Project(BaseModel):
 
 class _Error(BaseModel):
     code: str = ""
+    status: int | None = None
+    httpStatus: int | None = None
+    message: str = ""
+
+
+type QueryError = Literal["login", "permission", "syntax", "timeout", "unavailable"]
+
+
+class _Failure(BaseModel):
+    error: _Error | None = None
+    errors: list[_Error] = Field(default_factory=list[_Error])
+
+
+def query_failure(payload: bytes) -> QueryError | None:
+    """Classify TWG errors without forwarding provider text, queries or identity data."""
+    try:
+        reply = _Failure.model_validate_json(payload)
+    except ValidationError:
+        return "unavailable"
+    error = reply.error or next(iter(reply.errors), None)
+    if error is None:
+        return None
+    status = error.httpStatus or error.status
+    code = error.code.upper()
+    message = error.message.lower()
+    if code in _AUTH_ERRORS or status == 401:
+        return "login"
+    if status == 403 or "FORBIDDEN" in code or "PERMISSION" in code or "permission" in message:
+        return "permission"
+    if status in (408, 504) or "TIMEOUT" in code:
+        return "timeout"
+    if (
+        status == 400
+        or "JQL" in code
+        or code in {"BAD_REQUEST", "INVALID_QUERY"}
+        or "jql" in message
+    ):
+        return "syntax"
+    return "unavailable"
+
+
+class _Identity(BaseModel):
+    accountId: str
+    accountStatus: str = "active"
+
+
+class _IdentityReply(BaseModel):
+    data: _Identity | None = None
+    error: _Error | None = None
+    errors: list[_Error] = Field(default_factory=list[_Error])
+    ok: bool = True
+
+
+def twg_identity_state(code: int, output: str) -> DependencyState:
+    """Return only the login state. Never expose the TWG identity or diagnostics."""
+    try:
+        reply = _IdentityReply.model_validate_json(output)
+    except ValidationError:
+        return "error"
+    error = reply.error or next(iter(reply.errors), None)
+    if error and (error.code in _AUTH_ERRORS or (error.httpStatus or error.status) == 401):
+        return "needs_login"
+    if code or not reply.ok or reply.error or reply.errors or not reply.data:
+        return "error"
+    if not reply.data.accountId.strip() or reply.data.accountStatus.lower() != "active":
+        return "needs_login"
+    return "ready"
 
 
 class _ProjectReply(BaseModel):

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import socket
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import AsyncMock
 from urllib.request import Request
 from uuid import UUID, uuid4
 
@@ -2565,3 +2567,111 @@ def test_dashboard_reports_live_and_stale_daemon_without_modifying_pid(tmp_path:
     stopped = client.get("/api/agent/settings").json()
     assert not stopped["daemon_running"] and stopped["daemon_pid"] is None
     assert pid.exists()
+
+
+def test_jql_preview_is_read_only_scoped_and_redacted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = _service(tmp_path)
+    client = _client(service)
+    workspace_id = UUID(
+        client.post("/api/workspaces/initialize", json={"path": str(tmp_path / "empty")}).json()[
+            "workspace_id"
+        ]
+    )
+    endpoint = f"/api/workspaces/{workspace_id}/settings"
+    preview = endpoint + "/jira/preview"
+    query = {"jql": 'status = "Ready" OR summary ~ "order by" ORDER BY Rank ASC'}
+    assert client.post(preview, json=query).json()["error"] == "configuration"
+    assert client.put(
+        endpoint, json={"jira": {"site": "team.atlassian.net", "project": "TEAM"}}
+    ).is_success
+    before = service.settings_store.raw_snapshot(workspace_id)
+    replies = iter(
+        [
+            (
+                0,
+                b'{"data":{"issues":[{"key":"TEAM-3","summary":"Title token: private",'
+                b'"description":"private"}]}}',
+            ),
+            (0, b'{"data":{"issues":[]}}'),
+            (1, b'{"error":{"code":"AUTH_EXPIRED","message":"private"}}'),
+            (1, b'{"error":{"code":"FORBIDDEN","message":"private"}}'),
+            (1, b'{"error":{"code":"INVALID_JQL","message":"private"}}'),
+            (0, b'{"data":{"issues":[{"key":"OTHER-1","summary":"private"}]}}'),
+            (0, b"invalid private"),
+            (0, b'{"data":{"issues":[],"isLast":false}}'),
+        ]
+    )
+
+    async def read(
+        binary: str, namespace: str, *args: str, site: str, **kwargs: object
+    ) -> tuple[int, bytes]:
+        assert (binary, namespace, site) == ("twg", "workitem", "team.atlassian.net")
+        assert args == (
+            "query",
+            "--jql",
+            '(status = "Ready" OR summary ~ "order by") AND project = TEAM ORDER BY Rank ASC',
+            "--fields",
+            "summary",
+            "--first",
+            "5",
+        )
+        return next(replies)
+
+    monkeypatch.setattr("lumon.tools.jira_delivery.run_twg_jira", read)
+    assert (
+        client.post(preview, json=query, headers={"Origin": "https://bad.example"}).status_code
+        == 403
+    )
+    for bad in [
+        {"jql": ""},
+        {"jql": "ORDER BY key"},
+        {"jql": "private" * 1400},
+        {"jql": "private\0"},
+        {**query, "site": "private"},
+    ]:
+        response = client.post(preview, json=bad)
+        assert response.json()["error"] == "syntax" and "private" not in response.text
+    response = client.post(preview, json=query)
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json()["issues"] == [{"key": "TEAM-3", "summary": "Title token: [REDACTED]"}]
+    for error in [
+        None,
+        "login",
+        "permission",
+        "syntax",
+        "unavailable",
+        "unavailable",
+        "unavailable",
+    ]:
+        response = client.post(preview, json=query)
+        assert response.json() == {"error": error, "issues": []}
+        assert "private" not in response.text
+
+    async def five_matches(*args: object, **kwargs: object) -> tuple[int, bytes]:
+        matches = [
+            {
+                "key": f"TEAM-{i}",
+                "summary": "user@example.org https://private.example password='private value' "
+                + "x" * 200,
+            }
+            for i in range(1, 6)
+        ]
+        return 0, json.dumps({"data": {"issues": matches, "isLast": False}}).encode()
+
+    monkeypatch.setattr("lumon.tools.jira_delivery.run_twg_jira", five_matches)
+    matches = client.post(preview, json=query).json()["issues"]
+    assert [issue["key"] for issue in matches] == [f"TEAM-{i}" for i in range(1, 6)]
+    assert all(
+        len(issue["summary"]) == 180
+        and issue["summary"].startswith("[REDACTED] [REDACTED] password: [REDACTED] xxx")
+        for issue in matches
+    )
+
+    for failure, kind in [(FileNotFoundError, "missing"), (TimeoutError, "timeout")]:
+        monkeypatch.setattr(
+            "lumon.tools.jira_delivery.run_twg_jira", AsyncMock(side_effect=failure("private"))
+        )
+        assert client.post(preview, json=query).json() == {"issues": [], "error": kind}
+    assert service.settings_store.raw_snapshot(workspace_id) == before

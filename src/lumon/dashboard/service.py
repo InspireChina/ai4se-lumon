@@ -74,6 +74,7 @@ from lumon.tools.codex_status import CodexCliStatus, CodexCliUpdateChecker
 from lumon.tools.feishu_directory import FeishuDirectory
 from lumon.tools.feishu_webhook import FeishuWebhookSender, WebhookTestResult, validate_webhook_url
 from lumon.tools.github_repositories import GithubRepository, repository_spec
+from lumon.tools.jira_delivery import JqlPreview, preview_jql
 from lumon.tools.setup import SetupInspector, SetupReport
 from lumon.tools.storage import transaction
 from lumon.tools.twg_jira import JiraConnectionResult, verify_jira_connection
@@ -1447,6 +1448,13 @@ class DashboardService:
                 self.settings_store.restore_raw(workspace_id, snapshot)
                 raise
             return _settings_view(updated)
+
+    async def preview_jira_query(self, workspace_id: UUID, draft: str) -> JqlPreview:
+        self._require(workspace_id)
+        jira = self.settings_store.load(workspace_id).jira
+        if jira is None:
+            return JqlPreview(error="configuration")
+        return await preview_jql(jira, draft)
 
     async def test_jira_connection(
         self, workspace_id: UUID, jira: JiraSettings

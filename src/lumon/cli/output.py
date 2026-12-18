@@ -50,6 +50,8 @@ def emit_doctor(report: DoctorReport, json_output: bool) -> None:
 
     for check in report.checks:
         marker = "ok" if check.ok else "fail"
+        if not check.required and not check.ok:
+            marker = "optional"
         typer.echo(f"[{marker}] {check.name}: {check.detail}")
 
 

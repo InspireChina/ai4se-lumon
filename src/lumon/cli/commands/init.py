@@ -43,7 +43,7 @@ def command(
         setup = SetupInspector().inspect()
         if not json_output:
             for check in setup.checks:
-                label = check.name if check.required else f"{check.name} (optional)"
+                label = check.label if check.required else f"{check.label} (optional)"
                 typer.echo(
                     f"[{check.state}] {label}" + (f": {check.action}" if check.action else "")
                 )
@@ -55,12 +55,13 @@ def command(
         )
         if result.status != "dry_run":
             _set_default_for_sole_workspace()
+        # Interactive output already showed these instructions before the picker.
         warnings = tuple(
-            (check.name if check.required else f"{check.name} (optional)")
+            (check.label if check.required else f"{check.label} (optional)")
             + f": {check.state}"
             + (f"; {check.action}" if check.action else "")
             for check in setup.checks
-            if check.state != "ready"
+            if json_output and check.state != "ready"
         )
         try:
             AgentConfigStore().load()

@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
-from lumon.errors import PreflightError
-from lumon.tools.twg_jira import run_twg_jira
-from lumon.workspace.settings import validate_delivery_jira_site, validate_delivery_jql
+from lumon.errors import InvalidInputError, PreflightError
+from lumon.tools.safety import sanitize_output
+from lumon.tools.twg_jira import QueryError, query_failure, run_twg_jira
+from lumon.workspace.settings import (
+    JiraSettings,
+    validate_delivery_jira_site,
+    validate_delivery_jql,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +141,77 @@ def scope_delivery_query(jql: str, project: str) -> str:
     if not predicate:
         raise PreflightError("Auto Delivery needs a Jira trigger predicate.")
     return f"({predicate}) AND project = {project} {sort}".strip()
+
+
+@dataclass(frozen=True, slots=True)
+class PreviewIssue:
+    key: str
+    summary: str
+
+
+@dataclass(frozen=True, slots=True)
+class JqlPreview:
+    issues: tuple[PreviewIssue, ...] = ()
+    error: QueryError | Literal["configuration", "missing"] | None = None
+
+
+def _preview_summary(summary: str) -> str:
+    clean = re.sub(
+        r"""(?i)\b(token|secret|password|key)\s*[:=]\s*(['"]).*?\2""",
+        r"\1: [REDACTED]",
+        " ".join(summary.split()),
+    )
+    clean = sanitize_output(clean)
+    clean = re.sub(
+        r"(?i)\b(?:bearer\s+|secret\s*[:=]\s*)\S+|https?://\S+|\S+@\S+"
+        r"|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{16,}",
+        "[REDACTED]",
+        clean,
+    )
+    return clean if len(clean) <= 180 else clean[:179] + "…"
+
+
+async def preview_jql(settings: JiraSettings, draft: str) -> JqlPreview:
+    """Read the first five project matches before either workflow applies claim history."""
+    try:
+        clause = validate_delivery_jql(draft)
+        if not clause:
+            return JqlPreview(error="syntax")
+        scoped = validate_delivery_jql(scope_delivery_query(clause, settings.project))
+    except (InvalidInputError, PreflightError):
+        return JqlPreview(error="syntax")
+    try:
+        async with asyncio.timeout(15):
+            code, payload = await run_twg_jira(
+                "twg",
+                "workitem",
+                "query",
+                "--jql",
+                scoped,
+                "--fields",
+                "summary",
+                "--first",
+                "5",
+                site=settings.site,
+                environment=dict(os.environ, TWG_AGENT_DEFAULTS="1"),
+                max_bytes=128 * 1024,
+            )
+        failure = query_failure(payload)
+        if code or failure:
+            return JqlPreview(error=failure or "unavailable")
+        issues = _Response.model_validate_json(payload).matches(5)
+    except FileNotFoundError:
+        return JqlPreview(error="missing")
+    except TimeoutError:
+        return JqlPreview(error="timeout")
+    except (OSError, ValueError):
+        return JqlPreview(error="unavailable")
+    keys = {issue.key for issue in issues}
+    if len(keys) != len(issues) or any(key.rsplit("-", 1)[0] != settings.project for key in keys):
+        return JqlPreview(error="unavailable")
+    return JqlPreview(
+        tuple(PreviewIssue(item.key, _preview_summary(item.summary)) for item in issues)
+    )
 
 
 def _exclude_claimed(jql: str, keys: frozenset[str]) -> str:

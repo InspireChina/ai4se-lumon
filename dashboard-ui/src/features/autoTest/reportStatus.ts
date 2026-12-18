@@ -46,3 +46,20 @@ export function caseTotals(run: AutoTestRun, cases: AutoTestCaseDetail[] = []): 
   const active = run.current_case_id ? 1 : 0;
   return { ...recorded, queued: not_run - active, [activeState(run)]: active };
 }
+
+// The runner reports the first step of each consecutive group on the same target.
+export function activeSteps(run: AutoTestRun, item?: AutoTestCaseDetail): { first: number; last: number } | undefined {
+  const first = run.current_step;
+  if (run.status !== "running" || run.stopping || run.phase !== "testing" || !first || !run.total_steps
+    || first < 1 || first > run.total_steps || (item && item.case_id !== run.current_case_id)) return;
+  let last = first;
+  const start = item?.steps[first - 1];
+  if (item && start && item.steps.length === run.total_steps) {
+    while (last < item.steps.length) {
+      const next = item.steps[last];
+      if (next.platform !== start.platform || next.target !== start.target) break;
+      last++;
+    }
+  }
+  return { first, last };
+}

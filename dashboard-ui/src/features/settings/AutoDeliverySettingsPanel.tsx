@@ -1,3 +1,4 @@
+import { JqlPreview } from "./JqlPreview";
 import { ChevronDown, LoaderCircle, Save } from "lucide-react";
 import { useEffect, useState } from "react";
 import { FieldLabelWithHelp, HelpTooltip } from "../shared/HelpTooltip";
@@ -82,7 +83,7 @@ export function AutoDeliverySettingsPanel({
     || targetBranch !== settings.auto_delivery.target_branch;
   const hasChanges = controlsChanged || notifications !== savedNotifications;
   const missingTrigger = enabled && (
-    !settings.auto_delivery.jira_site.trim() || !triggerJql.trim()
+    !configured || !triggerJql.trim()
   );
 
   useEffect(() => { onDirtyChange(hasChanges); }, [hasChanges, onDirtyChange]);
@@ -181,13 +182,14 @@ export function AutoDeliverySettingsPanel({
               maxLength={8000} spellCheck={false} value={triggerJql} aria-describedby="auto-delivery-jql-help"
               placeholder={'sprint in openSprints() AND status = "To Do" AND Flagged = Impediment ORDER BY Rank ASC'}
               onChange={(event) => setTriggerJql(event.target.value)} />
+            <JqlPreview workspaceId={settings.workspace_id} source={board.source} jql={triggerJql} />
           </div>
         </div>
         <fieldset className="auto-test-settings-fields delivery-statuses" disabled={saving}>
           {destinations.map(key => {
             const current = statuses[key];
             let placeholder = t("settings.deliveryStatus.none");
-            if (!configured) placeholder = labels.connectJira;
+            if (!configured) placeholder = board.twgBlocked ? "—" : labels.connectJira;
             else if (loading) placeholder = labels.loadingColumns;
             return <label key={key}>
               <span className="field-label">{t(`settings.deliveryStatus.${key}`)}</span>
@@ -211,7 +213,7 @@ export function AutoDeliverySettingsPanel({
           </div>}
         </fieldset>
       </div>
-      {missingTrigger && <p className="settings-description" role="status">{t("settings.autoDeliveryNeedsJql")}</p>}
+      {enabled && !triggerJql.trim() && <p className="settings-description" role="status">{t("settings.autoDeliveryNeedsJql")}</p>}
       <div className="settings-actions delivery-actions">
         <div>
           <div className="field-label-heading">

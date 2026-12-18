@@ -52,6 +52,7 @@ class SetupResponse(StrictModel):
     checks: list[DependencyCheckResponse]
     hosts: list[str]
     ready: bool
+    all_ready: bool
     agent_configured: bool
 
 
@@ -408,6 +409,10 @@ class AutoScanResponse(StrictModel):
     create_jira_bugs: bool
     schedule_expression: str
     workflow_description: str
+
+
+class JqlPreviewRequest(StrictModel):
+    jql: str = Field(max_length=8000)
 
 
 class JiraSettingsRequest(StrictModel):
