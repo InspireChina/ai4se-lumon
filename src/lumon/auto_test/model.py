@@ -211,13 +211,48 @@ class JiraAnswer(Record):
 MAX_CASES = 80
 
 
+class ManualCheck(Record):
+    """Instructions for the reader, never an execution or a request for a reply."""
+
+    ac_refs: tuple[str, ...] = Field(min_length=1, max_length=100)
+    action: Annotated[str, Field(min_length=1, max_length=300)]
+    expected: Annotated[str, Field(min_length=1, max_length=300)]
+
+
 class CasePlan(Record):
     criteria: tuple[AcceptanceCriterion, ...] = Field(max_length=100)
     cases: tuple[Case, ...] = Field(max_length=MAX_CASES)
     gaps: tuple[Text, ...] = Field(max_length=180)
+    manual_checks: tuple[ManualCheck, ...] = Field(
+        default=(),
+        max_length=20,
+        description=(
+            "Actual email, SMS or push receipt and other human-only checks. Use [] if none. "
+            "Give a safe action and expected result in the issue language. Prefer separate ACs. "
+            "Do not create cases, gaps or questions for manual steps. Never move failures, "
+            "missing QA data, permissions or build errors here."
+        ),
+    )
     # Load older receipts without asking the planner for these fields.
     questions: SkipJsonSchema[tuple[ClarificationQuestion, ...]] = Field(default=(), max_length=5)
     answers: SkipJsonSchema[tuple[ClarificationAnswer, ...]] = Field(default=(), max_length=5)
+
+    @property
+    def manual_only(self) -> bool:
+        return (
+            bool(self.manual_checks)
+            and not self.cases
+            and not self.gaps
+            and not self.automatic_criteria
+        )
+
+    @property
+    def automatic_criteria(self) -> tuple[AcceptanceCriterion, ...]:
+        manual = {ref for check in self.manual_checks for ref in check.ac_refs}
+        # A shared criterion still needs evidence for its automated part.
+        automated = {ref for case in self.cases for ref in case.ac_refs}
+        manual_only = manual - automated
+        return tuple(ac for ac in self.criteria if ac.id not in manual_only or ac.gap)
 
 
 class Revision(Record):
@@ -404,7 +439,8 @@ class TestRun(Record):
             if outcome.status != "passed" or outcome.simulated is not False:
                 return False
             covered.update(case.ac_refs)
-        return all(not criterion.gap and criterion.id in covered for criterion in plan.criteria)
+        criteria = plan.automatic_criteria
+        return bool(criteria) and all(not ac.gap and ac.id in covered for ac in criteria)
 
     @property
     def awaiting_legacy_clarification(self) -> bool:

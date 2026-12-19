@@ -65,6 +65,7 @@ from lumon.auto_test.jira import (
     TestJira,
     allow_status_retest,
 )
+from lumon.auto_test.jira_media import prepare_recording
 from lumon.auto_test.model import (
     ISSUE_PATTERN,
     MAX_CASES,
@@ -513,10 +514,15 @@ class AutoTestService:
             tested = any(
                 result.status in {"passed", "failed", "review"} for result in run.primary_results
             )
-            run = run.model_copy(update={"status": "completed" if tested else "blocked"})
+            manual_only = run.plan is not None and run.plan.manual_only
+            run = run.model_copy(
+                update={"status": "completed" if tested or manual_only else "blocked"}
+            )
         finally:
             await sources.close()
         run = run.model_copy(update={"revisions": sources.revisions})
+        if run.status in {"completed", "blocked"} and (not run.pilot or run.has_blockers):
+            run = await prepare_recording(run, evidence)
         if run.plan is not None:
             try:
                 workbook = await asyncio.to_thread(export_workbook, run, evidence)
@@ -629,6 +635,8 @@ async def execute_plan(
         revisions=sources.revisions,
         phase="planning",
     )
+    if planned.plan.manual_only:
+        return
     async with AsyncExitStack() as stack:
         agent = getattr(codex, "story", None)
         if not isinstance(agent, StoryAgent):

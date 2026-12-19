@@ -5,19 +5,98 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shutil
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import cast
 from uuid import UUID
 
 import httpx
 from pydantic import BaseModel
 
-from lumon.auto_test.jira_report import Report
+from lumon.auto_test.jira_report import Report, previews
+from lumon.auto_test.model import Artifact, TestRun
+from lumon.auto_test.process import command
 from lumon.errors import PreflightError
 from lumon.tools.twg_jira import resolve_twg_binary
 
 type Node = dict[str, object]
+
+
+async def prepare_recording(run: TestRun, evidence: Path) -> TestRun:
+    """Finalize only the selected WebM before the workbook and upload receipts are created."""
+    video = next((file for file in previews(run) if file.kind == "video"), None)
+    if not video or not video.filename.endswith(".webm"):
+        return run
+    converted = await _encode_webm(video, evidence)
+    if converted is None:
+        return run
+    results = list(run.results)
+    for index, case in enumerate(results):
+        if video not in case.artifacts:
+            continue
+        artifacts = tuple(converted if item == video else item for item in case.artifacts)
+        observations = tuple(
+            item.model_copy(update={"recording": converted.filename})
+            if item.recording == video.filename
+            else item
+            for item in case.observations
+        )
+        results[index] = case.model_copy(
+            update={"artifacts": artifacts, "observations": observations}
+        )
+    return run.model_copy(update={"results": tuple(results)})
+
+
+async def _encode_webm(video: Artifact, evidence: Path) -> Artifact | None:
+    encoder = shutil.which("ffmpeg")
+    if not encoder:
+        return None
+    source = evidence / video.filename
+    destination = source.with_suffix(".mp4")
+    try:
+        if source.is_symlink() or source.stat().st_size != video.size or destination.exists():
+            return None
+        with TemporaryDirectory(dir=evidence) as directory:
+            encoded = Path(directory) / "preview.mp4"
+            await command(
+                (
+                    encoder,
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-xerror",
+                    "-i",
+                    str(source),
+                    "-an",
+                    "-map_metadata",
+                    "-1",
+                    "-vf",
+                    "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-movflags",
+                    "+faststart",
+                    str(encoded),
+                ),
+                label="Encode Jira recording",
+                timeout=60,
+            )
+            size = encoded.stat().st_size
+            if size <= 100:
+                return None
+            encoded.chmod(0o600)
+            encoded.replace(destination)
+    except (OSError, PreflightError):
+        # A preview is optional. A failed conversion must never invalidate a test.
+        return None
+    return video.model_copy(update={"filename": destination.name, "size": size})
 
 
 class PreviewError(PreflightError):
@@ -103,33 +182,22 @@ def document(report: Report, media: dict[str, Media], *, blocker_root: bool) -> 
     for label, text in report.lines:
         content.append(_paragraph(_text(label, {"type": "strong"}), _text("  " + text)))
     stats = [_text(report.counts)] if report.counts else []
-    cells: list[Node] = []
+    evidence: list[Node] = []
     for caption, url in report.links:
+        link = _text(caption, {"type": "link", "attrs": {"href": url}})
         preview = media.get(url.rsplit("/", 1)[-1])
         if preview:
-            cells.append(
-                {
-                    "type": "tableCell",
-                    "content": [
-                        _paragraph(_text(caption, {"type": "strong"})),
-                        preview.block(caption),
-                    ],
-                }
-            )
+            # Keep the stable attachment URL accessible even when Jira cannot play the file.
+            evidence.extend((_paragraph(link), preview.block(caption)))
         else:
             if stats:
                 stats.append(_text("  ·  "))
-            stats.append(_text(caption, {"type": "link", "attrs": {"href": url}}))
+            stats.append(link)
     if stats:
         content.append(_paragraph(*stats))
-    if cells:
-        content.append(
-            {
-                "type": "table",
-                "attrs": {"layout": "default"},
-                "content": [{"type": "tableRow", "content": cells}],
-            }
-        )
+    if evidence and report.preview_title:
+        content.append(_paragraph(_text(report.preview_title, {"type": "strong"})))
+    content.extend(evidence)
     trace = [_paragraph(_text(report.marker)), _paragraph(_text(report.revision))]
     if blocker_root:
         trace.insert(0, _paragraph(_text("Lumon Auto Test blocker")))
@@ -145,7 +213,14 @@ def _object(value: object) -> Node:
 
 def _texts(node: Node) -> list[str]:
     if node.get("type") == "text":
-        return [str(node.get("text"))]
+        texts = [str(node.get("text"))]
+        marks = node.get("marks")
+        if isinstance(marks, list):
+            for mark in cast(list[object], marks):
+                link = _object(mark)
+                if link.get("type") == "link":
+                    texts.append(str(_object(link.get("attrs")).get("href")))
+        return texts
     content = node.get("content")
     if not isinstance(content, list):
         return []

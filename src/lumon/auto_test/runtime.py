@@ -84,7 +84,7 @@ from lumon.auto_test.targets import (
     web_target,
 )
 from lumon.auto_test.web_computer import WebWindow
-from lumon.auto_test.web_mock import WebMock
+from lumon.auto_test.web_mock import LoginRoutes, WebMock
 from lumon.auto_test.web_startup import check_startup_url, prepare_startup, wait_for_web
 from lumon.errors import PreflightError
 
@@ -112,6 +112,7 @@ class WebBuild:
     deployed: bool = False
     repository: str | None = None
     mock: WebMock | None = None
+    login_routes: LoginRoutes = field(default_factory=LoginRoutes, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -693,6 +694,7 @@ class TestRuntime:
                 redactor=self.redactor,
                 log=self.log,
                 credentials=login.credentials,
+                login_reference=login.reference,
                 login_username=next(
                     (account.username for key, account in login.accounts if key == login.reference),
                     None,
@@ -799,6 +801,7 @@ async def _web_recording(
     log: RunLog | None,
     credentials: Mapping[str, str] | None = None,
     login_username: str | None = None,
+    login_reference: str | None = None,
 ) -> AsyncGenerator[Recording]:
     mock = build.mock
     context = await build.browser.new_context(
@@ -808,16 +811,25 @@ async def _web_recording(
         service_workers="block" if mock else "allow",
     )
     try:
-        if mock is not None:
-            await mock.install(context, build.start_url, login_username=login_username)
         page = await context.new_page()
+        on_username = None
+        if mock is not None:
+            confirmed = build.login_routes.lookup(login_reference) if login_reference else None
+            await mock.install(
+                context, build.start_url, login_username=login_username, confirmed=confirmed
+            )
+            on_username = mock.arm_login if login_username else None
+        elif login_username and login_reference:
+            observer = build.login_routes.observe(build.start_url, login_reference, login_username)
+            page.on("response", observer.response)
+            on_username = observer.arm_login
         window = WebWindow(
             page,
             chromium_host(build.browser),
             origin(build.start_url),
             redactor,
             _fill_selectors(build.setup),
-            on_username=mock.arm_login if mock and login_username else None,
+            on_username=on_username,
         )
         if log is not None:
             log.append(f"Start Chromium session for {origin(build.start_url)}\n")
@@ -828,10 +840,8 @@ async def _web_recording(
         try:
             yield Recording(window, path, time.monotonic())
             if mock is not None and not mock.used:
-                if mock.login_blocked:
-                    raise PreflightError(
-                        "Mock login blocked. Check the saved QA account and login endpoint."
-                    )
+                if mock.login_error:
+                    raise PreflightError(f"Mock login blocked. {mock.login_error}")
                 raise PreflightError("The UI did not request the prepared mock API.")
         finally:
             await page.screencast.stop()

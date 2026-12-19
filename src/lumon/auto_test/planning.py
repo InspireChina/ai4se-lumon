@@ -47,15 +47,16 @@ from lumon.capabilities.model import CapabilityDefinition
 from lumon.errors import LumonError, PreflightError
 
 _PLANNER_CONTRACT = """Plan cases from exact issue quotes. Respect current criteria and exclusions.
+Put receipt in manual_checks. Never send externally. Test pre-send steps.
 Use pinned source_context "compare" for affected paths. History informs expectations only.
-Flag missing baselines or sign-off only when required. Check copy at its entry.
+Flag only required missing baselines or sign-off. Check copy at entry.
 Use configured targets, default environments and role IDs (null guest, unavailable if
 missing). Split independent states and writes. Cover outcomes once.
-Use ordinary ordered steps for Computer Use across platforms, including Web searches,
-creating authorized QA records and cleaning up only those records after verification.
-Use no preparation when steps can obtain the data or no record ID is needed.
+Use ordered Computer Use steps across platforms. Allow Web searches and authorized QA
+record creation. After verification clean up only your records.
+Skip preparation if steps can get data or need no ID.
 A database is optional. One case binds one record.
-Use {{fixture}} in steps or test_data only when necessary.
+Use {{fixture}} only if needed in steps or test_data.
 Use lookup only with an applicable read-only MCP or enabled CLI capability_id, or use
 an approved fixture. Use capability_checks only for required post-UI checks.
 Defer mock_api and ios_screen to review unless explicitly required. Plan mocks separately.
@@ -72,7 +73,9 @@ Use relaunch for in-case persistence. Put an approved HTTPS Universal Link alone
 test_data for open_url. Never include secrets.""",
     "android": """Use the configured Android build only. Omit the default choice. For a named
 environment supply target, repository and environment_name in android_targets.""",
-    "mock_api": """Single Web target, same-origin GET fetch/XHR. Match the pinned contract.
+    "mock_api": """Single Web target. Match the exact GET fetch/XHR path, including the gateway
+prefix from the pinned app config. Use the page origin or the HTTPS login service of a
+prior real case on this build with the same QA account. Never include the host in path.
 Supply synthetic JSON in body, or an empty body with repository and fixture_file under
 fixtures or mocks. Never simulate permissions, login, required integration or UI verdicts.""",
     "ios_screen": """Single DEV React Native target. Inspect the pinned route, screen, API and
@@ -283,7 +286,7 @@ async def validate_follow_up(
     case: Case, plan: CasePlan, sources: Sources, settings: AutoTestSettings, redact: Redact
 ) -> None:
     """Keep follow-ups within the original acceptance criteria, targets and roles."""
-    if not set(case.ac_refs) <= {ac.id for ac in plan.criteria}:
+    if not set(case.ac_refs) <= {ac.id for ac in plan.automatic_criteria}:
         raise PlanValidationError("Link the follow-up to existing acceptance criteria.")
     if not any(_within_scope(case, original) for original in plan.cases):
         raise PlanValidationError("Follow-up must use existing targets and roles.")
@@ -336,6 +339,15 @@ def redact_plan(plan: CasePlan, redact: Redact) -> CasePlan:
     return plan.model_copy(
         update={
             "criteria": criteria,
+            "manual_checks": tuple(
+                check.model_copy(
+                    update={
+                        "action": redact(check.action)[:300],
+                        "expected": redact(check.expected)[:300],
+                    }
+                )
+                for check in plan.manual_checks
+            ),
             "cases": tuple(_redact_case(case, redact) for case in plan.cases),
             "gaps": tuple(redact(gap)[:1200] for gap in plan.gaps),
         }
@@ -407,6 +419,19 @@ def read_enabled_capability(
     return redact_diagnostic(item.content, redact)[:12000]
 
 
+def _validate_manual_checks(plan: CasePlan, requirements: set[str]) -> None:
+    seen: set[tuple[str, str]] = set()
+    for check in plan.manual_checks:
+        if not set(check.ac_refs) <= requirements:
+            raise PlanValidationError("Link manual checks to existing acceptance criteria.")
+        instructions = (check.action.strip().casefold(), check.expected.strip().casefold())
+        if not all(instructions) or any("{{fixture" in text for text in instructions):
+            raise PlanValidationError("Give a concrete manual action and expected result.")
+        if instructions in seen:
+            raise PlanValidationError("List each manual check once.")
+        seen.add(instructions)
+
+
 def validate_plan(plan: CasePlan, issue: JiraIssue) -> CasePlan:
     requirements = {item.id: item for item in plan.criteria}
     sources = (issue.evidence, *issue.references, *(answer.quote for answer in issue.answers))
@@ -418,6 +443,7 @@ def validate_plan(plan: CasePlan, issue: JiraIssue) -> CasePlan:
             raise PlanValidationError(
                 f"{item.id} is unsupported by Jira evidence. Quote the source text exactly."
             )
+    _validate_manual_checks(plan, set(requirements))
     titles: set[str] = set()
     covered: set[str] = set()
     for case in plan.cases:
@@ -427,9 +453,9 @@ def validate_plan(plan: CasePlan, issue: JiraIssue) -> CasePlan:
         _validate_case(case)
         covered.update(case.ac_refs)
         titles.add(title)
-    missing = (ac for ac in plan.criteria if ac.id not in covered)
+    missing = (ac for ac in plan.automatic_criteria if ac.id not in covered)
     gaps = tuple(f"{ac.id} · {ac.gap or ac.quote}"[:1200] for ac in missing)
-    if not plan.cases and not (plan.gaps or gaps):
+    if not plan.cases and not plan.manual_checks and not (plan.gaps or gaps):
         gaps = ("Jira does not provide enough evidence for an executable acceptance case.",)
     return plan.model_copy(
         update={"gaps": (*plan.gaps[:80], *gaps), "questions": (), "answers": ()}

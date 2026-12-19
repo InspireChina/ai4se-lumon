@@ -23,6 +23,10 @@ class _Labels:
     screenshot: str
     video: str
     missing: str
+    manual: str
+    manual_note: str
+    automatic_pass: str
+    no_automation: str
 
 
 _EN = _Labels(
@@ -36,6 +40,10 @@ _EN = _Labels(
     "Screenshot",
     "Recording",
     "available in Lumon",
+    "Manual checks",
+    "Auto Test did not run or count these steps. No reply or status update is needed for them.",
+    "Automated tests passed",
+    "No automated cases",
 )
 _HANT = _Labels(
     ("驗收受阻", "測試失敗", "待複核", "測試通過"),
@@ -48,6 +56,10 @@ _HANT = _Labels(
     "截圖",
     "錄影",
     "可在 Lumon 查看",
+    "手動驗收",
+    "以下項目未執行，不計入自動測試結果，無需回覆或更新這些項目的狀態。",
+    "自動測試通過",
+    "無自動測試用例",
 )
 _HANS = _Labels(
     ("验收受阻", "测试失败", "待复核", "测试通过"),
@@ -60,6 +72,10 @@ _HANS = _Labels(
     "截图",
     "录屏",
     "可在 Lumon 查看",
+    "手动验收",
+    "以下项目未执行，不计入自动测试结果，无需回复或更新这些项目的状态。",
+    "自动测试通过",
+    "无自动测试用例",
 )
 
 
@@ -98,9 +114,11 @@ def _verdict(run: TestRun, labels: _Labels) -> str:
         return labels.verdicts[1]
     if run.needs_block_transition:
         return labels.verdicts[0]
+    if run.plan and run.plan.manual_only:
+        return labels.no_automation
     if not run.acceptance_passed:
         return labels.verdicts[2]
-    return labels.verdicts[3]
+    return labels.automatic_pass if run.plan and run.plan.manual_checks else labels.verdicts[3]
 
 
 def _lines(run: TestRun, labels: _Labels) -> list[tuple[str, str]]:
@@ -132,6 +150,7 @@ class Report:
     counts: str
     links: list[tuple[str, str]]
     marker: str
+    preview_title: str = ""
 
     def markdown(self) -> str:
         parts = [f"## {self.title}"]
@@ -192,6 +211,10 @@ def _questions(run: TestRun, labels: _Labels) -> list[tuple[str, str]]:
 def report(run: TestRun, marker: str) -> Report:
     labels = _labels(run)
     lines = [(_plain(label), _plain(text)) for label, text in _lines(run, labels)]
+    if run.plan and run.plan.manual_checks:
+        lines.append((labels.manual, labels.manual_note))
+        for number, check in enumerate(run.plan.manual_checks, 1):
+            lines.append((f"{number}.", f"{_plain(check.action)} → {_plain(check.expected)}"))
     lines.extend(_questions(run, labels))
     statuses = ("passed", "failed", "review", "blocked", "not_run")
     counts = (
@@ -212,7 +235,18 @@ def report(run: TestRun, marker: str) -> Report:
             )
         else:
             lines.append((caption, labels.missing))
-    return Report(f"Auto Test · {_verdict(run, labels)}", lines, counts, links, marker)
+    return Report(
+        f"Auto Test · {_verdict(run, labels)}", lines, counts, links, marker, _preview_title(run)
+    )
+
+
+def _preview_title(run: TestRun) -> str:
+    if not run.plan or not run.summary or not run.summary.preview_case:
+        return ""
+    for case, outcome in zip(run.plan.cases, run.results, strict=False):
+        if outcome.case_id == run.summary.preview_case and not outcome.superseded_by:
+            return _plain(case.title)[:160]
+    return ""
 
 
 def comment_body(run: TestRun, marker: str) -> str:

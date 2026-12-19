@@ -4,6 +4,10 @@ from lumon.auto_test.config import AutoTestSettings, QABackend, TestEnvironment,
 from lumon.errors import PreflightError
 
 
+class DeploymentError(PreflightError):
+    """A safe, actionable diagnostic without raw provider output."""
+
+
 def _scope(settings: AutoTestSettings, backend: QABackend) -> TestEnvironment | None:
     origin = https_origin(backend.version_url)
     for kind, origins in settings.qa_environments.items():

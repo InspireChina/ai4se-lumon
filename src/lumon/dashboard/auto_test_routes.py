@@ -464,7 +464,7 @@ def add_auto_test_routes(
             revisions=run.revisions,
             builds=run.builds,
             gaps=plan.gaps if plan else (),
-            criteria=plan.criteria if plan else (),
+            criteria=plan.automatic_criteria if plan else (),
             cases=tuple(cases),
             blocked_origins=run.blocked_origins,
         )

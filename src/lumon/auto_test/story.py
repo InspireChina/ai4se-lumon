@@ -262,15 +262,15 @@ change, or no remaining action can help. Never retry just to see what happens.""
         covered = {ref for case in run.plan.cases for ref in case.ac_refs}
         protected = {
             f"{ac.id} · {ac.gap or ac.quote}"[:1200]
-            for ac in run.plan.criteria
+            for ac in run.plan.automatic_criteria
             if ac.id not in covered or ac.gap
         }
-        protected.update(ac.gap for ac in run.plan.criteria if ac.gap)
+        protected.update(ac.gap for ac in run.plan.automatic_criteria if ac.gap)
         candidates = {
             i: gap for i, gap in enumerate(gaps, 1) if gap in planning_gaps and gap not in protected
         }
         context = {
-            "criteria": [item.model_dump() for item in run.plan.criteria],
+            "criteria": [item.model_dump() for item in run.plan.automatic_criteria],
             "issue": run.issue_title,
             "planning_gaps": candidates,
             "remaining_follow_ups": remaining,
@@ -312,6 +312,8 @@ If remaining_follow_ups is zero, return null for follow_up and make no further a
 When budget remains, prefer enabled read-only sources scoped to this role and
 environment for missing QA records before a mock.
 Never infer delivery from a queued message or send to an external recipient.
+Lumon lists manual_checks separately in Jira. Exclude them from the verdict, gaps,
+summary, next steps, questions and follow-ups. Review only the automated part of shared criteria.
 
 Only after all safe routes are exhausted, put up to three concrete questions in questions
 if a human can supply missing acceptance rules, QA data references, or isolated test access.
@@ -323,7 +325,8 @@ Use [] when no human input is needed. A reply is not proof of acceptance.
 Write the Jira summary in the issue script. Apply ASD-STE100 with short active sentences.
 In finding, lead with real evidence and gaps. Group common causes. Distinguish missing
 prerequisites from defects. In mock, report simulated screens only. Give one concrete
-next_step. Choose a relevant, safe preview_case with final screen and recording.
+next_step. Choose a safe preview_case with a final screen and recording that shows the finding.
+Prefer a failure, blocker or review over a pass. Use null if no safe capture is relevant.
 Use null where absent. Omit logs, IDs, markup, counts and case lists. Lumon adds verdict
 and counts.""",
             context,
@@ -381,7 +384,7 @@ With preparation, use {{fixture}} in test_data or a step and in ios_screen param
 Correct any supplied validation error within scope. Never repeat a submission or mock.""",
             {
                 "gap": goal,
-                "criteria": {ac.id: ac.quote for ac in run.plan.criteria},
+                "criteria": {ac.id: ac.quote for ac in run.plan.automatic_criteria},
                 "allowed_scopes": [
                     {
                         "targets": original.targets(),

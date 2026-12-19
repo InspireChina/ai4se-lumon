@@ -73,6 +73,7 @@ from lumon.auto_test.ios_host import IosHost, simulator_host
 from lumon.auto_test.isolation import ChromiumHost, local_chromium
 from lumon.auto_test.jira import JiraError, JiraIssue, allow_status_retest
 from lumon.auto_test.jira import TestJira as Jira
+from lumon.auto_test.jira_report import previews, report
 from lumon.auto_test.model import (
     AcceptanceCriterion,
     Artifact,
@@ -82,12 +83,14 @@ from lumon.auto_test.model import (
     ClarificationQuestion,
     JiraInquiry,
     JiraReceipt,
+    ManualCheck,
+    Observation,
     PollResult,
     Step,
     StorySummary,
 )
 from lumon.auto_test.model import TestRun as RunReceipt
-from lumon.auto_test.planning import CasePlanner, PlannedTest, validate_plan
+from lumon.auto_test.planning import CasePlanner, PlannedTest, redact_plan, validate_plan
 from lumon.auto_test.platforms import (
     ios_environment,
     ios_login_setup,
@@ -542,8 +545,9 @@ def test_agent_discovers_web_build_from_pinned_source_without_a_profile(
             schema = turn["params"]["outputSchema"]
             assert schema["type"] == "object"
             target_schema = schema["$defs"]["CasePlan"]
-            assert set(target_schema["required"]) == {"criteria", "cases", "gaps"}
-            assert set(target_schema["properties"]) == {"criteria", "cases", "gaps"}
+            fields = {"criteria", "cases", "gaps", "manual_checks"}
+            assert set(target_schema["required"]) == fields
+            assert set(target_schema["properties"]) == fields
             scope = {"threadId": "thread-1", "turnId": "turn-1"}
             reply(turn, {"turn": {"id": "turn-1"}})
             send({"id": "approval", "method": "item/commandExecution/requestApproval",
@@ -1996,6 +2000,94 @@ def test_old_question_allows_one_new_run_after_the_issue_matches_jql(
         assert (await service.poll(workspace_id)).status == "idle"
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("include_automated", [True, False])
+def test_manual_receipt_is_informational_in_jira(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+    include_automated: bool,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    jira = FakeJira()
+    quote = "The received email shows the submitted subject."
+    jira.replies.append({"id": "80", "body": quote})
+    service = _service(registry, workspace_id, jira)
+    draft = _plan(_case("Save draft"))
+    check = ManualCheck(
+        ac_refs=("AC-2",),
+        action="Open the message in the QA inbox.",
+        expected="The subject matches the submitted draft.",
+    )
+    plan = CasePlan(
+        criteria=(
+            *(draft.criteria if include_automated else ()),
+            AcceptanceCriterion(id="AC-2", quote=quote, gap=None),
+        ),
+        cases=draft.cases if include_automated else (),
+        manual_checks=(check,),
+        gaps=(),
+    )
+    builds = _fixture_builds(monkeypatch)
+    monkeypatch.setattr(Runtime, "record", _record)
+    monkeypatch.setattr(WebWindow, "explore", AsyncMock(return_value=WebReply(_PASS, True, False)))
+    turn = AsyncMock(return_value=PlannedTest(plan=plan).model_dump_json())
+    runner = SimpleNamespace(
+        turn=turn, require_ready=AsyncMock(), available_mcp_servers=AsyncMock(return_value=())
+    )
+    monkeypatch.setattr(auto_test, "agent_test_runner", Mock(return_value=runner))
+    outcome = asyncio.run(service.poll(workspace_id))
+    assert outcome.run_id is not None
+    run = service.store(workspace_id).load(outcome.run_id)
+    assert run.status == "completed", run.detail
+    assert "manual_checks" in turn.call_args.kwargs["instructions"]
+    assert run.plan and not run.plan.gaps and run.plan.manual_checks == (check,)
+    assert run.plan.automatic_criteria == (draft.criteria if include_automated else ())
+    assert not run.inquiry and not run.needs_block_transition and not run.waiting_for_reply
+    assert run.acceptance_passed == include_automated
+    assert len(run.results) == int(include_automated) and bool(builds) == include_automated
+    assert run.jira.status == "published", run.jira.detail
+    assert jira.transitions == (["qa", "done"] if include_automated else ["qa"])
+    (comment,) = jira.posts.values()
+    assert "Manual checks" in comment and "No reply or status update" in comment
+    assert comment.count(check.action) == comment.count(check.expected) == 1
+    assert ("1 passed" in comment) == include_automated
+    assert ("Automated tests passed" in comment) == include_automated
+    assert "Waiting for your reply" not in comment and "Review required" not in comment
+
+
+def test_manual_checks_require_traceability_and_cannot_waive_automation() -> None:
+    issue = JiraIssue(_KEY, "Save draft", _REQUIREMENT)
+    draft = _plan(_case("Save draft"))
+    check = ManualCheck(
+        ac_refs=("AC-1",), action="Read private inbox", expected="See private content"
+    )
+    for invalid in (
+        (check.model_copy(update={"ac_refs": ("AC-2",)}),),
+        (check.model_copy(update={"action": "{{fixture}}"}),),
+        (check, check),
+    ):
+        with pytest.raises(PreflightError):
+            validate_plan(draft.model_copy(update={"manual_checks": invalid}), issue)
+    plan = validate_plan(draft.model_copy(update={"manual_checks": (check,)}), issue)
+    assert plan.automatic_criteria == draft.criteria
+    clean = redact_plan(plan, lambda text: text.replace("private", "redacted"))
+    assert "private" not in clean.model_dump_json()
+    run = RunReceipt(
+        run_id=uuid4(),
+        workspace_id=uuid4(),
+        jira_site=_JIRA,
+        issue_key=_KEY,
+        issue_title="測試草稿",
+        status="completed",
+        plan=clean,
+        results=(CaseResult(case_id="TC-001", status="blocked", detail="No access"),),
+    )
+    assert run.needs_block_transition and not run.acceptance_passed
+    body = jira_media.document(report(run, "marker"), {}, blocker_root=True)
+    text = json.dumps(body, ensure_ascii=False)
+    assert "驗收受阻" in text and "手動驗收" in text and "無需回覆" in text
+    assert "Read redacted inbox → See redacted content" in text
 
 
 def test_business_gap_does_not_stop_a_supported_case_or_publish_a_question(
@@ -5638,7 +5730,9 @@ def test_web_cases_use_the_planner_account_choice_in_each_fresh_session(
         log: RunLog | None,
         credentials: Mapping[str, str],
         login_username: str | None,
+        login_reference: str | None,
     ) -> AsyncGenerator[Recording]:
+        assert login_reference == ("QA-1-1-1", "QA-1-1-2", None)[len(logins)]
         assert login_username == (manager.username, viewer.username, None)[len(logins)]
         screen = FixtureScreen()
         fill = AsyncMock()
@@ -6180,6 +6274,61 @@ def test_android_recording_scopes_actions_to_the_foreground_app_and_stops_on_err
     assert all("input" not in args for args in calls)
 
 
+def test_recording_conversion_keeps_selected_pair_and_falls_back_on_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "final.webm"
+    source.write_bytes(b"synthetic" * 64)
+    video = Artifact(filename=source.name, size=source.stat().st_size, kind="video")
+    old = video.model_copy(update={"filename": "first.webm"})
+    image = Artifact(filename="final.png", size=len(_PNG), kind="screenshot")
+    observation = Observation(
+        platform="web",
+        expected="Updated",
+        actual="Unchanged",
+        matched=False,
+        visible=True,
+        video_seconds=4,
+        attempt=2,
+        recording=source.name,
+    )
+    case = CaseResult(
+        case_id="TC-001",
+        status="failed",
+        detail="Did not save",
+        artifacts=(old, video, image),
+        observations=(observation,),
+    )
+    run = RunReceipt(
+        run_id=uuid4(),
+        workspace_id=uuid4(),
+        jira_site=_JIRA,
+        issue_key=_KEY,
+        issue_title="Save draft",
+        status="completed",
+        results=(case,),
+        summary=StorySummary(language="en", finding="Did not save", preview_case="TC-001"),
+    )
+    monkeypatch.setattr(jira_media.shutil, "which", Mock(return_value="/fixture/ffmpeg"))
+
+    async def encode(argv: tuple[str, ...], **kwargs: object) -> None:
+        assert "libx264" in argv and "+faststart" in argv
+        Path(argv[-1]).write_bytes(b"mp4" * 100)
+
+    monkeypatch.setattr(jira_media, "command", AsyncMock(side_effect=PreflightError("timeout")))
+    assert asyncio.run(jira_media.prepare_recording(run, tmp_path)) == run
+    assert not source.with_suffix(".mp4").exists()
+    monkeypatch.setattr(jira_media, "command", encode)
+    saved = asyncio.run(jira_media.prepare_recording(run, tmp_path))
+    first, converted, last = saved.results[0].artifacts
+    assert first == old and last == image and converted.filename == "final.mp4"
+    assert converted.size == 300 and source.is_file()
+    assert saved.results[0].observations[0].recording == converted.filename
+    assert previews(saved) == (converted, image)
+    assert asyncio.run(jira_media.prepare_recording(saved, tmp_path)) == saved
+
+
 def test_jira_inline_preview_retries_on_the_same_reply(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
     monkeypatch: pytest.MonkeyPatch,
@@ -6194,6 +6343,7 @@ def test_jira_inline_preview_retries_on_the_same_reply(
     folder.mkdir(parents=True)
     (folder / "preview.png").write_bytes(_PNG)
     (folder / "preview.mp4").write_bytes(b"video")
+    (folder / "results.xlsx").write_bytes(b"excel")
     artifacts = (
         Artifact(filename="preview.mp4", kind="video", size=5),
         Artifact(filename="preview.png", kind="screenshot", size=len(_PNG)),
@@ -6206,6 +6356,8 @@ def test_jira_inline_preview_retries_on_the_same_reply(
             issue_key=_KEY,
             issue_title="過期問卷",
             status="completed",
+            plan=_plan(_case("開啟問卷"), _case("顯示過期提示")),
+            workbook=Artifact(filename="results.xlsx", kind="workbook", size=5),
             results=(
                 CaseResult(case_id="TC-001", status="blocked", detail="internal log"),
                 CaseResult(
@@ -6248,7 +6400,7 @@ def test_jira_inline_preview_retries_on_the_same_reply(
         path = request.url.path
         if "attachment/content/" in path:
             host = "untrusted.invalid" if unavailable else "api.media.atlassian.com"
-            media = ids[int(path[-1]) - 1]
+            media = ids[int(path[-1]) - 2]
             return httpx.Response(
                 303, headers={"location": f"https://{host}/file/{media}/binary?private=1"}
             )
@@ -6270,11 +6422,14 @@ def test_jira_inline_preview_retries_on_the_same_reply(
         saved = asyncio.run(service.retry_publication(workspace_id, run_id))
         assert saved.jira.status == "published" and saved.jira.blocker_comment_id == "101"
     assert jira.comment_writes == ["reply:101"] and len(writes) == 1
-    assert jira.uploads == ["preview.mp4", "preview.png"] and not jira.transitions
+    assert jira.uploads == ["results.xlsx", "preview.mp4", "preview.png"] and not jira.transitions
     body = json.dumps(jira.rich_bodies["102"], ensure_ascii=False)
     assert body.count("mediaSingle") == 2 and all(identifier in body for identifier in ids)
     assert "驗收受阻" in body and "1 待複核" in body and "Mock" in body
-    assert "private" not in body and "/attachment/content" not in body
+    assert "private" not in body and "tableCell" not in body
+    assert body.count("/attachment/content/") == 3
+    assert "顯示過期提示" in body and "開啟問卷" not in body
+    assert all(f"https://{_JIRA}/rest/api/3/attachment/content/{i}" in body for i in (1, 2, 3))
 
 
 def test_historical_published_result_keeps_its_reviewed_comment(
