@@ -158,6 +158,8 @@
 }
 .auto-test-summary .auto-test-feedback, .auto-test-case-outcome .auto-test-feedback { border-radius: 0; }
 .auto-test-feedback.is-running { color: #32679d; background: #f1f7fe; }
+.auto-test-questions { margin: 0; padding-inline-start: 20px; overflow-wrap: anywhere; }
+.auto-test-questions + a { flex: none; text-decoration: none; }
 .auto-test-feedback.is-blocked { color: #795013; background: #fffaef; }
 .auto-test-feedback.is-review { color: #5a478c; background: #faf8ff; }
 .auto-test-feedback.is-failed { color: #943c35; background: #fff6f3; }

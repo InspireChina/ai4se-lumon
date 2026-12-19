@@ -163,9 +163,36 @@ def _files(run: TestRun, labels: _Labels) -> list[tuple[str, Artifact]]:
     return files[: 4 if run.workbook else 3]
 
 
+def questions_match(run: TestRun, body: str) -> bool:
+    if not run.inquiry:
+        return False
+    text = _plain(body)
+    return all(_plain(q) in text for q in run.inquiry.questions)
+
+
+def _questions(run: TestRun, labels: _Labels) -> list[tuple[str, str]]:
+    if not run.inquiry:
+        return []
+    title = "Waiting for your reply"
+    help_text = (
+        "Reply in this thread. Auto Test will rerun on the next poll if all questions are answered."
+    )
+    if labels is _HANT:
+        title = "等待回答"
+        help_text = "請直接回覆此留言。Auto Test 會在下次排程檢查回答，資訊齊全後自動重測。"
+    elif labels is _HANS:
+        title = "等待回答"
+        help_text = "请直接回复此留言。Auto Test 会在下次调度检查回答，信息齐全后自动重测。"
+    return [
+        (title, help_text),
+        *((f"Q{i}", _plain(q)) for i, q in enumerate(run.inquiry.questions, 1)),
+    ]
+
+
 def report(run: TestRun, marker: str) -> Report:
     labels = _labels(run)
     lines = [(_plain(label), _plain(text)) for label, text in _lines(run, labels)]
+    lines.extend(_questions(run, labels))
     statuses = ("passed", "failed", "review", "blocked", "not_run")
     counts = (
         " · ".join(

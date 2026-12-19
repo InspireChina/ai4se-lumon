@@ -165,6 +165,18 @@ function Conclusion({ run, item, focus, gaps, copy, onSelectCase }: {
   run: AutoTestRun; item?: AutoTestCaseDetail; focus?: AutoTestCaseDetail; gaps?: boolean;
   copy: Copy; onSelectCase: OpenCase;
 }): React.JSX.Element {
+  if (!item && run.pending_questions?.length && run.jira.comment_id) {
+    const issue = `https://${run.jira_site}/browse/${run.issue_key}`;
+    return <div className="auto-test-feedback is-blocked">
+      <ol className="auto-test-questions">
+        {run.pending_questions.map((question, index) => <li key={index}>{question}</li>)}
+      </ol>
+      <a className="button button-secondary" target="_blank" rel="noreferrer"
+        href={`${issue}?focusedCommentId=${encodeURIComponent(run.jira.comment_id)}`}>
+        {copy.replyInJira}
+      </a>
+    </div>;
+  }
   const current = run.status === "running" && (!item || run.current_case_id === item.case_id);
   const target = item ?? focus;
   const steps = activeSteps(run, target);

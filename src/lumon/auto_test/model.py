@@ -193,6 +193,21 @@ class ClarificationAnswer(Record):
     quote: Text
 
 
+MAX_REPLY_RUNS = 3
+
+
+class JiraInquiry(Record):
+    questions: tuple[Text, ...] = Field(min_length=1, max_length=3)
+    reviewed_digest: str = ""
+    reminder_sent: bool = False
+
+
+class JiraAnswer(Record):
+    question: Text
+    quote: Text
+    comment_id: str
+
+
 MAX_CASES = 80
 
 
@@ -309,6 +324,10 @@ class TestRun(Record):
     phase: str = "planning"
     pilot: bool = False
     clarification_run_id: UUID | None = None
+    inquiry: JiraInquiry | None = None
+    answered_run_id: UUID | None = None
+    answers: tuple[JiraAnswer, ...] = Field(default=(), max_length=3 * MAX_REPLY_RUNS)
+    reply_round: int = Field(default=0, ge=0, le=MAX_REPLY_RUNS)
     detail: str = ""
     current_case_id: str | None = None
     current_step: int | None = None
@@ -337,7 +356,23 @@ class TestRun(Record):
         return tuple(result for result in self.results if not result.superseded_by)
 
     @property
+    def waiting_for_reply(self) -> bool:
+        return bool(
+            self.inquiry
+            and not self.pilot
+            and self.status in {"completed", "blocked"}
+            and self.jira.block_confirmed
+            and self.jira.qa_claim_status == "confirmed"
+            and self.jira.comment_id
+            and self.jira.comment_revision
+            and not self.jira.uncertain_writes
+            and self.reply_round < MAX_REPLY_RUNS
+        )
+
+    @property
     def has_blockers(self) -> bool:
+        if self.inquiry:
+            return True
         return self.status == "blocked" or any(
             case.status == "blocked" for case in self.primary_results
         )
@@ -358,7 +393,7 @@ class TestRun(Record):
         plan = self.plan
         if self.status != "completed" or not plan or not plan.criteria or not plan.cases:
             return False
-        if plan.gaps or plan.questions or len(plan.cases) != len(self.results):
+        if self.inquiry or plan.gaps or plan.questions or len(plan.cases) != len(self.results):
             return False
         covered: set[str] = set()
         for number, (case, outcome) in enumerate(zip(plan.cases, self.results, strict=True), 1):

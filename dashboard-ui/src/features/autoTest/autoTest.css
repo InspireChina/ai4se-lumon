@@ -140,8 +140,14 @@
 }
 .auto-test-warning > svg { flex: none; }
 .auto-test-tools { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
-.auto-test-tools summary { cursor: pointer; padding-block: 10px; }
-.auto-test-tools button + button { margin-inline-start: 6px; }
+.auto-test-tools .jql-preview { gap: 8px; }
+.auto-test-tools .jql-preview > [role] { flex-basis: 100%; }
+@container auto-test-settings (max-width: 560px) {
+  .auto-test-checks li strong { grid-column: 1 / 3; }
+  .auto-test-checks li p { grid-column: 1 / -1; }
+  .auto-test-tools .jql-preview .button { min-height: 38px; padding-inline: 10px; }
+  .auto-test-tools .jql-preview .button span { display: none; }
+}
 
 .auto-test-history {
   width: 100%;
@@ -530,8 +536,4 @@
   }
   .auto-test-heading .auto-test-toolbar .button:only-child { grid-column: 1 / -1; }
   .auto-test-heading .auto-test-toolbar .button-secondary { border-color: var(--line); }
-}
-@media (max-width: 720px) {
-  .auto-test-checks li strong { grid-column: 1 / 3; }
-  .auto-test-checks li p { grid-column: 1 / -1; }
 }

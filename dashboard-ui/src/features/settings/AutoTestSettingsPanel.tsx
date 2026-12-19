@@ -1,5 +1,5 @@
 import { JqlPreview } from "./JqlPreview";
-import { ChevronDown, LoaderCircle, Save } from "lucide-react";
+import { ChevronDown, LoaderCircle, Save, Stethoscope, Workflow } from "lucide-react";
 import { useEffect, useState } from "react";
 import { ApiError, dashboardApi } from "../../app/api";
 import { IconTile } from "../../shared/DashboardIcon";
@@ -148,7 +148,7 @@ export function AutoTestSettingsPanel({ workspaceId, board, settings, onDirtyCha
                   onChange={(event) => edit("trigger_jql", event.target.value)} />
                 {draft.enabled && !draft.trigger_jql.trim() &&
                   <span className="field-help">{t("settings.autoTestJqlPlaceholder")}</span>}
-                <JqlPreview workspaceId={workspaceId} source={board.source} jql={draft.trigger_jql} />
+                <TestTools key={workspaceId} workspaceId={workspaceId} source={board.source} jql={draft.trigger_jql} />
               </div>
             </fieldset>
             {controlsDirty && <div className="settings-actions">
@@ -164,7 +164,6 @@ export function AutoTestSettingsPanel({ workspaceId, board, settings, onDirtyCha
               </button>
             </div>}
           </form>
-          <TestTools key={workspaceId} workspaceId={workspaceId} />
         </div>
       ) : (
         <div className="loading-inline"><LoaderCircle className="spin" size={17} aria-hidden="true" />
@@ -175,7 +174,11 @@ export function AutoTestSettingsPanel({ workspaceId, board, settings, onDirtyCha
   );
 }
 
-function TestTools({ workspaceId }: { workspaceId: string }): React.JSX.Element {
+function TestTools({ workspaceId, source, jql }: {
+  workspaceId: string;
+  source: JiraColumns["source"];
+  jql: string;
+}): React.JSX.Element {
   const { locale, t } = useI18n();
   const copy = messages[locale];
   const [workflowOpen, setWorkflowOpen] = useState(false);
@@ -194,14 +197,19 @@ function TestTools({ workspaceId }: { workspaceId: string }): React.JSX.Element 
       setChecking(false);
     }
   }
-  return <details className="auto-test-tools">
-    <summary>{copy.tools}</summary>
-    <button className="button button-secondary" type="button" disabled={checking} onClick={() => void check()}>
-      {checking ? copy.checkingEnvironment : copy.checkEnvironment}
-    </button>
-    <button className="button button-secondary" type="button" aria-haspopup="dialog" onClick={() => setWorkflowOpen(true)}>
-      {copy.workflow}
-    </button>
+  const checkLabel = checking ? copy.checkingEnvironment : copy.checkEnvironment;
+  return <div className="auto-test-tools">
+    <JqlPreview workspaceId={workspaceId} source={source} jql={jql} actions={<>
+      <button className="button button-secondary" type="button" disabled={checking} onClick={() => void check()}
+        aria-label={checkLabel} title={checkLabel}>
+        {checking ? <LoaderCircle className="spin" size={14} aria-hidden /> : <Stethoscope size={14} aria-hidden />}
+        <span>{checkLabel}</span>
+      </button>
+      <button className="button button-secondary" type="button" aria-haspopup="dialog" onClick={() => setWorkflowOpen(true)}
+        aria-label={copy.workflow} title={copy.workflow}>
+        <Workflow size={14} aria-hidden /><span>{copy.workflow}</span>
+      </button>
+    </>} />
     {failed && <p role="alert">{t("app.dashboardRequestFailed")}</p>}
     {preflight && <ul className="auto-test-checks" aria-live="polite">
       {preflight.checks.map(check => <li key={check.name}>
@@ -215,5 +223,5 @@ function TestTools({ workspaceId }: { workspaceId: string }): React.JSX.Element 
       </li>)}
     </ul>}
     {workflowOpen && <AutoTestWorkflowDialog workspaceId={workspaceId} onClose={() => setWorkflowOpen(false)} />}
-  </details>;
+  </div>;
 }

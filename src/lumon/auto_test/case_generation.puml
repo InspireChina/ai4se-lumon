@@ -25,4 +25,9 @@ loop 有新途徑可補足驗收證據
   Lumon -> Agent: 校驗後補測並複核
 end
 Agent --> Lumon: 回報結果與缺口
+opt 缺少驗收規則或測試資料
+  Lumon -> Jira: 在阻塞留言提問
+  Jira --> Lumon: 排程讀取回覆
+  Lumon -> Agent: 確認回答完整且卡片仍符合條件後重測
+end
 @enduml

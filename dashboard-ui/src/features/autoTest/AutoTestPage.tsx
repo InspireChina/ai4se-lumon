@@ -22,7 +22,7 @@ type Props = {
   onError: (error: string | null) => void;
 };
 
-const runStatuses = ["running", "attention", "blocked", "completed", "stopped", "interrupted"] as const;
+const runStatuses = ["running", "awaitingReply", "attention", "blocked", "completed", "stopped", "interrupted"] as const;
 
 function issueRowId(run: AutoTestRun): string {
   return `auto-test-open-${run.jira_site.toLowerCase()}-${run.issue_key}`;
@@ -36,6 +36,7 @@ function runDuration(run: AutoTestRun, now: number): string {
 }
 
 function runLabel(run: AutoTestRun): (typeof runStatuses)[number] {
+  if (run.pending_questions?.length) return "awaitingReply";
   const { failed, review, blocked, not_run } = run.counts;
   if (run.status === "completed" && (failed || review || blocked || not_run)) return "attention";
   return run.status;
@@ -43,10 +44,10 @@ function runLabel(run: AutoTestRun): (typeof runStatuses)[number] {
 
 function RunStatus({ run, copy }: { run: AutoTestRun; copy: Copy }): React.JSX.Element {
   const label = runLabel(run);
-  const style = label === "blocked" || label === "attention" ? "warning"
+  const style = label === "blocked" || label === "attention" || label === "awaitingReply" ? "warning"
     : run.status === "completed" ? "ready" : run.status === "running" ? "running" : "neutral";
   return <span className={`status-pill status-${style}`}>
-    <span className={`auto-test-dot is-${run.status}`} aria-hidden="true" />
+    <span className={`auto-test-dot is-${label === "awaitingReply" ? "blocked" : run.status}`} aria-hidden="true" />
     {run.status === "running" && run.stopping ? copy.stopping : copy[label]}
   </span>;
 }
@@ -285,7 +286,7 @@ function stageState(run: AutoTestRun | undefined, index: number, current: number
   if (run.status === "completed") {
     if (stages[index] !== "testing") return "complete";
     if (run.counts.failed) return "failed";
-    if (run.counts.blocked || run.counts.not_run) return "blocked";
+    if (run.pending_questions?.length || run.counts.blocked || run.counts.not_run) return "blocked";
     return "complete";
   }
   // Some terminal receipts only say "finished". Do not guess where the run stopped.
@@ -430,7 +431,7 @@ function IssueDetail({ run, attempts, workspaceId, copy, date, now, pending, bus
             {run.issue_title}
           </h1>
           <div className="auto-test-toolbar">
-            {run.status === "blocked" && <button type="button" className="button button-secondary" onClick={onSettings}>
+            {run.status === "blocked" && !run.pending_questions?.length && <button type="button" className="button button-secondary" onClick={onSettings}>
               <DashboardIcon name="settings" size={15} />{copy.settings}
             </button>}
             {run.status === "running" ? (

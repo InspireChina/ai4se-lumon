@@ -1,5 +1,6 @@
 export const messages = {
   en: {
+    awaitingReply: "Waiting for answers", replyInJira: "Reply in Jira",
     attention: "Needs attention", search: "Search by issue key or title", clear: "Clear filters", allCases: "All",
     archive: "Archive local runs and evidence for this issue.",
     chooseEnvironment: "Select a test environment in Settings.",
@@ -22,7 +23,6 @@ export const messages = {
     incomplete: "Some acceptance criteria still need verification.",
     confirmed: "The expected result was confirmed.",
     detailFailed: "Could not load the case details.",
-    tools: "Test tools",
     report: "Run report", previousCase: "Previous case", nextCase: "Next case", steps: "Test steps",
     capabilityChecks: "Capability checks", matched: "Matched", unmatched: "Not matched",
     summary: "Run summary", total: "Total cases", platform: "Platform", model: "Model", caseStatus: "Filter cases by status",
@@ -61,6 +61,7 @@ export const messages = {
     blockedOrigins: "Blocked origins", log: "Run log", logLoading: "Loading log…", logFailed: "The run log is unavailable.",
   },
   "zh-TW": {
+    awaitingReply: "等待回答", replyInJira: "前往 Jira 回覆",
     attention: "待處理", search: "搜尋卡號或標題", clear: "清除篩選", allCases: "全部",
     archive: "封存這張卡片的所有本機測試記錄與證據。",
     chooseEnvironment: "請先選擇測試環境。",
@@ -83,7 +84,6 @@ export const messages = {
     incomplete: "部分驗收條件仍待確認。",
     confirmed: "實際結果符合預期。",
     detailFailed: "無法載入用例詳情。",
-    tools: "測試工具",
     report: "執行報告", previousCase: "上一個用例", nextCase: "下一個用例", steps: "測試步驟",
     capabilityChecks: "能力核對", matched: "符合", unmatched: "未符合",
     summary: "執行摘要", total: "用例總數", platform: "平台", model: "模型", caseStatus: "依狀態篩選用例",
@@ -122,6 +122,7 @@ export const messages = {
     blockedOrigins: "已攔截的來源", log: "執行日誌", logLoading: "正在載入日誌…", logFailed: "無法讀取執行日誌",
   },
   "zh-CN": {
+    awaitingReply: "等待回答", replyInJira: "前往 Jira 回复",
     attention: "待处理", search: "搜索卡号或标题", clear: "清除筛选", allCases: "全部",
     archive: "归档这张卡片的所有本地测试记录与证据。",
     chooseEnvironment: "请先选择测试环境。",
@@ -144,7 +145,6 @@ export const messages = {
     incomplete: "部分验收条件仍待确认。",
     confirmed: "实际结果符合预期。",
     detailFailed: "无法加载用例详情。",
-    tools: "测试工具",
     report: "执行报告", previousCase: "上一个用例", nextCase: "下一个用例", steps: "测试步骤",
     capabilityChecks: "能力核对", matched: "符合", unmatched: "未符合",
     summary: "执行摘要", total: "用例总数", platform: "平台", model: "模型", caseStatus: "按状态筛选用例",

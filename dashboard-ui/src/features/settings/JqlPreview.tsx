@@ -10,10 +10,11 @@ const errors = {
   unavailable: "settings.previewError",
 } as const;
 
-export function JqlPreview({ workspaceId, source, jql }: {
+export function JqlPreview({ workspaceId, source, jql, actions }: {
   workspaceId: string;
   source?: JiraSettings;
   jql: string;
+  actions?: React.ReactNode;
 }) {
   const { t } = useI18n();
   const request = useRef<AbortController | null>(null);
@@ -47,6 +48,7 @@ export function JqlPreview({ workspaceId, source, jql }: {
       {pending ? <LoaderCircle size={14} className="spin" aria-hidden /> : <Search size={14} aria-hidden />}
       {t(pending ? "settings.previewing" : "settings.preview")}
     </button>
+    {actions}
     {result?.error && <span role="alert"><AlertCircle size={15} aria-hidden />{t(errors[result.error])}</span>}
     {result && !result.error && source && <>
       <span role="status">{result.issues.length ? <>

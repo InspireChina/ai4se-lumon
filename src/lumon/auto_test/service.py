@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import time
@@ -26,6 +27,7 @@ from pydantic import Field, ValidationError
 from lumon.agents.agent.config import AgentConfigStore
 from lumon.auto_test.android_screen import AndroidRecording, AndroidRequest
 from lumon.auto_test.capability_checks import compare_capabilities
+from lumon.auto_test.clarifications import Answered, Assessment, assess, check_answers
 from lumon.auto_test.codex_runner import (
     COMPUTER_USE_SERVER,
     AutoTestTool,
@@ -65,10 +67,12 @@ from lumon.auto_test.jira import (
 from lumon.auto_test.model import (
     ISSUE_PATTERN,
     MAX_CASES,
+    MAX_REPLY_RUNS,
     Artifact,
     Case,
     CasePlan,
     CaseResult,
+    JiraInquiry,
     LoginAccountRef,
     Observation,
     PlatformTarget,
@@ -251,6 +255,53 @@ class AutoTestService:
                     PollResult(status="failed", detail=sanitize_output(str(exc)))
                 )
 
+    async def _assess_replies(self, run: TestRun, replies: dict[str, str]) -> Assessment:
+        agent = self.agent_config_store.load_or_default().for_scenario("auto-test")
+        with record_usage(
+            self.registry.layout.root,
+            run.workspace_id,
+            "auto-test",
+            run_id=str(run.run_id),
+            issue_key=run.issue_key,
+            model=agent.agent_model,
+            effort=agent.agent_reasoning_effort,
+        ):
+            codex = agent_test_runner(agent, self.agent_config_store.codex_home)
+            return await assess(codex, run, replies)
+
+    async def _answered(
+        self,
+        gateway: TestJira,
+        store: RunStore,
+        workspace_id: UUID,
+        settings: AutoTestSettings,
+        runs: tuple[TestRun, ...],
+        redact: TestRedactor,
+    ) -> Answered | None:
+        # A later run supersedes an older request, even after a stop or manual retry.
+        latest = {r.issue_key: r for r in reversed(runs) if r.workspace_id == workspace_id}
+        for run in latest.values():
+            if (
+                not run.waiting_for_reply
+                or run.issue_key.rsplit("-", 1)[0] != settings.jira_project
+            ):
+                continue
+            try:
+                answered = await check_answers(
+                    gateway, store, settings, run, redact, self._assess_replies
+                )
+            except (LumonError, TimeoutError, OSError, ValidationError) as exc:
+                # A broken thread must not prevent other issues from being claimed.
+                logging.getLogger(__name__).warning(
+                    "Auto Test deferred Jira reply review for run %s (%s)",
+                    run.run_id,
+                    type(exc).__name__,
+                )
+                continue
+            if answered:
+                return answered
+        return None
+
     async def _poll(
         self,
         store: RunStore,
@@ -277,10 +328,17 @@ class AutoTestService:
             issue_key = previous.issue_key
             pilot = previous.pilot
         runs = tuple(run for run in store.list() if run.jira_site == settings.jira_site)
+        redact = TestRedactor.from_settings(settings, os.environ)
+        answered = None
+        if settings.enabled and issue_key is None:
+            answered = await self._answered(gateway, store, workspace_id, settings, runs, redact)
         resume_status = await _retest_status(gateway, settings, previous)
-        issue = await _next_issue(
-            gateway, settings, runs, issue_key, direct=pilot_issue is not None
-        )
+        if answered:
+            issue = answered.issue
+        else:
+            issue = await _next_issue(
+                gateway, settings, runs, issue_key, direct=pilot_issue is not None
+            )
         if issue is None and resume_status is not None:
             resume_settings = settings.model_copy(
                 update={"trigger_jql": allow_status_retest(settings.trigger_jql, resume_status)}
@@ -289,8 +347,10 @@ class AutoTestService:
         if issue is None:
             detail = "The Jira issue does not match the trigger query." if issue_key else ""
             return store.save_poll(PollResult(status="idle", detail=detail))
-        redact = TestRedactor.from_settings(settings, os.environ)
         run = TestRun(
+            answered_run_id=answered.run.run_id if answered else None,
+            answers=issue.answers,
+            reply_round=answered.run.reply_round + 1 if answered else 0,
             run_id=uuid4(),
             workspace_id=workspace_id,
             jira_site=settings.jira_site,
@@ -315,6 +375,7 @@ class AutoTestService:
             await gateway.start_testing(
                 issue.key,
                 settings.qa_status,
+                expected_status=answered.status if answered else None,
                 allow_in_qa=pilot or jira_status_matches(resume_status, settings.qa_status),
             )
         except LumonError as exc:
@@ -585,7 +646,7 @@ async def execute_plan(
         )
         builds = _CaseBuilds(runtime, planned, progress, fixture_root)
         await _execute_cases(builds, codex, evidence, start=0)
-        if agent.thread is not None and progress.run.results:
+        if agent.thread is not None and (progress.run.results or planned.plan.gaps):
             await _review_story(builds, agent, codex, evidence)
 
 
@@ -616,7 +677,7 @@ async def _review_story(
             review = CoverageReview((*plan.gaps, note)[:180], None)
         progress.update(plan=plan.model_copy(update={"gaps": review.gaps}))
         if not review.follow_up:
-            progress.update(summary=review.summary)
+            progress.update(summary=review.summary, inquiry=_inquiry(progress.run, review))
             return
         start = len(progress.run.results)
         if not remaining or not await _append_follow_up(builds, agent, review.follow_up):
@@ -625,6 +686,17 @@ async def _review_story(
             return
         remaining -= 1
         await _execute_cases(builds, codex, evidence, start=start)
+
+
+def _inquiry(run: TestRun, review: CoverageReview) -> JiraInquiry | None:
+    if run.pilot or not review.questions or run.reply_round >= MAX_REPLY_RUNS:
+        return None
+    outcomes = {result.status for result in run.primary_results}
+    if "failed" in outcomes or not (review.gaps or outcomes & {"blocked", "review"}):
+        return None
+    answered = {item.question.casefold() for item in run.answers}
+    questions = tuple(q for q in review.questions if q.casefold() not in answered)
+    return JiraInquiry(questions=questions) if questions else None
 
 
 def _draft_error(error: ValidationError) -> str:

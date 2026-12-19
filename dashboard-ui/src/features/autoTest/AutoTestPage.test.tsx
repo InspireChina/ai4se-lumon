@@ -441,8 +441,17 @@ it("keeps the workflow in place when a run finishes and opens the latest report"
     await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
     expect(flow.querySelector(".is-failed")?.textContent).toBe("Testing");
     expect(flow.querySelector(".status-pill")?.textContent).toBe("Needs attention");
+    const waiting = { ...done, pending_questions: ["Which draft?"], jira: { ...done.jira, comment_id: "123" } };
+    history.mockResolvedValue({ ...idle, runs: [waiting] });
+    report.mockResolvedValue({ ...waiting, model_name: "", pilot: false, revisions: [], criteria: [], builds: {}, gaps: [], cases: [] });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+    expect(flow.querySelector(".status-pill")?.textContent).toBe("Waiting for answers");
+    expect(flow.querySelector(".is-blocked:not(.auto-test-dot)")?.textContent).toContain("Testing");
     await act(async () => flow.querySelector<HTMLButtonElement>(".auto-test-progress-open")!.click());
     expect(report).toHaveBeenCalledWith("ws", "latest", expect.any(AbortSignal));
+    expect(mount.querySelector(".auto-test-questions")?.textContent).toContain("Which draft?");
+    expect(mount.querySelector(".auto-test-questions + a")?.getAttribute("href"))
+      .toBe("https://qa.atlassian.net/browse/QA-2?focusedCommentId=123");
   } finally {
     await act(async () => root.unmount());
     vi.useRealTimers();

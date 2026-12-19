@@ -84,6 +84,7 @@ export interface AutoTestRun {
   detail: string;
   stopping: boolean;
   publishable: boolean;
+  pending_questions?: string[];
   attempt_count: number;
   current_case_id?: string | null;
   current_step?: number | null;

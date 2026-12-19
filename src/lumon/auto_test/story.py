@@ -87,6 +87,7 @@ class _Review(Record):
     resolved: tuple[_Resolution, ...] = Field(default=(), max_length=180)
     follow_up: Text | None = None
     summary: StorySummary | None = None
+    questions: tuple[Text, ...] = Field(default=(), max_length=3)
 
 
 class _FollowUp(Record):
@@ -98,6 +99,7 @@ class CoverageReview:
     gaps: tuple[str, ...]
     follow_up: str | None
     summary: StorySummary | None = None
+    questions: tuple[str, ...] = ()
 
 
 def _actions(
@@ -306,6 +308,13 @@ criterion, target and missing observation for follow_up. Prefer ordinary UI step
 remedy unavailable lookups. Omit resolved blockers from the summary. Otherwise return null.
 After real routes fail, allow one separate mock per missing UI outcome on the same target.
 
+Only after all safe routes are exhausted, put up to three concrete questions in questions
+if a human can supply missing acceptance rules, QA data references, or isolated test access.
+Use the issue language. Numbering is automatic. Include labeled choices when useful.
+Ask only for missing facts. Never ask for secrets, personal data or authorization to send.
+No questions for product defects, build/tool failures, or already answered items.
+Use [] when no human input is needed. A reply is not proof of acceptance.
+
 Write the Jira summary in the issue script. Apply ASD-STE100 with short active sentences.
 In finding, lead with real evidence and gaps. Group common causes. Distinguish missing
 prerequisites from defects. In mock, report simulated screens only. Give one concrete
@@ -339,7 +348,15 @@ and counts.""",
                     if text
                 }
             )
-        return CoverageReview(tuple(dict.fromkeys(retained))[:180], goal, summary)
+        questions = (
+            report_text(redact_diagnostic(q, self.redact)).strip()[:400] for q in review.questions
+        )
+        return CoverageReview(
+            tuple(dict.fromkeys(retained))[:180],
+            goal,
+            summary,
+            tuple(dict.fromkeys(q for q in questions if q)),
+        )
 
     async def plan_follow_up(self, run: TestRun, goal: str, *, correction: str = "") -> Case | None:
         assert run.plan is not None

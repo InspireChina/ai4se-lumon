@@ -110,6 +110,7 @@ class RunSummary(Record):
     jira: JiraReceipt
     stopping: bool
     publishable: bool
+    pending_questions: tuple[str, ...] = ()
     attempt_count: int = 1
     current_case_id: str | None = None
     current_step: int | None = None
@@ -366,20 +367,27 @@ def add_auto_test_routes(
         runs = service.history(workspace_id)
         poll = store.latest_poll()
         starting = workspace_id in children
+        latest = {(r.jira_site, r.issue_key): r.run_id for r in reversed(runs)}
+
+        def summary(run: TestRun, count: int = 1) -> RunSummary:
+            return _summary(
+                run,
+                store.stopping(run.run_id),
+                attempt_count=count,
+                latest=latest[run.jira_site, run.issue_key] == run.run_id,
+            )
+
         if not group_by_issue:
             return AutoTestHistory(
-                runs=tuple(_summary(run, store.stopping(run.run_id)) for run in runs[:30]),
+                runs=tuple(summary(run) for run in runs[:30]),
                 poll=poll,
                 starting=starting,
             )
         recent, attempts = _issue_history(runs, issue_run_id)
         active = next((run for run in runs if run.status == "running"), None)
         return AutoTestIssueHistory(
-            runs=tuple(
-                _summary(run, store.stopping(run.run_id), attempt_count=count)
-                for run, count in recent[:30]
-            ),
-            attempts=tuple(_summary(run, store.stopping(run.run_id)) for run in attempts),
+            runs=tuple(summary(run, count) for run, count in recent[:30]),
+            attempts=tuple(summary(run) for run in attempts),
             active_run=(
                 _summary(active, store.stopping(active.run_id)) if active is not None else None
             ),
@@ -443,6 +451,13 @@ def add_auto_test_routes(
             **_summary(
                 run.model_copy(update={"has_log": store.log(run_id).exists()}),
                 store.stopping(run_id),
+                latest=not run.waiting_for_reply
+                or not any(
+                    r.issue_key == run.issue_key
+                    and r.jira_site == run.jira_site
+                    and r.started_at > run.started_at
+                    for r in store.list()
+                ),
             ).model_dump(),
             model_name=run.model_name,
             pilot=run.pilot,
@@ -594,7 +609,9 @@ def _issue_history(
     return [(attempts[0], len(attempts)) for attempts in groups.values()], selected
 
 
-def _summary(run: TestRun, stopping: bool, *, attempt_count: int = 1) -> RunSummary:
+def _summary(
+    run: TestRun, stopping: bool, *, attempt_count: int = 1, latest: bool = True
+) -> RunSummary:
     counts: dict[CaseStatus, int] = {}
     for result in run.primary_results:
         counts[result.status] = counts.get(result.status, 0) + 1
@@ -615,6 +632,9 @@ def _summary(run: TestRun, stopping: bool, *, attempt_count: int = 1) -> RunSumm
         publishable=not run.evidence_expired
         and run.status in {"completed", "blocked"}
         and not run.awaiting_legacy_clarification,
+        pending_questions=run.inquiry.questions
+        if latest and run.waiting_for_reply and run.inquiry
+        else (),
         attempt_count=attempt_count,
         current_case_id=run.current_case_id,
         current_step=run.current_step,

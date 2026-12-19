@@ -106,15 +106,39 @@ it("runs environment checks only on request inside test tools", async () => {
   const ui = setup();
   try {
     await ui.render("TEST");
-    const tools = ui.mount.querySelector("details")!;
-    expect(tools.open).toBe(false);
+    const tools = ui.mount.querySelector(".auto-test-tools")!;
     expect(check).not.toHaveBeenCalled();
-    await act(async () => tools.querySelector("summary")!.click());
-    await act(async () => tools.querySelector("button")!.click());
+    await act(async () => tools.querySelector<HTMLButtonElement>('[aria-label="Check environment"]')!.click());
     expect(check).toHaveBeenCalledWith("ws");
     expect(tools.textContent).toContain("Check Computer Use");
     expect(tools.textContent).toContain("LUMON_QA_PASSWORDMissing");
     expect(tools.textContent).toContain("Workflow");
+  } finally {
+    await ui.unmount();
+  }
+});
+
+it("shows all three actions together and keeps the preview and checks below them", async () => {
+  vi.spyOn(dashboardApi, "autoTestJiraColumns").mockResolvedValue(choices);
+  vi.spyOn(dashboardApi, "previewJql").mockResolvedValue({
+    issues: [{ key: "TEST-1", summary: "Example" }], error: null,
+  });
+  vi.spyOn(dashboardApi, "autoTestPreflight").mockResolvedValue({
+    ready: true, checks: [{ name: "Web", status: "ready", detail: "Web is ready" }], qa_variables: {},
+  });
+  const ui = setup();
+  try {
+    await ui.render("TEST");
+    const tools = ui.mount.querySelector(".auto-test-tools")!;
+    const buttons = [...tools.querySelectorAll<HTMLButtonElement>(".jql-preview > button")];
+    expect(buttons.map(button => button.textContent)).toEqual(["Preview JQL", "Check environment", "Workflow"]);
+    expect(buttons.every(button => button.type === "button" && !button.closest("details"))).toBe(true);
+    await act(async () => buttons[0].click());
+    await act(async () => buttons[1].click());
+    expect(tools.textContent).toContain("TEST-1");
+    expect(tools.textContent).toContain("Web is ready");
+    expect(buttons[2].getAttribute("aria-haspopup")).toBe("dialog");
+    expect(ui.save).not.toHaveBeenCalled();
   } finally {
     await ui.unmount();
   }

@@ -19,8 +19,8 @@ from lumon.auto_test.config import AutoTestSettings, jira_status_matches
 from lumon.auto_test.jira_media import PreviewError, embed
 from lumon.auto_test.jira_reference import MAX_REFERENCE_BYTES, REFERENCE_SUFFIXES, read_reference
 from lumon.auto_test.jira_report import comment_body as comment_body
-from lumon.auto_test.jira_report import previews, report
-from lumon.auto_test.model import ISSUE_PATTERN, Artifact, TestRun
+from lumon.auto_test.jira_report import previews, questions_match, report
+from lumon.auto_test.model import ISSUE_PATTERN, Artifact, JiraAnswer, TestRun
 from lumon.auto_test.store import RunStore
 from lumon.errors import PreflightError
 from lumon.tools.jira_delivery import split_jql
@@ -58,6 +58,7 @@ class JiraIssue:
     evidence: str
     references: tuple[str, ...] = ()
     unread_attachments: tuple[str, ...] = ()
+    answers: tuple[JiraAnswer, ...] = ()
 
 
 class TestJira:
@@ -92,17 +93,31 @@ class TestJira:
             # TWG search omits paging metadata. Exclude only matching issues from this poll.
             excluded = excluded.union(keys)
 
-    async def issue(self, key: str) -> JiraIssue:
+    async def issue(self, key: str, *, answers: tuple[JiraAnswer, ...] = ()) -> JiraIssue:
         item = await self._get(key, "--full")
         title = sanitize_output(_text(item.get("summary")))[:500]
         description = _text(item.get("description"))
-        comments = (_text(row.get("body")).strip() for row in await self.comments(key))
-        bodies = [body for body in comments if not _RESULT_MARKER.search(body)]
+        # Thread replies are untrusted. During a resume, only pass verified answers separately.
+        comments = (
+            _text(row.get("body")).strip()
+            for row in await self.comments(key)
+            if not answers or not row.get("parentId")
+        )
+        bodies = [
+            body
+            for body in comments
+            if not _RESULT_MARKER.search(body) and "Lumon Auto Test follow-up" not in body
+        ]
         evidence = sanitize_output("\n\n".join((title, description, *bodies)))[:32000]
         files = item.get("attachment", item.get("attachments", []))
         references, unread = await self._read_references(_records(files) if files else [])
         return JiraIssue(
-            key, title or key, evidence, references=references, unread_attachments=unread
+            key,
+            title or key,
+            evidence,
+            references=references,
+            unread_attachments=unread,
+            answers=answers,
         )
 
     async def _read_references(
@@ -162,8 +177,17 @@ class TestJira:
             raise JiraError("Jira did not return the issue status.")
         return name
 
-    async def start_testing(self, key: str, qa_status: str, *, allow_in_qa: bool = False) -> None:
+    async def start_testing(
+        self,
+        key: str,
+        qa_status: str,
+        *,
+        allow_in_qa: bool = False,
+        expected_status: str | None = None,
+    ) -> None:
         current = await self.issue_status(key)
+        if expected_status is not None and current != expected_status:
+            raise JiraError("Jira status changed after answer review.", rejected=True)
         if jira_status_matches(current, qa_status):
             if allow_in_qa:
                 return
@@ -726,3 +750,65 @@ def _thread_root(target: dict[str, object], comments: list[dict[str, object]]) -
         if len(candidates) != 1:
             raise JiraError("The Jira blocker parent could not be verified.")
         target = candidates[0]
+
+
+@dataclass(frozen=True, slots=True)
+class ThreadReply:
+    identifier: str
+    body: str
+    created: datetime
+
+
+def _created(comment: dict[str, object]) -> datetime | None:
+    try:
+        timestamp = datetime.fromisoformat(str(comment.get("created")))
+    except ValueError:
+        return None
+    return timestamp if timestamp.tzinfo else None
+
+
+def _human_reply(item: dict[str, object], parents: set[str], since: datetime) -> ThreadReply | None:
+    if str(item.get("parentId")) not in parents:
+        return None
+    created = _created(item)
+    if not created or created <= since:
+        return None
+    author = item.get("author")
+    if isinstance(author, dict) and _object(item.get("author")).get("accountType") in (
+        "app",
+        "bot",
+    ):
+        return None
+    body = _text(item.get("body")).strip()
+    if not body or _RESULT_MARKER.search(body) or "Lumon Auto Test follow-up" in body:
+        return None
+    identifier = _matching_id([item])
+    if not identifier or len(body) > 6000:
+        return None
+    return ThreadReply(identifier, body, created)
+
+
+async def question_replies(gateway: TestJira, run: TestRun) -> tuple[ThreadReply, ...]:
+    """Accept only replies after the verified publication in this issue's blocker thread."""
+    comments = await gateway.comments(run.issue_key)
+    receipt = run.jira
+    source = [c for c in comments if str(c.get("id")) == receipt.comment_id]
+    if len(source) != 1 or not receipt.comment_id or not receipt.comment_revision:
+        return ()
+    original = source[0]
+    text = _text(original.get("body"))
+    since = _created(original)
+    if not since or f"Lumon Auto Test run {run.run_id}" not in text:
+        return ()
+    if receipt.comment_revision not in text or not questions_match(run, text):
+        return ()
+    root = _thread_root(original, comments)
+    if root != (receipt.blocker_comment_id or receipt.comment_id):
+        return ()
+    parents = {root, receipt.comment_id}
+    reminder = f"Lumon Auto Test follow-up {run.run_id}"
+    for comment in comments:
+        if str(comment.get("parentId")) == root and reminder in _text(comment.get("body")):
+            parents.add(str(comment.get("id")))
+    replies = [reply for c in comments if (reply := _human_reply(c, parents, since))]
+    return tuple(sorted(replies, key=lambda r: (r.created, r.identifier))[-10:])

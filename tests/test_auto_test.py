@@ -80,6 +80,7 @@ from lumon.auto_test.model import (
     CasePlan,
     CaseResult,
     ClarificationQuestion,
+    JiraInquiry,
     JiraReceipt,
     PollResult,
     Step,
@@ -3212,6 +3213,7 @@ def test_dashboard_workflow_saves_a_sequence_and_uses_it_for_planning(
     path = f"/api/workspaces/{workspace_id}/auto-test/workflow"
     opened = client.get(path).json()
     assert not opened["saved"] and opened["source"].startswith("@startuml")
+    assert "排程讀取回覆" in opened["source"]
     assert not diagram.exists()
 
     plan = PlannedTest(plan=_plan(_case("Save draft")), web=None, ios=None)
@@ -6305,3 +6307,221 @@ def test_worker_lock_excludes_only_same_workspace(tmp_path: Path) -> None:
             assert not duplicate
         with worker_lock(tmp_path, second) as independent:
             assert independent
+
+
+@pytest.mark.parametrize("no_initial_cases", [False, True])
+def test_jira_reply_resumes_only_with_verified_answers(
+    no_initial_cases: bool,
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    jira = FakeJira()
+    service = _service(registry, workspace_id, jira)
+    _fixture_builds(monkeypatch)
+    monkeypatch.setattr(Runtime, "record", _record)
+    monkeypatch.setattr(WebWindow, "explore", AsyncMock(return_value=WebReply(_PASS, True, False)))
+    runner = CodexTestRunner(CodexTool(binary="fixture"))
+    monkeypatch.setattr(auto_test, "agent_test_runner", Mock(return_value=runner))
+    monkeypatch.setattr(runner, "available_mcp_servers", AsyncMock(return_value=()))
+    prompts: list[str] = []
+    first_review = json.dumps(
+        {
+            "gaps": ["Test record missing"],
+            "questions": ["Which draft?", "Which test role?"],
+        }
+    )
+    review = AsyncMock(side_effect=[first_review, '{"gaps":[]}'])
+
+    async def plan(prompt: str, *args: object, **kwargs: object) -> str:
+        assert runner.story
+        runner.story.thread = Mock(spec=CodexTestSession, turn=review, close=AsyncMock())
+        prompts.append(prompt)
+        draft = _plan(_case("Save draft"))
+        if len(prompts) == 1 and no_initial_cases:
+            draft = _plan()
+        if len(prompts) > 1:
+            criterion = AcceptanceCriterion(id="AC-2", quote="editor", gap=None)
+            case = draft.cases[0].model_copy(update={"ac_refs": ("AC-1", "AC-2")})
+            draft = draft.model_copy(
+                update={"criteria": (*draft.criteria, criterion), "cases": (case,)}
+            )
+        return PlannedTest(plan=draft, web=None, ios=None).model_dump_json()
+
+    monkeypatch.setattr(runner, "turn", plan)
+    first = {"number": 1, "comment_id": "201", "quote": "draft 12"}
+    second = {"number": 2, "comment_id": "202", "quote": "editor"}
+    assess = AsyncMock(
+        side_effect=[
+            json.dumps({"decision": "partial", "answers": [first]}),
+            json.dumps({"decision": "ready", "answers": [first, second]}),
+        ]
+    )
+    monkeypatch.setattr(CodexTestSession, "turn", assess)
+
+    async def run() -> None:
+        store = service.store(workspace_id)
+        outcome = await service.poll(workspace_id)
+        assert outcome.run_id
+        previous = store.load(outcome.run_id)
+        assert previous.waiting_for_reply, previous.detail
+        assert not previous.acceptance_passed
+        assert jira.transitions == ["qa", "block"]
+        assert "Which draft?" in jira.posts["100"]
+        assert "Which test role?" in jira.posts["100"]
+        reply = {
+            "parentId": "100",
+            "created": "2026-10-12T10:01:00Z",
+            "body": "draft 12",
+            "id": "201",
+        }
+        jira.replies.extend(
+            [
+                {**reply, "parentId": "99", "id": "190"},
+                {**reply, "parentId": None, "id": "191"},
+                {**reply, "created": "2026-10-12T09:00:00Z", "id": "192"},
+                {**reply, "author": {"accountType": "app"}, "id": "193"},
+                {**reply, "body": jira.posts["100"], "id": "194"},
+            ]
+        )
+        assert (await service.poll(workspace_id)).status == "idle"
+        assess.assert_not_called()
+        jira.replies.append(dict(reply))
+        jira.eligible.clear()
+        assert (await service.poll(workspace_id)).status == "idle"
+        assess.assert_not_called()
+        jira.eligible.append(_KEY)
+        assert (await service.poll(workspace_id)).status == "idle"
+        assert jira.parents["101"] == "100" and "Q2" in jira.posts["101"]
+        assert json.loads(assess.call_args.args[0])["replies_oldest_first"] == {"201": "draft 12"}
+        assert (await service.poll(workspace_id)).status == "idle"
+        assert assess.await_count == 1
+        assert len(store.list()) == 1
+        jira.replies.append({**reply, "parentId": 101, "id": "202", "body": "editor"})
+        resumed = await service.poll(workspace_id)
+        assert resumed.run_id and resumed.run_id != previous.run_id, resumed.detail
+        latest = store.load(resumed.run_id)
+        assert latest.answered_run_id == previous.run_id
+        assert latest.reply_round == 1
+        assert [a.quote for a in latest.answers] == ["draft 12", "editor"]
+        assert json.loads(prompts[-1].split("\n", 1)[1])["verified_jira_answers"] == [
+            {"question": "Which draft?", "answer": "draft 12"},
+            {"question": "Which test role?", "answer": "editor"},
+        ]
+        assert jira.transitions == ["qa", "block", "qa", "done"], latest.detail
+        assert (await service.poll(workspace_id)).status == "idle"
+        assert len(store.list()) == 2 and assess.await_count == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "edited",
+        "question_changed",
+        "moved",
+        "forged",
+        "missing",
+        "timeout",
+        "limit",
+        "replaced",
+        "pilot",
+        "disabled",
+        "unrelated",
+    ],
+)
+def test_auto_test_rejects_unsafe_or_stale_replies(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    jira = FakeJira()
+    service = _service(registry, workspace_id, jira)
+    store = service.store(workspace_id)
+    _fixture_builds(monkeypatch)
+    run_id = uuid4()
+    run = RunReceipt(
+        run_id=run_id,
+        workspace_id=workspace_id,
+        jira_site=_JIRA,
+        issue_key=_KEY,
+        issue_title="Save draft",
+        status="blocked",
+        pilot=scenario == "pilot",
+        reply_round=3 if scenario == "limit" else 0,
+        inquiry=JiraInquiry(questions=("Which draft?",)),
+        jira=JiraReceipt(
+            status="published",
+            qa_claim_status="confirmed",
+            block_confirmed=True,
+            comment_id="100",
+            comment_revision="Auto Test revision abc",
+        ),
+    )
+    store.save(run)
+    jira.status = jira.blocked_target
+    jira.posts["100"] = f"Which draft?\nLumon Auto Test run {run_id}\nAuto Test revision abc"
+    jira.replies.append(
+        {"id": "201", "parentId": "100", "created": "2026-10-12T10:01:00Z", "body": "draft 12"}
+    )
+    if scenario == "question_changed":
+        jira.posts["100"] = jira.posts["100"].replace("Which draft?", "Which user?")
+    if scenario == "replaced":
+        store.save(
+            RunReceipt(
+                run_id=uuid4(),
+                workspace_id=workspace_id,
+                jira_site=_JIRA,
+                issue_key=_KEY,
+                issue_title="Save draft",
+                status="stopped",
+            )
+        )
+    if scenario == "disabled":
+        settings = service.settings_store.load(workspace_id)
+        service.settings_store.save(
+            replace(settings, auto_test=_settings().model_copy(update={"enabled": False}))
+        )
+    dashboard = DashboardService(registry=registry, state_root=registry.layout.root)
+    with TestClient(create_app(dashboard)) as client:
+        path = f"/api/workspaces/{workspace_id}/auto-test/runs"
+        detail = client.get(f"{path}/{run_id}").json()
+        expected = [] if scenario in {"replaced", "limit", "pilot"} else ["Which draft?"]
+        assert detail["pending_questions"] == expected
+        assert client.get(path).json()["runs"][0]["pending_questions"] == expected
+        assert "answers" not in detail
+
+    async def review(*args: object, **kwargs: object) -> str:
+        if scenario == "edited":
+            jira.replies[0]["body"] = "Correction: draft 24"
+        if scenario == "moved":
+            jira.status = "Done"
+        if scenario == "timeout":
+            raise TimeoutError
+        answer = {
+            "number": 1,
+            "comment_id": "201",
+            "quote": "draft 13" if scenario == "forged" else "draft 12",
+        }
+        return json.dumps(
+            {
+                "decision": "ignore" if scenario == "unrelated" else "ready",
+                "answers": [] if scenario in {"missing", "unrelated"} else [answer],
+            }
+        )
+
+    assess = AsyncMock(side_effect=review)
+    monkeypatch.setattr(CodexTestSession, "turn", assess)
+    result = asyncio.run(service.poll(workspace_id))
+    assert result.status == ("disabled" if scenario == "disabled" else "idle"), result.detail
+    assert not jira.transitions and not jira.comment_writes
+    assert assess.await_count == (
+        0 if scenario in {"limit", "pilot", "disabled", "replaced", "question_changed"} else 1
+    )
+    if scenario in {"timeout", "forged", "missing"}:
+        assert any("AND key =" not in query for query in jira.queries)
+    if scenario == "unrelated":
+        assert asyncio.run(service.poll(workspace_id)).status == "idle"
+        assert assess.await_count == 1
