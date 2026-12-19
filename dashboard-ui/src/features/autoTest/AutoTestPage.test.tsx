@@ -275,6 +275,25 @@ it("distinguishes data setup, queued and unexecuted cases and keeps the original
     expect(mount.querySelector(".auto-test-case-facts")?.textContent).toContain("Mock · 待複核");
     expect(mount.querySelector(".auto-test-message strong")?.textContent).toBe(messages["zh-TW"].mockScope);
     expect(mount.textContent).not.toContain("Isolated screen");
+    const deployment = "Set a version probe for orders in staging in the workspace configuration.";
+    const mixed: AutoTestRunDetail = {
+      ...blocked, run_id: "blocked-example", pending_questions: ["可用的測試訂單編號？"],
+      jira: { ...blocked.jira, comment_id: "123" }, counts: { blocked: 4 },
+      cases: [blocked.cases[0], ...["TC-002", "TC-003"].map(case_id => ({
+        ...item, case_id, status: "blocked" as const, detail: deployment,
+      })), { ...item, case_id: "TC-004", status: "blocked", detail: "Mock login blocked." }],
+    };
+    await render(mixed);
+    const groups = mount.querySelectorAll(".auto-test-blockers .auto-test-message");
+    expect(groups).toHaveLength(3);
+    expect(groups[1].textContent).toContain("無法確認部署版本 · orders · staging");
+    expect(groups[1].textContent).toContain("設定版本探針");
+    expect(groups[2].textContent).toContain("Mock 測試無法登入");
+    expect(mount.querySelector(".auto-test-questions")?.textContent).toContain("測試訂單編號");
+    await act(async () => mount.querySelector<HTMLButtonElement>("#auto-test-blocked-TC-003")!.click());
+    expect(open.mock.lastCall?.[0]).toBe("TC-003");
+    await render(mixed, "TC-002");
+    expect(mount.querySelector(".auto-test-message")?.textContent).toContain("設定版本探針");
   } finally {
     await act(async () => root.unmount());
     mount.remove();

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -49,6 +50,7 @@ class WebWindow(SetupTarget):
     endpoint: str
     redactor: TestRedactor
     secret_selectors: tuple[str, ...] = ()
+    on_username: Callable[[str], None] | None = None
 
     async def require_target(self) -> None:
         if self.page.is_closed():
@@ -127,6 +129,8 @@ class WebWindow(SetupTarget):
             if safe is not True:
                 raise PreflightError("Use the matching login input and a masked password field.")
             await element.fill(value, timeout=15000)
+            if not password and self.on_username:
+                self.on_username(value)
         except PlaywrightError as exc:
             raise PreflightError("Could not fill the QA login field.") from exc
 

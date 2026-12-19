@@ -92,11 +92,26 @@ class ComputerUseRecovery:
             self.log.append(f"Computer Use · {message}\n")
 
 
+def _deployment_reader(command: str) -> str | None:
+    # Correlate evidence with a deployment read in this turn. A shell print,
+    # local revision lookup or literal SHA in the command cannot attest a rollout.
+    if re.search(r"\b(?:echo|printf|git)\s|[0-9a-fA-F]{40}", command):
+        return None
+    if re.search(r"\bkubectl\b[^|;&\n]*\bget\s+(?:deploy(?:ments?)?|pods?)\b", command):
+        return "kubectl"
+    if re.search(
+        r"\bjenkins(?:-cli)?\b[^|;&\n]*\b(?:get|read|show)[- ]deployment\b", command, re.I
+    ):
+        return "jenkins"
+    return None
+
+
 class CommandEvidence:
     """Keep fingerprints of short output lines for this turn, never the command or raw output."""
 
     def __init__(self) -> None:
         self._lines: set[bytes] = set()
+        self._deployments: set[tuple[str, bytes]] = set()
 
     def record(self, item: Mapping[str, object]) -> None:
         if item.get("status") != "completed" or item.get("exitCode") != 0:
@@ -104,11 +119,20 @@ class CommandEvidence:
         output = item.get("aggregatedOutput")
         if not isinstance(output, str):
             return
+        command = item.get("command")
+        provider = _deployment_reader(command) if isinstance(command, str) else None
         for line in output[:65536].splitlines():
             if len(self._lines) >= 4096:
                 break
             if line.strip() and len(line) <= 500:
-                self._lines.add(hashlib.sha256(line.strip().encode()).digest())
+                fingerprint = hashlib.sha256(line.strip().encode()).digest()
+                self._lines.add(fingerprint)
+                if provider and line.count("\t") == 3:
+                    self._deployments.add((provider, fingerprint))
+
+    def deployment_matches(self, provider: str, line: str) -> bool:
+        # Each discovery turn requests one scope. Conflicting rows are not proof.
+        return self._deployments == {(provider, hashlib.sha256(line.encode()).digest())}
 
     def contains(self, line: str) -> bool:
         return hashlib.sha256(line.strip().encode()).digest() in self._lines

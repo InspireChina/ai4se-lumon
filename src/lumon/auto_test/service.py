@@ -11,7 +11,7 @@ import time
 from collections import Counter
 from collections.abc import AsyncGenerator, Callable, Coroutine
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
 from itertools import groupby
@@ -45,6 +45,7 @@ from lumon.auto_test.config import (
     TestEnvironment,
     jira_status_matches,
 )
+from lumon.auto_test.deployment import require_deployments
 from lumon.auto_test.diagnostics import (
     Redact,
     TestRedactor,
@@ -100,7 +101,6 @@ from lumon.auto_test.platforms import (
 )
 from lumon.auto_test.preflight import inspect_preflight
 from lumon.auto_test.preparation import DataSession, PreparedCase, RejectedData
-from lumon.auto_test.probes import backend_probes
 from lumon.auto_test.runtime import (
     SIMULATOR_NAME,
     IosRecording,
@@ -683,16 +683,37 @@ async def _review_story(
         if not remaining or not await _append_follow_up(builds, agent, review.follow_up):
             gaps = tuple(dict.fromkeys((*review.gaps, report_text(review.follow_up))))[:180]
             progress.update(plan=plan.model_copy(update={"gaps": gaps}), summary=review.summary)
+            final = replace(review, gaps=gaps, follow_up=None)
+            if not review.questions and _can_ask(progress.run, gaps):
+                # The last review expected another execution. Close it without
+                # granting any more attempts or changing recorded evidence.
+                try:
+                    closed = await agent.review(
+                        progress.run,
+                        planning_gaps=(),
+                        remaining=0,
+                        unavailable=tuple(builds.blockers),
+                    )
+                    final = replace(
+                        final, questions=closed.questions, summary=closed.summary or review.summary
+                    )
+                except (LumonError, TimeoutError, ValidationError, OSError):
+                    progress.log.append("Final clarification unavailable. Gap retained.\n")
+            progress.update(summary=final.summary, inquiry=_inquiry(progress.run, final))
             return
         remaining -= 1
         await _execute_cases(builds, codex, evidence, start=start)
 
 
-def _inquiry(run: TestRun, review: CoverageReview) -> JiraInquiry | None:
-    if run.pilot or not review.questions or run.reply_round >= MAX_REPLY_RUNS:
-        return None
+def _can_ask(run: TestRun, gaps: tuple[str, ...]) -> bool:
+    if run.pilot or run.reply_round >= MAX_REPLY_RUNS:
+        return False
     outcomes = {result.status for result in run.primary_results}
-    if "failed" in outcomes or not (review.gaps or outcomes & {"blocked", "review"}):
+    return "failed" not in outcomes and bool(gaps or outcomes & {"blocked", "review"})
+
+
+def _inquiry(run: TestRun, review: CoverageReview) -> JiraInquiry | None:
+    if not review.questions or not _can_ask(run, review.gaps):
         return None
     answered = {item.question.casefold() for item in run.answers}
     questions = tuple(q for q in review.questions if q.casefold() not in answered)
@@ -815,9 +836,10 @@ def _execution_plan(plan: CasePlan, *, start: int = 1) -> CasePlan:
     return plan.model_copy(update={"gaps": tuple(gaps)})
 
 
-def _missing_probes(
-    settings: AutoTestSettings, planned: PlannedTest, start: int = 0
+async def _missing_probes(
+    runtime: TestRuntime, codex: CodexTestRunner, planned: PlannedTest, start: int = 0
 ) -> dict[int, str]:
+    settings = runtime.settings
     missing: dict[int, str] = {}
     for index, case in enumerate(planned.plan.cases[start:], start):
         if not case.backend_repositories:
@@ -828,7 +850,7 @@ def _missing_probes(
                 _, kind, _ = _planned_target(settings, planned, platform, target)
                 if kind is not None:
                     kinds.add(kind)
-            backend_probes(settings, case.backend_repositories, kinds)
+            await require_deployments(runtime, codex, case.backend_repositories, kinds)
         except PreflightError as exc:
             missing[index] = str(exc)
     return missing
@@ -1045,7 +1067,7 @@ async def _execute_cases(
     start: int,
 ) -> None:
     runtime, progress = builds.runtime, builds.progress
-    missing_probes = _missing_probes(runtime.settings, builds.planned, start)
+    missing_probes = await _missing_probes(runtime, codex, builds.planned, start)
     for reason in dict.fromkeys(missing_probes.values()):
         progress.log.append(runtime.redactor(reason) + "\n")
     results = list(progress.run.results)

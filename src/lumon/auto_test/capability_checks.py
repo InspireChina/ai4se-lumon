@@ -110,6 +110,9 @@ async def lookup_reference(
     )
     rules = """Query read-only in the selected QA scope. Check scoped records when authorized.
 Use the supplied usernames only as private query parameters, never as result IDs.
+Use only approved non-production data for this exact environment. If the route,
+account scope or environment mapping is ambiguous, return null without querying.
+Prefer existing eligible records. Never create records, change state or send messages.
 Do not search unrelated accounts. If this source cannot verify the requested state,
 return null promptly with a short reason. Do not retry a timed-out query.
 Verify role, eligibility, dates, state and history through business relationships.

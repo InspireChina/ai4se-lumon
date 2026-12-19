@@ -158,6 +158,13 @@
 }
 .auto-test-summary .auto-test-feedback, .auto-test-case-outcome .auto-test-feedback { border-radius: 0; }
 .auto-test-feedback.is-running { color: #32679d; background: #f1f7fe; }
+.auto-test-reply {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 12px;
+}
+.auto-test-reply strong { font-weight: 500; }
+.auto-test-reply a { grid-area: 1 / 2 / 3 / 3; }
 .auto-test-questions { margin: 0; padding-inline-start: 20px; overflow-wrap: anywhere; }
 .auto-test-questions + a { flex: none; text-decoration: none; }
 .auto-test-feedback.is-blocked { color: #795013; background: #fffaef; }
@@ -165,6 +172,15 @@
 .auto-test-feedback.is-failed { color: #943c35; background: #fff6f3; }
 .auto-test-feedback:is(.is-passed, .is-completed) { color: #206543; background: #eff9f4; }
 .auto-test-message strong { font-weight: 500; }
+.auto-test-message p { margin: 2px 0 0; font-size: 13px; color: var(--muted); }
+.auto-test-message { overflow-wrap: anywhere; }
+.auto-test-blockers .auto-test-feedback + .auto-test-feedback { border-top: 1px solid #efe5d0; }
+.auto-test-blocked-cases { display: flex; gap: 4px 10px; flex-wrap: wrap; justify-content: end; max-width: 45%; }
+.auto-test-blocked-cases button {
+  display: inline-flex; align-items: center; gap: 3px; min-height: 32px;
+  padding: 0 2px; color: inherit; font-size: 13px; background: none; border: none;
+}
+.auto-test-blocked-cases button:hover { text-decoration: underline; }
 .auto-test-message > svg, .auto-test-current-case svg { flex: none; }
 .auto-test-current-case {
   display: flex;
@@ -380,6 +396,8 @@
   .auto-test-attempt-table .auto-test-table-results { display: none; }
   .auto-test-detail-meta { gap: 6px; }
   .auto-test-feedback { align-items: start; flex-direction: column; padding: 12px 14px; gap: 4px; }
+  .auto-test-reply { display: flex; }
+  .auto-test-blocked-cases { padding-inline-start: 27px; max-width: 100%; justify-content: start; }
   .auto-test-current-case { padding-inline-start: 27px; max-width: 100%; }
   .auto-test-metrics { padding: 14px; gap: 12px; }
   .auto-test-run-meta { width: 100%; }

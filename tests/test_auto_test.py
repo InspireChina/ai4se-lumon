@@ -5637,7 +5637,9 @@ def test_web_cases_use_the_planner_account_choice_in_each_fresh_session(
         redactor: Redactor,
         log: RunLog | None,
         credentials: Mapping[str, str],
+        login_username: str | None,
     ) -> AsyncGenerator[Recording]:
+        assert login_username == (manager.username, viewer.username, None)[len(logins)]
         screen = FixtureScreen()
         fill = AsyncMock()
         monkeypatch.setattr(screen, "setup_step", fill)
@@ -6331,7 +6333,10 @@ def test_jira_reply_resumes_only_with_verified_answers(
             "questions": ["Which draft?", "Which test role?"],
         }
     )
-    review = AsyncMock(side_effect=[first_review, '{"gaps":[]}'])
+    reviews = [first_review, '{"gaps":[]}']
+    if not no_initial_cases:
+        reviews[:0] = ['{"gaps":[],"follow_up":"Verify another draft"}', '{"case":null}']
+    review = AsyncMock(side_effect=reviews)
 
     async def plan(prompt: str, *args: object, **kwargs: object) -> str:
         assert runner.story

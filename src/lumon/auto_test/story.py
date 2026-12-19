@@ -308,6 +308,11 @@ criterion, target and missing observation for follow_up. Prefer ordinary UI step
 remedy unavailable lookups. Omit resolved blockers from the summary. Otherwise return null.
 After real routes fail, allow one separate mock per missing UI outcome on the same target.
 
+If remaining_follow_ups is zero, return null for follow_up and make no further attempts.
+When budget remains, prefer enabled read-only sources scoped to this role and
+environment for missing QA records before a mock.
+Never infer delivery from a queued message or send to an external recipient.
+
 Only after all safe routes are exhausted, put up to three concrete questions in questions
 if a human can supply missing acceptance rules, QA data references, or isolated test access.
 Use the issue language. Numbering is automatic. Include labeled choices when useful.
@@ -364,6 +369,9 @@ and counts.""",
         reply = await self._reflect(
             """Plan one new case for this gap with existing AC IDs, target names and roles.
 Use distinct steps and title. Return null for unsafe, excluded or verified outcomes.
+Copy targets and role IDs from one allowed_scope verbatim. Keep null targets null.
+When a real record is missing, plan a scoped read-only lookup with an enabled
+QA database Capability or MCP server if available. Never substitute a production record.
 Prefer real entry. Use ordered Computer Use steps for Web search, creation, verification
 and cleanup. Omit preparation for UI-only data access. Match the original path, roles,
 targets and all criteria when replacing a blocked case.
@@ -374,6 +382,16 @@ Correct any supplied validation error within scope. Never repeat a submission or
             {
                 "gap": goal,
                 "criteria": {ac.id: ac.quote for ac in run.plan.criteria},
+                "allowed_scopes": [
+                    {
+                        "targets": original.targets(),
+                        "web_login_account": original.web_login_account,
+                        "ios_login_account": original.ios_login_account,
+                        "android_login_account": original.android_login_account,
+                    }
+                    for original in run.plan.cases
+                    if not original.isolated_screen
+                ],
                 "validation_error": correction,
             },
             case_schema(_FollowUp, platforms),

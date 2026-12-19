@@ -284,14 +284,14 @@ async def validate_follow_up(
 ) -> None:
     """Keep follow-ups within the original acceptance criteria, targets and roles."""
     if not set(case.ac_refs) <= {ac.id for ac in plan.criteria}:
-        raise PreflightError("Link the follow-up to existing acceptance criteria.")
+        raise PlanValidationError("Link the follow-up to existing acceptance criteria.")
     if not any(_within_scope(case, original) for original in plan.cases):
-        raise PreflightError("Follow-up must use existing targets and roles.")
+        raise PlanValidationError("Follow-up must use existing targets and roles.")
     for original in plan.cases:
         if original.title.strip().casefold() == case.title.strip().casefold() or (
             original.steps == case.steps and original.test_data == case.test_data
         ):
-            raise PreflightError("Follow-up duplicates an existing case.")
+            raise PlanValidationError("Follow-up duplicates an existing case.")
     _validate_case(case)
     await _review_preparation(plan.model_copy(update={"cases": (case,)}), sources, settings, redact)
 

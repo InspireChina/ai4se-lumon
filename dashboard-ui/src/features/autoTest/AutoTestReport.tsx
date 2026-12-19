@@ -91,7 +91,7 @@ export function AutoTestReport({ run, workspaceId, copy, date, duration, pending
   const gaps = !!detail?.gaps.length || detail?.criteria.some(ac => ac.gap);
   return <div className="auto-test-report">
     <section className="auto-test-summary" aria-label={copy.summary}>
-      <Conclusion run={run} copy={copy} focus={focus} gaps={gaps} onSelectCase={openCase} />
+      <RunConclusion run={run} copy={copy} cases={cases} focus={focus} gaps={gaps} onSelectCase={openCase} />
       <div className="auto-test-metrics">
         <div className="auto-test-run-meta">
           <time dateTime={run.started_at}>{date.format(new Date(run.started_at))}</time>
@@ -153,30 +153,70 @@ type OpenCase = (id: string, origin: string) => void;
 
 const priorities = ["blocked", "failed", "review", "not_run"] as const;
 
-function blockedMessage(detail: string, copy: Copy): string {
-  if (/test data unavailable|no eligible|prerequisite/i.test(detail)) return copy.dataBlocked;
-  if (/account|login|sign.in|permission/i.test(detail)) return copy.accountBlocked;
-  if (/timed? ?out|time limit/i.test(detail)) return copy.timeoutBlocked;
-  if (/build|startup|launch/i.test(detail)) return copy.buildBlocked;
-  return copy.setupBlocked;
+function blocker(detail: string, copy: Copy): { reason: string; action?: string } {
+  const scope = detail.match(/(?:version probe|QA deployment) for ([\w.-]+)(?: in (development|test|staging|uat)\b)?/i);
+  const suffix = scope ? " · " + scope.slice(1).filter(Boolean).join(" · ") : "";
+  if (/does not match the pinned revision/i.test(detail)) {
+    return { reason: copy.deploymentMismatch + suffix, action: copy.revisionHint };
+  }
+  if (/version probe|unable to verify the QA deployment/i.test(detail)) {
+    return { reason: copy.deploymentMissing + suffix, action: copy.deploymentHint };
+  }
+  if (/mock login blocked/i.test(detail)) return { reason: copy.mockLogin, action: copy.mockLoginHint };
+  if (/did not request the prepared mock API/i.test(detail)) return { reason: copy.mockMissing, action: copy.mockHint };
+  if (/test data unavailable|no eligible|prerequisite/i.test(detail)) return { reason: copy.dataBlocked, action: copy.dataHint };
+  if (/account|login|sign.in|permission/i.test(detail)) return { reason: copy.accountBlocked };
+  if (/timed? ?out|time limit/i.test(detail)) return { reason: copy.timeoutBlocked };
+  if (/build|startup|launch/i.test(detail)) return { reason: copy.buildBlocked };
+  return { reason: copy.setupBlocked };
 }
 
-function Conclusion({ run, item, focus, gaps, copy, onSelectCase }: {
+type ConclusionProps = {
   run: AutoTestRun; item?: AutoTestCaseDetail; focus?: AutoTestCaseDetail; gaps?: boolean;
   copy: Copy; onSelectCase: OpenCase;
-}): React.JSX.Element {
-  if (!item && run.pending_questions?.length && run.jira.comment_id) {
-    const issue = `https://${run.jira_site}/browse/${run.issue_key}`;
-    return <div className="auto-test-feedback is-blocked">
+};
+
+function RunConclusion({ cases, ...props }: ConclusionProps & { cases: AutoTestCaseDetail[] }): React.JSX.Element {
+  const { run, copy, onSelectCase } = props;
+  if (run.status !== "completed" && run.status !== "blocked") return <Conclusion {...props} />;
+  const groups = new Map<string, { action?: string; ids: string[] }>();
+  for (const item of cases) {
+    if (item.status !== "blocked") continue;
+    const { reason, action } = blocker(item.detail || run.detail, copy);
+    const group = groups.get(reason) ?? { action, ids: [] };
+    group.ids.push(item.case_id);
+    groups.set(reason, group);
+  }
+  const questions = run.jira.comment_id ? run.pending_questions : undefined;
+  if (!groups.size && !questions?.length) return <Conclusion {...props} />;
+  return <div className="auto-test-blockers">
+    {Array.from(groups, ([reason, { action, ids }]) =>
+      <div key={reason} className="auto-test-feedback is-blocked">
+        <div className="auto-test-message">
+          <CircleAlert size={17} aria-hidden="true" />
+          <div><strong>{reason}</strong>{action && <p>{action}</p>}</div>
+        </div>
+        <div className="auto-test-blocked-cases">
+          {ids.map(id => <button type="button" key={id} id={"auto-test-blocked-" + id}
+            aria-label={copy.viewCase + " · " + id} onClick={event => onSelectCase(id, event.currentTarget.id)}>
+            {id}<ChevronRight size={13} aria-hidden="true" />
+          </button>)}
+        </div>
+      </div>)}
+    {!!questions?.length && run.jira.comment_id && <div className="auto-test-feedback auto-test-reply is-blocked">
+      <strong>{copy.answerHint}</strong>
       <ol className="auto-test-questions">
-        {run.pending_questions.map((question, index) => <li key={index}>{question}</li>)}
+        {questions.map((question, index) => <li key={index}>{question}</li>)}
       </ol>
       <a className="button button-secondary" target="_blank" rel="noreferrer"
-        href={`${issue}?focusedCommentId=${encodeURIComponent(run.jira.comment_id)}`}>
+        href={`https://${run.jira_site}/browse/${run.issue_key}?focusedCommentId=${encodeURIComponent(run.jira.comment_id)}`}>
         {copy.replyInJira}
       </a>
-    </div>;
-  }
+    </div>}
+  </div>;
+}
+
+function Conclusion({ run, item, focus, gaps, copy, onSelectCase }: ConclusionProps): React.JSX.Element {
   const current = run.status === "running" && (!item || run.current_case_id === item.case_id);
   const target = item ?? focus;
   const steps = activeSteps(run, target);
@@ -188,10 +228,11 @@ function Conclusion({ run, item, focus, gaps, copy, onSelectCase }: {
   const state = item ? caseState(run, item) : status;
   const Icon = current ? LoaderCircle : state === "review" ? Eye :
     item?.superseded_by || state === "passed" || state === "completed" ? CircleCheck : CircleAlert;
+  const problem = state === "blocked" && !item?.superseded_by ? blocker(target?.detail || run.detail, copy) : undefined;
   function message(): string {
     if (item?.superseded_by) return copy.replaced;
     if (current) return run.stopping ? copy.stopping : phaseLabel(run, copy) || copy.running;
-    if (state === "blocked") return blockedMessage(target?.detail || run.detail, copy);
+    if (problem) return problem.reason;
     if (target?.simulated) return copy.mockScope;
     if (state === "review") {
       if (target?.observations.some(entry => entry.platform === "capability" && !entry.matched)) return copy.checkBackend;
@@ -206,9 +247,9 @@ function Conclusion({ run, item, focus, gaps, copy, onSelectCase }: {
   return <div className={`auto-test-feedback is-${current ? "running" : item?.superseded_by ? "passed" : state}`}>
     <div className="auto-test-message" role="status">
       <Icon className={current && !run.stopping ? "spin" : ""} size={17} aria-hidden="true" />
-      <strong className={current ? "auto-test-now" : undefined}>
+      <div><strong className={current ? "auto-test-now" : undefined}>
         {message()}{steps ? " · " + copy.step + " " + range + "/" + run.total_steps : ""}
-      </strong>
+      </strong>{problem?.action && <p>{problem.action}</p>}</div>
     </div>
     {link && <button type="button" className="auto-test-current-case" id="auto-test-current-case"
       aria-label={[copy.viewCase, link, focus && caseTitle(focus)].filter(Boolean).join(" · ")}

@@ -30,9 +30,11 @@ from lumon.auto_test.config import (
     Platform,
     PlatformEnvironment,
     PlatformProfile,
+    QABackend,
     SavedLoginProfile,
     WebTarget,
 )
+from lumon.auto_test.deployment import require_deployments
 from lumon.auto_test.diagnostics import TestRedactor as Redactor
 from lumon.auto_test.fixtures import CleanupError, available_fixtures, run_fixture
 from lumon.auto_test.ios_preview import IosPreview
@@ -606,7 +608,9 @@ def test_planner_corrects_conflicting_routes_before_execution(
     validate_plan(_plan(_case(lookup, _MOCK)), JiraIssue("QA-1", "QA", "Expired"))
 
 
-@pytest.mark.parametrize("path", ["/auth/login", "/api/../profile", "//outside.example", "/api/*"])
+@pytest.mark.parametrize(
+    "path", ["/auth/login", "/signin", "/sign-in", "/api/../profile", "//outside.example", "/api/*"]
+)
 def test_mock_rejects_unsafe_paths(tmp_path: Path, path: str) -> None:
     runner = Mock(spec=CodexTestRunner)
     run = asyncio.run(
@@ -1501,8 +1505,8 @@ def test_unavailable_follow_up_retains_gap_and_original_receipt(
         review,
         "invalid" if invalid == "invalid" else json.dumps({"case": extra.model_dump()}),
     ]
-    if invalid == "invalid":
-        responses.append("invalid")
+    if invalid != "limit":
+        responses.append(responses[-1])
     if invalid == "limit":
         responses = [review]
         for index in range(3):
@@ -1513,6 +1517,7 @@ def test_unavailable_follow_up_retains_gap_and_original_receipt(
                 }
             )
             responses.extend([json.dumps({"case": proposal.model_dump()}), review])
+    responses.append('{"gaps":[],"questions":["Which QA survey can we use?"]}')
     model = AsyncMock(side_effect=responses)
     attempt = AsyncMock(
         return_value=(
@@ -1540,6 +1545,10 @@ def test_unavailable_follow_up_retains_gap_and_original_receipt(
 
     run = asyncio.run(exercise())
     expected = 4 if invalid == "limit" else 1
+    assert run.inquiry and run.inquiry.questions == ("Which QA survey can we use?",)
+    assert '"remaining_follow_ups":0' in model.await_args_list[-1].args[0]
+    assert '"targets":[["web",null]]' in model.await_args_list[1].args[0]
+    assert '"web_login_account":null' in model.await_args_list[1].args[0]
     assert model.await_count == len(responses)
     assert attempt.await_count == len(run.results) == expected
     assert all(result.status == "passed" for result in run.results)
@@ -1641,3 +1650,180 @@ sys.exit(1)
         assert run.results[0].status == "blocked"
         assert '"remaining_follow_ups":0' in prompts[-1]
         assert "Error: broken cache" in run.results[0].detail
+
+
+def test_mock_allows_only_one_bound_login_before_synthetic_data(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        mock = await preparation.web_mock(_MOCK, Sources(tmp_path, "run"), Redactor())
+        context = Mock(route=AsyncMock())
+        site = "https://qa.example.test"
+        await mock.install(context, site, login_username="qa.reader")
+
+        async def send(url: str, fields: dict[str, str], method: str = "POST") -> Mock:
+            request = Mock(method=method, url=url, resource_type="fetch", post_data_json=fields)
+            route = Mock(
+                request=request,
+                fetch=AsyncMock(return_value=Mock(status=200)),
+                fulfill=AsyncMock(),
+                abort=AsyncMock(),
+                continue_=AsyncMock(),
+            )
+            await context.route.await_args.args[1](route)
+            return route
+
+        login = site + "/api/auth/login"
+        account = {"username": "qa.reader"}
+        assert (await send(login, account)).abort.await_count
+        mock.arm_login("qa.reader")
+        for address, body in [
+            ("https://elsewhere.test/login", account),
+            (site + "/orders", account),
+            (login, {"username": "other"}),
+            (login, {**account, "amount": "1"}),
+            (login + "?next=submit", account),
+        ]:
+            denied = await send(address, body)
+            denied.abort.assert_awaited_once()
+            denied.fetch.assert_not_awaited()
+        accepted = await send(login, account)
+        accepted.fetch.assert_awaited_once_with(max_redirects=0, timeout=15000)
+        accepted.fulfill.assert_awaited_once()
+        assert not mock.used
+        mock.arm_login("qa.reader")
+        assert (await send(login, account)).abort.await_count
+        await send(site + mock.path, {}, "GET")
+        assert mock.used
+        assert (await send(site + "/orders", account)).abort.await_count
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_discover_read_only_data_before_mock(tmp_path: Path, enabled: bool) -> None:
+    CapabilityCatalog(tmp_path).create(
+        '---\nid = "catalog-database"\nname = "Catalog database"\n'
+        f'enabled = {str(enabled).lower()}\nbrief = "QA records"\n---\nRead only QA.\n'
+    )
+    runner = CodexTestRunner(CodexTool(binary="fixture"))
+    commands = CommandEvidence()
+    commands.record({"status": "completed", "exitCode": 0, "aggregatedOutput": "F-945"})
+    turn = AsyncMock(return_value='{"reference":"F-945"}')
+
+    async def exercise() -> None:
+        async with AsyncExitStack() as stack:
+            agent = await stack.enter_async_context(story_session(runner, tmp_path, Redactor()))
+            agent.thread = Mock(
+                spec=CodexTestSession, commands=commands, turn=turn, close=AsyncMock()
+            )
+            runtime = Runtime(_settings(), Sources(tmp_path, "run"), tmp_path, stack)
+            session = DataSession(runtime, runner, None, "development", "test")
+            case = _case(_FIXTURE, _MOCK).model_copy(update={"web_login_account": "QA-1-1-1"})
+            async with session.prepare(case) as prepared:
+                assert prepared.simulated is not enabled
+                if enabled:
+                    assert prepared.case.test_data == "survey=F-945"
+                    assert prepared.source == "CLI · catalog-database"
+                    assert turn.await_args
+                    assert '"environment": "development"' in turn.await_args.args[0]
+                    assert "local.user" in turn.await_args.args[0]
+                else:
+                    turn.assert_not_awaited()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "ready",
+        "mismatch",
+        "missing",
+        "disabled",
+        "different",
+        "short",
+        "failed",
+        "mixed",
+        "echo",
+        "jenkins",
+    ],
+)
+def test_automatic_deployment_requires_current_scoped_cli_evidence(
+    tmp_path: Path, source: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = "jenkins-cli" if source == "jenkins" else "kubectl"
+    command = (
+        "jenkins-cli get-deployment inventory"
+        if source == "jenkins"
+        else "kubectl get deployment inventory"
+    )
+    CapabilityCatalog(tmp_path).create(
+        f'---\nid = "{tool}"\nname = "Deployments"\n'
+        f'enabled = {str(source != "disabled").lower()}\nbrief = "Read QA"\n---\n'
+        "Read QA deployments.\n"
+    )
+    runner = CodexTestRunner(CodexTool(binary="fixture"))
+    commands = CommandEvidence()
+    revision = "b" * 40 if source == "mismatch" else "a" * 40
+    if source == "short":
+        revision = revision[:8]
+    kind = "uat" if source == "different" else "development"
+    if source != "missing":
+        output = f"inventory\t{kind}\t{revision}\tready"
+        if source == "mixed":
+            output += f"\ninventory\t{kind}\t{'c' * 40}\tready"
+        commands.record(
+            {
+                "status": "completed",
+                "exitCode": int(source == "failed"),
+                "command": "echo output" if source == "echo" else command,
+                "aggregatedOutput": output,
+            }
+        )
+    turn = AsyncMock(
+        return_value=json.dumps({"deployment": {"capability_id": tool, "revision": revision}})
+    )
+    pin = AsyncMock(return_value=Mock(revision=Mock(sha="a" * 40)))
+    monkeypatch.setattr(Sources, "pin", pin)
+
+    async def exercise() -> None:
+        async with AsyncExitStack() as stack:
+            agent = await stack.enter_async_context(story_session(runner, tmp_path, Redactor()))
+            agent.thread = Mock(
+                spec=CodexTestSession, commands=commands, turn=turn, close=AsyncMock()
+            )
+            runtime = Runtime(_settings(), Sources(tmp_path, "run"), tmp_path, stack)
+            for _ in range(2):
+                if source in {"ready", "jenkins"}:
+                    await require_deployments(runtime, runner, ("inventory",), {"development"})
+                    assert runtime.verified_deployments == {("inventory", "development")}
+                else:
+                    reason = "does not match" if source == "mismatch" else "version probe"
+                    with pytest.raises(PreflightError, match=reason):
+                        await require_deployments(runtime, runner, ("inventory",), {"development"})
+                    assert not runtime.verified_deployments
+            assert turn.await_count == int(source != "disabled")
+            if source == "ready":
+                with pytest.raises(PreflightError, match="version probe"):
+                    await require_deployments(runtime, runner, ("inventory",), {"uat"})
+
+    asyncio.run(exercise())
+
+
+def test_explicit_probe_never_uses_discovery(tmp_path: Path) -> None:
+    CapabilityCatalog(tmp_path).create(
+        '---\nid = "kubectl"\nname = "QA"\nenabled = true\nbrief = "Read QA"\n---\nRead QA.\n'
+    )
+    probe = QABackend(
+        repository="orders", environment="test", version_url="https://qa.test/version"
+    )
+    settings = _settings().model_copy(update={"backends": (probe,)})
+    runner = Mock(spec=CodexTestRunner)
+
+    async def exercise() -> None:
+        async with AsyncExitStack() as stack:
+            runtime = Runtime(settings, Sources(tmp_path, "run"), tmp_path, stack)
+            await require_deployments(runtime, runner, ("orders",), {"test"})
+            assert not runtime.verified_deployments
+            runner.session.assert_not_called()
+
+    asyncio.run(exercise())

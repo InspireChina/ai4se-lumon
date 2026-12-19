@@ -8,7 +8,9 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 
-from playwright.async_api import BrowserContext, Route
+from playwright.async_api import BrowserContext, Request, Route
+from playwright.async_api import Error as PlaywrightError
+from pydantic import TypeAdapter
 
 from lumon.auto_test.diagnostics import Redact
 from lumon.auto_test.drivers import origin
@@ -17,8 +19,36 @@ from lumon.auto_test.sources import Sources
 from lumon.errors import PreflightError
 
 _SENSITIVE = re.compile(
-    r"(?i)(?:^|[/_.-])(?:auth|login|logout|password|permissions?|oauth|sessions?|tokens?)(?:$|[/_.-])"
+    r"(?i)(?:^|[/_.-])(?:auth|login|sign-?in|logout|password|permissions?|oauth|sessions?|tokens?)"
+    r"(?:$|[/_.-])"
 )
+
+
+_FIELDS = TypeAdapter(dict[str, str])
+_LOGIN = re.compile(
+    r"/(?:[A-Za-z0-9_-]+/)*(?:login|sign-in|signin|auth/(?:[A-Za-z0-9_-]+/)?fake)/?"
+)
+
+
+def _login_request(request: Request, endpoint: str, username: str) -> bool:
+    url = urlsplit(request.url)
+    if (
+        request.method != "POST"
+        or request.resource_type not in {"fetch", "xhr"}
+        or not endpoint
+        or origin(request.url) != endpoint
+        or url.username is not None
+        or url.query
+        or not _LOGIN.fullmatch(url.path)
+    ):
+        return False
+    try:
+        fields = _FIELDS.validate_python(request.post_data_json, strict=True)
+    except (PlaywrightError, TypeError, ValueError):
+        return False
+    # Accept only a flat account identifier and optional password. No business payloads.
+    fields.pop("password", None)
+    return list(fields.values()) == [username]
 
 
 @dataclass(slots=True)
@@ -29,13 +59,42 @@ class WebMock:
     body: str = field(repr=False)
     used: bool = False
 
-    async def install(self, context: BrowserContext, start_url: str) -> None:
+    login_blocked: bool = field(default=False, init=False)
+    _filled: str = field(default="", repr=False, init=False)
+    _submitted: bool = field(default=False, init=False)
+
+    def arm_login(self, username: str) -> None:
+        self._filled = username
+
+    async def install(
+        self, context: BrowserContext, start_url: str, *, login_username: str | None = None
+    ) -> None:
         endpoint = origin(start_url)
 
         async def intercept(route: Route) -> None:
             request = route.request
             if request.method not in {"GET", "HEAD", "OPTIONS"}:
-                # A UI-only exercise must never submit a synthetic record to a live backend.
+                if (
+                    not self.used
+                    and not self._submitted
+                    and login_username
+                    and self._filled == login_username
+                    and _login_request(request, endpoint, login_username)
+                ):
+                    # Reserve this one login before yielding. Never replay a POST on redirect.
+                    self._submitted = True
+                    try:
+                        response = await route.fetch(max_redirects=0, timeout=15000)
+                    except PlaywrightError:
+                        self.login_blocked = True
+                        await route.abort()
+                        return
+                    if 200 <= response.status < 300:
+                        await route.fulfill(response=response)
+                        return
+                    self.login_blocked = True
+                elif _SENSITIVE.search(urlsplit(request.url).path):
+                    self.login_blocked = True
                 await route.abort()
                 return
             if (
@@ -44,10 +103,10 @@ class WebMock:
                 and origin(request.url) == endpoint
                 and urlsplit(request.url).path == self.path
             ):
+                self.used = True
                 await route.fulfill(
                     status=self.status, content_type="application/json", body=self.body
                 )
-                self.used = True
                 return
             await route.continue_()
 

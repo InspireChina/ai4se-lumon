@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
@@ -28,6 +29,7 @@ from lumon.auto_test.platforms import select_ios_environment
 from lumon.auto_test.runtime import TestRuntime
 from lumon.auto_test.story import StoryAgent
 from lumon.auto_test.web_mock import WebMock, web_mock
+from lumon.capabilities.catalog import CapabilityCatalog
 from lumon.errors import LumonError, PreflightError
 
 _MARKER = "{{fixture}}"
@@ -131,13 +133,43 @@ class DataSession:
             raise PreflightError("The reference contains restricted values.")
         return PreparedCase(_bind(case, reference), source, simulated, mock, reference)
 
+    def _additional_lookups(self, case: Case) -> tuple[LookupData, ...]:
+        assert case.preparation
+        options = case.preparation.options
+        used = {option.capability_id for option in options if isinstance(option, LookupData)}
+        catalog = CapabilityCatalog(self.runtime.sources.workspace)
+        alternatives: list[LookupData] = []
+        for item in catalog.discover().enabled:
+            if re.search(r"(?:^|[-_.])(?:prod|production)(?:$|[-_.])", item.capability_id):
+                continue
+            if item.capability_id in used:
+                continue
+            if not re.search(
+                r"(?:^|[-_.])(db|database|sql|postgres|mysql)(?:$|[-_.])", item.capability_id
+            ):
+                continue
+            alternatives.append(
+                LookupData(kind="lookup", server=None, capability_id=item.capability_id)
+            )
+        return tuple(alternatives[:2])
+
     async def _options(self, case: Case, reasons: list[str]) -> AsyncGenerator[DataOption]:
         assert case.preparation is not None
         correcting = bool(reasons)
-        planned = case.preparation.options
+        planned = dict.fromkeys(case.preparation.options)
+        discovered: tuple[LookupData, ...] = ()
         if not correcting:
-            for option in sorted(dict.fromkeys(planned), key=_is_mock):
-                yield option
+            for option in planned:
+                if not _is_mock(option):
+                    yield option
+            # Reuse the proven lookup path, including account, scope and output checks.
+            if reasons:
+                discovered = self._additional_lookups(case)
+                for lookup in discovered:
+                    yield lookup
+            for option in planned:
+                if _is_mock(option):
+                    yield option
         agent = getattr(self.codex, "story", None)
         if isinstance(agent, StoryAgent) and agent.thread is not None:
             self._log("Reconsider prerequisites using the failed routes.")
@@ -147,7 +179,8 @@ class DataSession:
                 reasons.append("Could not verify another data route.")
             else:
                 for option in sorted(alternatives, key=_is_mock):
-                    yield option
+                    if option not in discovered:
+                        yield option
 
     @asynccontextmanager
     async def prepare(

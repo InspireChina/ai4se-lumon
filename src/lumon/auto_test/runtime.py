@@ -190,6 +190,7 @@ class TestRuntime:
         self.stack = stack
         self.log = log
         self.redactor = redactor or TestRedactor.from_settings(settings, os.environ)
+        self.deployment_checks: dict[tuple[str, TestEnvironment], str | None] = {}
         self.webs: dict[str, WebBuild] = {}
         self._web_choices: dict[str, tuple[PlatformEnvironment | None, WebChoice | None, str]] = {}
         self._default_web: str | None = None
@@ -635,6 +636,10 @@ class TestRuntime:
             raise PreflightError("The selected Web QA build is unavailable.")
         return key
 
+    @property
+    def verified_deployments(self) -> frozenset[tuple[str, TestEnvironment]]:
+        return frozenset(key for key, error in self.deployment_checks.items() if error is None)
+
     async def verify_backends(
         self, repositories: tuple[str, ...], *, targets: tuple[PlatformTarget, ...] | None = None
     ) -> None:
@@ -646,7 +651,9 @@ class TestRuntime:
             environments.update(
                 env.kind for env in self.selected_environments(targets) if env.kind is not None
             )
-        probes = backend_probes(self.settings, repositories, environments)
+        probes = backend_probes(
+            self.settings, repositories, environments, verified=self.verified_deployments
+        )
         for web in webs:
             if web.deployed and web.repository and web.repository not in repositories:
                 probes.extend(
@@ -686,6 +693,10 @@ class TestRuntime:
                 redactor=self.redactor,
                 log=self.log,
                 credentials=login.credentials,
+                login_username=next(
+                    (account.username for key, account in login.accounts if key == login.reference),
+                    None,
+                ),
             ) as recording:
                 yield replace(recording, login=login)
         elif platform == "android":
@@ -787,6 +798,7 @@ async def _web_recording(
     redactor: TestRedactor,
     log: RunLog | None,
     credentials: Mapping[str, str] | None = None,
+    login_username: str | None = None,
 ) -> AsyncGenerator[Recording]:
     mock = build.mock
     context = await build.browser.new_context(
@@ -797,7 +809,7 @@ async def _web_recording(
     )
     try:
         if mock is not None:
-            await mock.install(context, build.start_url)
+            await mock.install(context, build.start_url, login_username=login_username)
         page = await context.new_page()
         window = WebWindow(
             page,
@@ -805,6 +817,7 @@ async def _web_recording(
             origin(build.start_url),
             redactor,
             _fill_selectors(build.setup),
+            on_username=mock.arm_login if mock and login_username else None,
         )
         if log is not None:
             log.append(f"Start Chromium session for {origin(build.start_url)}\n")
@@ -815,6 +828,10 @@ async def _web_recording(
         try:
             yield Recording(window, path, time.monotonic())
             if mock is not None and not mock.used:
+                if mock.login_blocked:
+                    raise PreflightError(
+                        "Mock login blocked. Check the saved QA account and login endpoint."
+                    )
                 raise PreflightError("The UI did not request the prepared mock API.")
         finally:
             await page.screencast.stop()
