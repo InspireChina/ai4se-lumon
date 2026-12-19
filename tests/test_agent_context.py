@@ -409,22 +409,36 @@ def test_planning_skills_are_interactive_and_respect_workspace_choices(
     assert "SKILL.md" in prompt and "Repository Mapping" in prompt
     assert "最新完整 Markdown" in prompt and "重新等待用户明确批准" in prompt
     assert "## 基于 Code Base" not in prompt
-    assert not list((target / "lumon/flows").glob("*.md"))
+    assert "lumon/flows/lumon-story-planning.md" in prompt
+    assert "lumon/flows/lumon-technical-planning.md" in prompt
 
     store = WorkspaceSettingsStore(state_root)
     store.save(store.load(context.workspace_id).with_jira(JiraSettings("qa.atlassian.net", "QA")))
+    context = builder.resolve_workspace(interactive=True)
+    for request in (
+        builder.build_prompt(context, (), "Create a story"),
+        builder.build_resume_prompt("I approve the draft", flow_briefs=context.flow_briefs),
+    ):
+        assert "qa.atlassian.net / QA" in request
+        assert "多个活跃 Sprint 时请用户选择" in request
+        assert "无法核实目标时不建单" in request
+        assert "不得退回 Backlog" in request
+        assert "用户明确批准后再查重并复核 Sprint" in request
+        assert "回读核对活跃 Sprint ID" in request
+        assert "更新已有 Story 时保留原 Sprint" in request
     skill = installer.skills_root / "lumon-story-planning" / "SKILL.md"
     WorkspaceSkillSettings(state_root).set_enabled(context.workspace_id, str(skill), False)
     context = builder.resolve_workspace(interactive=True)
     resumed = builder.build_resume_prompt("Revise the plan", flow_briefs=context.flow_briefs)
     assert "lumon-story-planning" not in resumed
+    assert "活跃 Sprint" not in resumed
     assert "lumon-technical-planning" in resumed
     assert "qa.atlassian.net / QA" in resumed
     for request in (prompt, resumed):
         assert "在飞书消息中直接" in request
         assert "<lumon-draft>" not in request
 
-    custom = FlowCatalog(target).create(
+    custom = FlowCatalog(target).save(
         _flow_content().replace("test-case-generation", "lumon-technical-planning")
     )
     context = builder.resolve_workspace(interactive=True)

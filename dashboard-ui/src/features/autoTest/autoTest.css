@@ -127,7 +127,6 @@
   color: var(--muted);
   font-size: 13px;
 }
-.auto-test-idle { color: var(--muted); font-size: 13px; margin: 0; }
 .auto-test-warning {
   background: #fffaef;
   color: #795013;

@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+PLANNING_SKILLS = ("lumon-story-planning", "lumon-technical-planning")
+
 
 @dataclass(frozen=True, slots=True)
 class FlowBrief:
@@ -26,6 +28,7 @@ class FlowDefinition:
     path: Path
     content: str
     body: str
+    planning_skill: str | None = None
 
     @property
     def flow_brief(self) -> FlowBrief:

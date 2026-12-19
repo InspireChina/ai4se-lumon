@@ -38,6 +38,17 @@ def test_catalog_contains_chinese_dual_mode_planning_skills() -> None:
         assert "AGENTS.md" in content
 
 
+def test_standalone_story_skill_targets_the_verified_active_sprint(skills_root: Path) -> None:
+    SkillInstaller(skills_root=skills_root).install()
+    story = (skills_root / "lumon-story-planning" / "SKILL.md").read_text(encoding="utf-8")
+    assert "twg jira board sprints query" in story and "--state active" in story
+    assert "多个候选时请用户选择" in story and "不得退回 Backlog" in story
+    assert "create-metadata" in story and "--fields-json" in story
+    assert "customfield_" not in story
+    assert "核对项目、类型、Sprint ID 和 active 状态" in story
+    assert "不重复创建" in story and "保留原 Sprint" in story
+
+
 def test_existing_skill_directory_is_skipped_without_overwrite(skills_root: Path) -> None:
     existing = skills_root / "lumon-story-planning"
     existing.mkdir(parents=True)

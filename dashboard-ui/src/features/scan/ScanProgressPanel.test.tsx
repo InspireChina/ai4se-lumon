@@ -55,6 +55,8 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("tracks real phases and ticks elapsed
     expect(notification().querySelector(".delivery-stage-dot")).not.toBeNull();
     expect(container.querySelector(".scan-jira-links a")?.getAttribute("href")).toBe("https://test.atlassian.net/browse/TEST-1");
     await render({ ...publishing, phase: "completed", state: "completed_with_findings", hook_results: ["notification: sent"] });
+    expect(container.querySelector(".scan-jira-links")).toBeNull();
+    expect(container.textContent).not.toContain("TEST-1");
     expect(container.querySelectorAll(".scan-stages .is-complete")).toHaveLength(4);
     expect(notification().textContent).toContain(translate(locale, "autoScan.stage.feishu"));
     await render({ ...active, phase: "hooks" });

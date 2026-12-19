@@ -285,22 +285,25 @@ only the execution status or file events.
 Each Workspace stores user-editable flows as Markdown files under
 `lumon/flows/`. The Dashboard's **Workflows** page edits those files directly and
 reports invalid frontmatter without loading invalid flows into Agent's prompt.
-New Workspaces start without user-authored flows. Use **New workflow** in the
-Dashboard to start from the built-in flow design template, then create or edit
-flows directly in the selected Workspace.
+New Workspaces include two editable workflows. Existing Workspaces receive them
+once when you open **Workflows**, use the Feishu Agent or run a planning workflow.
 
-**Workflows** also lists **Story Planning** and **Technical Planning** when their
-Skills are installed and available in Codex. Use **Document** or **Markdown** to
-read the installed instructions. The source is read-only. Enabling or disabling
-a planning workflow also updates **Skills** in this workspace. **Capabilities**
-has separate settings.
+| Workflow | Workspace file | Referenced Skill |
+| --- | --- | --- |
+| Story Planning | `lumon/flows/lumon-story-planning.md` | `lumon-story-planning` |
+| Technical Planning | `lumon/flows/lumon-technical-planning.md` | `lumon-technical-planning` |
 
-Start interactive planning in Feishu. The **Schedule** tab uses the same cron
-controls as other workflows. Scheduling is off by default. Disabling the Skill
-also turns off its schedule. **Run now** and scheduled runs have no chat context.
-The Agent is instructed to draft only the task assigned to this workflow in
-workspace instructions, stop if none is assigned, and leave Jira unchanged.
-A workspace flow with the same ID takes priority, even if it is disabled.
+Use **Markdown** to change the steps for this workspace. The `planning_skill`
+field selects the installed Skill. Editing, disabling or deleting a workflow leaves
+the Skill and other workspaces unchanged. Lumon preserves existing files and
+custom IDs. Keep `lumon/flows/.planning-workflows-v1` with the workspace so
+renamed or deleted workflows stay that way.
+
+Enable both the workflow and its Skill for planning in Feishu. **Run now** and
+scheduled runs use the saved workflow and have no chat context. The Agent is
+instructed to draft only the task assigned to that workflow in the workspace
+instructions, stop if no task is assigned and leave Jira unchanged. New schedules
+are off by default. Disabling a Skill in the Dashboard pauses dependent schedules.
 
 The flow frontmatter provides the bounded ID and brief Agent uses for semantic
 selection:

@@ -295,8 +295,15 @@ def test_planning_schedule_is_opt_in_and_stops_with_the_skill(tmp_path: Path) ->
         json={"path": str(tmp_path / "workspace"), "repositories": []},
     ).json()["workspace_id"]
     base = f"/api/workspaces/{workspace_id}"
-    plans = f"{base}/planning-workflows"
-    story, technical = client.get(plans).json()
+    plans = f"{base}/flows"
+
+    def documents() -> list[dict[str, object]]:
+        return [
+            client.get(f"{plans}/{item['flow_id']}").json() for item in client.get(plans).json()
+        ]
+
+    story, technical = documents()
+    assert isinstance(story["flow_id"], str)
     assert not story["schedule_enabled"] and not technical["schedule_enabled"]
     assert not scheduler.calls
     url = f"{base}/flows/{story['flow_id']}/schedule"
@@ -309,25 +316,23 @@ def test_planning_schedule_is_opt_in_and_stops_with_the_skill(tmp_path: Path) ->
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
     assert response.json()["schedule_enabled"]
-    assert scheduler.calls == [
-        FlowScheduleSettings(story["flow_id"], True, cron, skill_backed=True)
-    ]
-    saved, unchanged = client.get(plans).json()
+    assert scheduler.calls == [FlowScheduleSettings(story["flow_id"], True, cron)]
+    saved, unchanged = documents()
     assert saved["schedule_enabled"] and saved["schedule_expression"] == cron
     assert unchanged == technical
     assert client.get(f"{base}/overview").json()["workflow_schedules"] == [
         {"flow_id": story["flow_id"], "name": "Story Planning", **payload}
     ]
     assert client.put(url, json={**payload, "schedule_expression": "bad"}).is_error
-    assert client.get(plans).json()[0] == saved
-    switch = f"{base}/skills/{story['skill_id']}"
+    assert documents()[0] == saved
+    switch = f"{base}/skills/id-{story['flow_id']}"
     assert client.put(switch, json={"enabled": False}).status_code == 204
     assert not scheduler.calls[-1].enabled
     assert client.put(url, json=payload).is_error
     assert client.put(switch, json={"enabled": True}).status_code == 204
-    restored = client.get(plans).json()[0]
+    restored = documents()[0]
     assert not restored["schedule_enabled"] and restored["schedule_expression"] == cron
-    assert client.get(f"{base}/flows").json() == []
+    assert restored["path"] == "lumon/flows/lumon-story-planning.md"
 
 
 def test_planning_schedule_is_restored_if_disabling_skill_fails(
@@ -341,8 +346,8 @@ def test_planning_schedule_is_restored_if_disabling_skill_fails(
         json={"path": str(tmp_path / "workspace"), "repositories": []},
     ).json()["workspace_id"]
     base = f"/api/workspaces/{workspace_id}"
-    plan = client.get(f"{base}/planning-workflows").json()[1]
-    schedule = FlowScheduleSettings(plan["flow_id"], True, "0 7 * * *", skill_backed=True)
+    plan = client.get(f"{base}/flows/lumon-technical-planning").json()
+    schedule = FlowScheduleSettings(plan["flow_id"], True, "0 7 * * *")
     response = client.put(
         f"{base}/flows/{plan['flow_id']}/schedule",
         json={"enabled": True, "schedule_expression": schedule.schedule_expression},
@@ -353,14 +358,16 @@ def test_planning_schedule_is_restored_if_disabling_skill_fails(
         raise PreflightError("Cannot save Skill settings.")
 
     monkeypatch.setattr(manager.settings, "set_enabled", fail_save)
-    response = client.put(f"{base}/skills/{plan['skill_id']}", json={"enabled": False})
+    response = client.put(f"{base}/skills/id-{plan['flow_id']}", json={"enabled": False})
     assert response.is_error
     assert scheduler.calls == [schedule, replace(schedule, enabled=False), schedule]
-    restored = client.get(f"{base}/planning-workflows").json()[1]
+    restored = client.get(f"{base}/flows/lumon-technical-planning").json()
     assert restored["enabled"] and restored["schedule_enabled"]
 
 
-def test_planning_workflows_share_skill_state_but_not_capabilities(tmp_path: Path) -> None:
+def test_planning_workflows_edit_and_delete_independently_of_skills_and_capabilities(
+    tmp_path: Path,
+) -> None:
     story = "lumon-story-planning"
     technical = "lumon-technical-planning"
     root = tmp_path / "skills"
@@ -378,22 +385,24 @@ def test_planning_workflows_share_skill_state_but_not_capabilities(tmp_path: Pat
     workspace_id = initialize(workspace)
     other_id = initialize(tmp_path / "other")
     base = f"/api/workspaces/{workspace_id}"
-    url = f"{base}/planning-workflows"
+    url = f"{base}/flows"
     capability = f"{base}/capabilities"
     assert client.post(capability, json={"content": _capability_content(story)}).status_code == 201
     before = client.get(capability).json()
-    assert before[0]["enabled"]
-    assert client.get(url, headers={"Origin": "https://evil.example"}).status_code == 403
-    response = client.get(url)
-    assert response.headers["cache-control"] == "no-store"
-    entries = response.json()
+    entries = client.get(url).json()
     assert [item["flow_id"] for item in entries] == [story, technical]
-    assert entries[0]["content"] == (root / story / "SKILL.md").read_text(encoding="utf-8")
-    switch = f"{base}/skills/{entries[0]['skill_id']}"
-    assert client.put(switch, json={"enabled": False}).status_code == 204
-    assert [item["enabled"] for item in client.get(url).json()] == [False, True]
-    assert not client.get(f"{base}/skills").json()["skills"][0]["enabled"]
-    assert client.get(f"/api/workspaces/{other_id}/planning-workflows").json()[0]["enabled"]
+    skill = root / story / "SKILL.md"
+    original = skill.read_bytes()
+    document = client.get(f"{url}/{story}").json()
+    assert document["path"] == f"lumon/flows/{story}.md"
+    assert document["content"] == (workspace / document["path"]).read_text()
+    edited = document["content"].replace("enabled = true", "enabled = false") + "\nCustom step."
+    response = client.put(f"{url}/{story}", json={"content": edited})
+    assert response.status_code == 200
+    assert client.get(f"{url}/{story}").json()["content"] == edited
+    assert not client.get(url).json()[0]["enabled"]
+    assert client.get(f"{base}/skills").json()["skills"][0]["enabled"]
+    assert client.get(f"/api/workspaces/{other_id}/flows/{story}").json()["enabled"]
     briefs = planning_briefs(
         FlowCatalog(workspace).discover(),
         skills_root=root,
@@ -401,17 +410,49 @@ def test_planning_workflows_share_skill_state_but_not_capabilities(tmp_path: Pat
         workspace_id=UUID(workspace_id),
     )
     assert [brief.flow_id for brief in briefs] == [technical]
-    assert client.get(capability).json() == before
-    assert client.get(f"{base}/flows").json() == []
-    assert client.put(switch, json={"enabled": True}).status_code == 204
-    assert client.get(url).json()[0]["enabled"]
-    instructions = root / story / "SKILL.md"
-    instructions.unlink()
-    instructions.symlink_to(root / technical / "SKILL.md")
-    assert client.get(url).json()[0]["content"] is None
-    override = _flow_content(story, enabled=False)
-    assert client.post(f"{base}/flows", json={"content": override}).status_code == 201
+    assert client.delete(f"{url}/{story}").is_success
     assert [item["flow_id"] for item in client.get(url).json()] == [technical]
+    assert client.get(f"{url}/{story}").status_code >= 400
+    assert skill.read_bytes() == original
+    assert client.get(capability).json() == before
+
+
+def test_planning_migration_keeps_old_schedule_and_respects_renames(tmp_path: Path) -> None:
+    scheduler = _RecordingFlowScheduler()
+    service = _service(
+        tmp_path, skill_manager=_planning_manager(tmp_path), flow_scheduler=scheduler
+    )
+    client = _client(service)
+    workspace = tmp_path / "older"
+    workspace_id = UUID(
+        client.post(
+            "/api/workspaces/initialize", json={"path": str(workspace), "repositories": []}
+        ).json()["workspace_id"]
+    )
+    name = "lumon-story-planning"
+    catalog = FlowCatalog(workspace)
+    catalog.delete(name)
+    catalog.delete("lumon-technical-planning")
+    (catalog.layout.flows_dir / ".planning-workflows-v1").unlink()
+    schedule = FlowScheduleSettings(name, True, "0 10 * * *", skill_backed=True)
+    settings = service.settings_store.load(workspace_id)
+    service.settings_store.save(replace(settings, flow_schedules=(schedule,)))
+    base = f"/api/workspaces/{workspace_id}"
+    assert len(client.get(f"{base}/flows").json()) == 2
+    url = f"{base}/flows/{name}"
+    doc = client.get(url).json()
+    assert doc["schedule_enabled"]
+    assert doc["schedule_expression"] == schedule.schedule_expression
+    assert not scheduler.calls
+    renamed = doc["content"].replace(f'id = "{name}"', 'id = "design-story"')
+    response = client.put(url, json={"content": renamed})
+    assert response.json()["schedule_enabled"]
+    assert response.json()["path"] == "lumon/flows/design-story.md"
+    assert not scheduler.calls[-1].skill_backed
+    assert len(client.get(f"{base}/flows").json()) == 2
+    assert client.put(f"{base}/skills/id-{name}", json={"enabled": False}).is_success
+    assert scheduler.calls[-1].flow_id == "design-story"
+    assert not scheduler.calls[-1].enabled
 
 
 def test_mcp_api_is_scoped_and_rejects_foreign_origins(tmp_path: Path) -> None:
@@ -1221,7 +1262,10 @@ def test_dashboard_flow_crud_edits_the_workspace_files_and_reports_validation(
 
     listed = client.get(f"/api/workspaces/{workspace_id}/flows")
     assert listed.status_code == 200
-    assert listed.json() == []
+    assert [item["flow_id"] for item in listed.json()] == [
+        "lumon-story-planning",
+        "lumon-technical-planning",
+    ]
 
     created = client.post(
         f"/api/workspaces/{workspace_id}/flows",

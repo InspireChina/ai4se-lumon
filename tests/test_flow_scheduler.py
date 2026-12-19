@@ -13,6 +13,7 @@ import pytest
 import lumon.tools.launchd as scheduler_module
 from lumon.errors import PreflightError
 from lumon.flows.catalog import FlowCatalog, FlowValidationError
+from lumon.flows.defaults import ensure_planning_workflows
 from lumon.flows.scheduler import LaunchdFlowScheduler
 from lumon.skills.installer import SkillInstaller
 from lumon.workspace.settings import FlowScheduleSettings
@@ -59,6 +60,7 @@ def test_scheduler_installs_private_plist_for_the_exact_flow(
     skill_backed = flow_id == "lumon-technical-planning"
     if skill_backed:
         SkillInstaller(skills_root).install()
+        ensure_planning_workflows(workspace)
     scheduler = LaunchdFlowScheduler(state_root, launch_agents, skills_root=skills_root)
     schedule = FlowScheduleSettings(flow_id, True, "0 8 * * 1-5", skill_backed=skill_backed)
     scheduler.apply(workspace, workspace_id, schedule)
@@ -67,7 +69,7 @@ def test_scheduler_installs_private_plist_for_the_exact_flow(
     payload = plistlib.loads(plist_path.read_bytes())
     assert payload["ProgramArguments"][-3:] == ["--flow-id", flow_id, "--json"]
     if skill_backed:
-        FlowCatalog(workspace).create(_flow().replace("auto-guard", flow_id))
+        FlowCatalog(workspace).save(_flow().replace("auto-guard", flow_id))
         with pytest.raises(FlowValidationError):
             scheduler.apply(workspace, workspace_id, schedule)
     assert payload["StartCalendarInterval"] == [

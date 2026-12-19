@@ -14,6 +14,7 @@ from typing import Literal
 from uuid import UUID
 
 from lumon.errors import InitializationError, InvalidInputError, PreflightError
+from lumon.flows.defaults import ensure_planning_workflows
 from lumon.skills.installer import SkillInstaller, SkillInstallResult, SkillPreview
 from lumon.tools.storage import transaction
 from lumon.version import __version__
@@ -433,7 +434,7 @@ class WorkspaceInitializer:
     def _write_workspace(self, root: Path, name: str) -> None:
         layout = WorkspaceLayout.from_root(root)
         layout.control_dir.mkdir(parents=True, exist_ok=True)
-        layout.flows_dir.mkdir(parents=True, exist_ok=True)
+        ensure_planning_workflows(layout.root)
         layout.capabilities_dir.mkdir(parents=True, exist_ok=True)
         for directory in layout.runtime_directories:
             directory.mkdir(parents=True, exist_ok=True)

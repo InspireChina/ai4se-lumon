@@ -212,7 +212,9 @@ def test_manual_execution_http_contract_and_errors(
 
 
 @pytest.mark.parametrize("name", ["lumon-story-planning", "lumon-technical-planning"])
-def test_planning_poll_uses_installed_skill_without_chat_history(
+@pytest.mark.parametrize("legacy", [False, True])
+def test_planning_poll_uses_saved_workflow_without_chat_history(
+    legacy: bool,
     execution: tuple[FlowService, UUID, Path, _Runner],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -238,7 +240,9 @@ def test_planning_poll_uses_installed_skill_without_chat_history(
     monkeypatch.setenv("LUMON_HOME", str(state))
     monkeypatch.setattr("lumon.cli.commands.flow.FlowService", lambda: service)
     store = WorkspaceSettingsStore(state)
-    schedule = FlowScheduleSettings(name, enabled=True, skill_backed=True)
+    catalog = FlowCatalog(workspace)
+    edited = catalog.save(catalog.read(name).content + "\nWorkspace revision.")
+    schedule = FlowScheduleSettings(name, enabled=True, skill_backed=legacy)
     store.save(replace(store.load(workspace_id), flow_schedules=(schedule,)))
     response = CliRunner().invoke(
         app, ["flow", "poll", "--workspace", str(workspace), "--flow-id", name, "--json"]
@@ -251,7 +255,8 @@ def test_planning_poll_uses_installed_skill_without_chat_history(
     )
     prompt = runner.calls[0][1]
     assert f"Selected Flow ID: {name}" in prompt
-    assert path.read_text(encoding="utf-8") in prompt
+    assert edited.content in prompt
+    assert path.read_text(encoding="utf-8") not in prompt
     assert "Never write to Jira" in prompt
     assert "report missing input and stop" in prompt
     skill = replace(skill, codex_enabled=False)

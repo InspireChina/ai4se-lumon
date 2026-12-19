@@ -83,19 +83,6 @@ interface MarkdownDocumentsPageProps<
   starterContent: string;
   api: MarkdownDocumentApi<TSummary, TDocument>;
   getId: (document: TSummary) => string;
-  builtIns?: {
-    items: (TDocument & {
-      unavailable: string | null;
-      toggle: () => Promise<void>;
-      toggleTitle: string;
-      toggleDisabled: boolean;
-      toggling: boolean;
-      warning: string | null;
-    })[];
-    loading: boolean;
-    error: string;
-    refresh: () => void;
-  };
   details?: {
     label: string;
     render: (
@@ -123,7 +110,6 @@ export function MarkdownDocumentsPage<
   starterContent,
   api,
   getId,
-  builtIns,
   details,
 }: MarkdownDocumentsPageProps<TSummary, TDocument>): React.JSX.Element {
   const [documents, setDocuments] = useState<TSummary[]>([]);
@@ -144,7 +130,6 @@ export function MarkdownDocumentsPage<
   const [filter, setFilter] = useState("all");
   const selection = useRef(0);
   const openDetails = Boolean(initialDocumentId && details);
-  const supportsBuiltIns = !!builtIns;
   const loadingDocument = pendingDocumentId !== null;
 
   useEffect(() => {
@@ -170,11 +155,6 @@ export function MarkdownDocumentsPage<
         const first = nextDocuments[0];
         const nextId = initialDocumentId ?? (first ? getId(first) : null);
         if (!nextId || request !== selection.current) return;
-        if (supportsBuiltIns && initialDocumentId && !nextDocuments.some((item) => getId(item) === nextId)) {
-          setSelectedId(nextId);
-          if (openDetails) setViewMode("details");
-          return;
-        }
         setPendingDocumentId(nextId);
         setLoading(false);
         const selectedDocument = await api.get(workspaceId, nextId);
@@ -200,12 +180,12 @@ export function MarkdownDocumentsPage<
       cancelled = true;
       selection.current++;
     };
-  }, [api, getId, initialDocumentId, labels.loadFailed, onDirtyChange, onError, openDetails, supportsBuiltIns, workspaceId]);
+  }, [api, getId, initialDocumentId, labels.loadFailed, onDirtyChange, onError, openDetails, workspaceId]);
 
   async function selectDocument(summary: TSummary): Promise<void> {
     const nextId = getId(summary);
     if (nextId === pendingDocumentId) return;
-    if (nextId === selectedId && (document || builtIn)) {
+    if (nextId === selectedId && document) {
       if (loadingDocument) {
         selection.current++;
         setPendingDocumentId(null);
@@ -214,15 +194,14 @@ export function MarkdownDocumentsPage<
     }
     if (!confirmDiscard()) return;
     const request = ++selection.current;
-    const isBuiltIn = builtInItems.some((item) => getId(item) === nextId);
-    setPendingDocumentId(isBuiltIn ? null : nextId);
+    setPendingDocumentId(nextId);
     try {
-      const nextDocument = isBuiltIn ? null : await api.get(workspaceId, nextId);
+      const nextDocument = await api.get(workspaceId, nextId);
       if (request !== selection.current) return;
       setSelectedId(nextId);
       setDocument(nextDocument);
       setDraft(false);
-      setContent(nextDocument?.content ?? "");
+      setContent(nextDocument.content);
       setViewMode("preview");
       discardDetailsChanges();
       onDirtyChange(false);
@@ -277,7 +256,6 @@ export function MarkdownDocumentsPage<
   }
 
   async function toggleDocument(): Promise<void> {
-    if (builtIn) return builtIn.toggle();
     if (loadingDocument || !document || !selectedId || !document.valid) return;
     if (!confirmDiscard()) return;
     discardDetailsChanges();
@@ -317,7 +295,6 @@ export function MarkdownDocumentsPage<
       setDetailsRevision((revision) => revision + 1);
       onDirtyChange(false);
       await reloadDocuments(null, deletedId);
-      builtIns?.refresh();
       onNotice(labels.deleted);
     } catch (reason) {
       onError(messageFor(reason, labels.loadFailed));
@@ -337,7 +314,6 @@ export function MarkdownDocumentsPage<
 
   async function refresh(): Promise<void> {
     setLoading(true);
-    builtIns?.refresh();
     try {
       setDocuments(await api.list(workspaceId));
     } catch (reason) {
@@ -362,18 +338,14 @@ export function MarkdownDocumentsPage<
   const contentDirty = draft || (document !== null && content !== document.content);
   const dirty = contentDirty || detailsDirty;
   const query = search.trim().toLowerCase();
-  const builtInItems = builtIns?.items.filter((item) => !documents.some((doc) => getId(doc) === getId(item))) ?? [];
-  const catalog = [...documents, ...builtInItems];
-  const firstBuiltIn = !loading && !draft && !documents.length ? builtInItems[0] : undefined;
-  const currentId = selectedId ?? (firstBuiltIn ? getId(firstBuiltIn) : null);
-  const builtIn = builtInItems.find((item) => getId(item) === currentId);
-  const visibleDocuments = catalog.filter((summary) => (
+  const currentId = selectedId;
+  const visibleDocuments = documents.filter((summary) => (
     (filter === "all" || (summary.valid && summary.enabled === (filter === "enabled")))
     && [summary.name, summary.brief, summary.path].some((entry) => entry.toLowerCase().includes(query))
   ));
-  const selected = document ?? builtIn;
-  const source = builtIn?.content ?? content;
-  const documentDetails = selected?.valid && !builtIn?.unavailable ? details : undefined;
+  const selected = document;
+  const source = content;
+  const documentDetails = selected?.valid ? details : undefined;
 
   return (
     <div className="page-stack">
@@ -396,7 +368,7 @@ export function MarkdownDocumentsPage<
             <div className="flow-search-row">
               <input type="search" className="text-input" value={search} placeholder={labels.search} aria-label={labels.search}
                 onChange={(event) => setSearch(event.target.value)} />
-              <button className="icon-button" type="button" onClick={() => void refresh()} disabled={loading || builtIns?.loading} aria-label={labels.refresh} title={labels.refresh}>
+              <button className="icon-button" type="button" onClick={() => void refresh()} disabled={loading} aria-label={labels.refresh} title={labels.refresh}>
                 <RefreshCw size={15} className={loading ? "spin" : ""} />
               </button>
             </div>
@@ -407,11 +379,10 @@ export function MarkdownDocumentsPage<
             </select>
           </div>
           {loadingDocument && <span className="sr-only" role="status">{labels.loading}</span>}
-          {builtIns?.error && <p className="flow-catalog-empty" role="alert">{builtIns.error}</p>}
-          {loading || (!visibleDocuments.length && builtIns?.loading) ? (
+          {loading ? (
             <div className="loading-inline flows-loading"><LoaderCircle size={20} className="spin" />{labels.loading}</div>
-          ) : catalog.length === 0 ? (
-            !builtIns?.error && <div className="flow-catalog-empty"><strong>{labels.empty}</strong><p>{labels.emptyHelp}</p></div>
+          ) : documents.length === 0 ? (
+            <div className="flow-catalog-empty"><strong>{labels.empty}</strong><p>{labels.emptyHelp}</p></div>
           ) : visibleDocuments.length === 0 ? (
             <p className="flow-catalog-empty">{labels.noMatches}</p>
           ) : (
@@ -441,9 +412,6 @@ export function MarkdownDocumentsPage<
                   </button>
                 );
               })}
-              {builtIns?.loading && !builtInItems.length && (
-                <div role="status" className="loading-inline flows-loading"><LoaderCircle size={16} className="spin" />{labels.loading}</div>
-              )}
             </div>
           )}
         </section>
@@ -464,8 +432,7 @@ export function MarkdownDocumentsPage<
             )}
           </div>
           {documentDetails && <div ref={setResultContainer} />}
-          {builtIn?.warning && <p className="flow-editor-error">{builtIn.warning}</p>}
-          {selected && !builtIn?.unavailable && (
+          {selected && (
             <div className="flow-view-toggle" role="group" aria-label={labels.viewMode}>
               <button type="button" aria-pressed={viewMode === "preview"} onClick={() => setViewMode("preview")}>{labels.preview}</button>
               <button type="button" aria-pressed={viewMode === "edit"} onClick={() => setViewMode("edit")}>{labels.edit}</button>
@@ -480,9 +447,7 @@ export function MarkdownDocumentsPage<
               }, loadingDocument || contentDirty || saving || deleting, headerActions, resultContainer)}
             </div>
           )}
-          {builtIn?.unavailable ? (
-            <div className="flow-editor-empty muted">{builtIn.unavailable}</div>
-          ) : selected || draft ? (
+          {selected || draft ? (
             <>
               {viewMode === "preview" ? (
                 <MarkdownPreview key={currentId} content={source} metadataLabel={labels.metadata} />
@@ -490,9 +455,8 @@ export function MarkdownDocumentsPage<
                 <textarea
                   className="flow-editor"
                   value={source}
-                  readOnly={!!builtIn}
                   aria-label={labels.content}
-                  onChange={builtIn ? undefined : (event) => {
+                  onChange={(event) => {
                     setContent(event.target.value);
                     onDirtyChange(
                       detailsDirty || draft || (document !== null && event.target.value !== document.content),
@@ -512,11 +476,10 @@ export function MarkdownDocumentsPage<
                 <button
                   className="button button-secondary"
                   type="button"
-                  title={builtIn?.toggleTitle}
                   onClick={() => void toggleDocument()}
-                  disabled={deleting || saving || (builtIn && (builtIn.toggleDisabled || detailsDirty))}
+                  disabled={deleting || saving || detailsDirty}
                 >
-                  {saving || builtIn?.toggling ? <LoaderCircle size={15} className="spin" /> : <Power size={15} />}
+                  {saving ? <LoaderCircle size={15} className="spin" /> : <Power size={15} />}
                   {selected.enabled ? labels.disable : labels.enable}
                 </button>
               )}
@@ -525,11 +488,9 @@ export function MarkdownDocumentsPage<
                   {deleting ? <LoaderCircle size={15} className="spin" /> : <Trash2 size={15} />}{labels.delete}
                 </button>
               )}
-              {!builtIn && (
-                <button className="button button-primary" type="button" onClick={() => void saveDocument()} disabled={saving || deleting || !contentDirty}>
-                  {saving ? <LoaderCircle size={15} className="spin" /> : <Save size={15} />}{labels.save}
-                </button>
-              )}
+              <button className="button button-primary" type="button" onClick={() => void saveDocument()} disabled={saving || deleting || !contentDirty}>
+                {saving ? <LoaderCircle size={15} className="spin" /> : <Save size={15} />}{labels.save}
+              </button>
             </div>
           )}
         </section>

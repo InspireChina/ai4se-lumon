@@ -22,7 +22,7 @@ export function ScanProgressPanel({ run, loading, unavailable, stopping = false,
   const [now, setNow] = useState(Date.now());
   const live = run?.state === "running";
   const jiraResults = run?.jira_results ?? [];
-  const jiraLinks = jiraResults.filter((item) => item.jira_url?.startsWith("https://"));
+  const jiraLinks = live ? jiraResults.filter((item) => item.jira_url?.startsWith("https://")) : [];
   const stages: ScanStage[] = ["review", "report"];
   const publicationFailed = jiraResults.some((item) => item.status === "failed" || item.status === "unknown")
     || run?.failures.some((message) => message.startsWith("Jira Bugs: "));

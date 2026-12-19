@@ -12,7 +12,7 @@ from lumon.agents.agent.model import AgentResult
 from lumon.agents.agent.runner import AgentRunner, agent_codex_environment, create_agent_runner
 from lumon.agents.agent.workspace_context import WorkspaceContextBuilder
 from lumon.errors import AgentRuntimeError, LumonError, PreflightError
-from lumon.flows.planning import local_workflow, resolve_workflow
+from lumon.flows.planning import resolve_workflow, scheduled_definition
 from lumon.flows.scheduler import flow_lock, flow_lock_path
 from lumon.flows.store import FlowRun, FlowRunStore
 from lumon.observability import redact_text
@@ -49,8 +49,13 @@ class FlowService:
 
     def start(self, workspace: Path, workspace_id: UUID, flow_id: str) -> FlowRun:
         root = self.registry.layout.root
-        flow, planning = local_workflow(
-            workspace, workspace_id, flow_id, skills_root=self.skills_root, state_root=root
+        flow = scheduled_definition(
+            workspace,
+            workspace_id,
+            flow_id,
+            skills_root=self.skills_root,
+            state_root=root,
+            skill_backed=False,
         )
         if not flow.enabled:
             raise PreflightError("Enable this Workflow before running it.")
@@ -67,7 +72,7 @@ class FlowService:
                     workspace_id=workspace_id,
                     run_id=run.run_id,
                     lock_fd=fd,
-                    options=("--flow-id", flow_id, "--planning" if planning else "--no-planning"),
+                    options=("--flow-id", flow_id),
                 )
             except PreflightError as exc:
                 store.finish(run, diagnostic=str(exc))
@@ -128,7 +133,7 @@ class FlowService:
         skill_backed: bool | None,
         run_id: str,
     ) -> AgentResult:
-        flow, planning = await resolve_workflow(
+        flow = await resolve_workflow(
             workspace,
             workspace_id,
             flow_id,
@@ -147,8 +152,9 @@ class FlowService:
         )
         context = builder.resolve_workspace()
         message = f"Run the Workspace Flow '{flow.flow_id}' now."
-        if planning:
+        if flow.planning_skill:
             message += (
+                f" Read the enabled {flow.planning_skill} Skill for this workflow."
                 " This is an unattended draft only. Use only a planning task explicitly "
                 "assigned to this workflow in the workspace instructions. If none is "
                 "specified, report missing input and stop. Do not infer a task from chat "

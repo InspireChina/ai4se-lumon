@@ -63,7 +63,10 @@ Lumon 会移除这个标记后再回复飞书，并把经过 Workspace 校验的
 Markdown 全文，包含未改动的章节。长稿会在同一会话中分条发送，无需下载附件。
 只需澄清问题或报告 Jira 写入结果时，Agent 会简短回复。
 
-- `lumon-story-planning` 用于起草、修订和确认 Story。新建时可不提供现有 Jira Key。
+- `lumon-story-planning` 用于起草、修订和确认 Story。新建时无需已有 Jira Key。
+  Agent 会随草稿列出目标项目和当前活跃的 Sprint。若有多个候选，请选择一个。
+  获批后，Agent 在该 Sprint 中创建 Story，回读核对并返回链接和 Sprint 名称。
+  找不到活跃 Sprint 或无法核实时保留草稿，不在 Backlog 建单。修订已有 Story 保留原 Sprint。
 - `lumon-technical-planning` 用于根据已确认的需求编写技术方案。可以说「为 QA-123
   写技术方案，先给我看草稿」。方案含 Repository Mapping，批准后写入对应的
   `## Technical Plan` 评论，保留原有 Description。
@@ -71,12 +74,12 @@ Markdown 全文，包含未改动的章节。长稿会在同一会话中分条�
 规划提示要求 Agent 在改稿后重新等待用户明确批准最新正文和写入目标，写入后回读检查。
 无 Jira 的项目可以只在会话内规划。规划不会自动启动 Auto Delivery。
 
-这两个交互流程使用 `~/.agents/skills/` 下已安装且在当前 Workspace 启用的同名 Skill。
-在 **Workflows** 中选择 **Story Planning** 或 **Technical Planning**，可以查看
-流程文档和只读的 Markdown 源码。启用状态与当前工作区的 **Skills** 同步，不更改 **Capabilities**。
-在飞书中发起规划，新对话和后续回复都按意图选择流程。
-已有同 ID 的 Workspace Flow 优先，包括已停用的
-Flow。Lumon 不会为此写入 Workspace 流程文件。
+这两个流程分别保存在工作区的 `lumon/flows/lumon-story-planning.md` 和
+`lumon/flows/lumon-technical-planning.md`。在 **Workflows** 中可编辑、停用或删除，
+不修改 **Skills** 或 **Capabilities**。流程通过 `planning_skill` 引用已安装的 Skill。
+在飞书中使用时，流程和对应 Skill 都需要启用。每次回复按意图选择当前流程。
+已有工作区首次使用时会补齐流程，保留同名文件和同 ID 的自定义流程。
+保留 `lumon/flows/.planning-workflows-v1`，可避免重新生成已删除或改名的流程。
 与其他流程一样，可在 **定时** 页签配置 cron。定时默认关闭，停用 Skill 也会关闭定时。
 立即运行和定时运行都没有飞书对话上下文。提示要求 Agent 只为工作区说明中明确指派给
 该流程的任务起草，未指定任务时停止，不写入 Jira。

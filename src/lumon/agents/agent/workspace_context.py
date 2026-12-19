@@ -15,6 +15,7 @@ from lumon.capabilities.catalog import CapabilityCatalog
 from lumon.capabilities.model import CapabilityBrief
 from lumon.errors import AgentRuntimeError, WorkspaceNotFoundError
 from lumon.flows.catalog import FlowCatalog
+from lumon.flows.defaults import ensure_planning_workflows
 from lumon.flows.model import FlowBrief, FlowDefinition
 from lumon.skills.installer import SkillInstaller
 from lumon.workspace.config import load_workspace_config
@@ -68,8 +69,10 @@ class WorkspaceContextBuilder:
             )
 
         agents_text = _read_agents(layout.agents_instructions)
+        if interactive and automation is None:
+            ensure_planning_workflows(layout.root)
         flow_snapshot = FlowCatalog(layout.root).discover()
-        flows = flow_snapshot.briefs
+        flows = tuple(flow.flow_brief for flow in flow_snapshot.enabled if not flow.planning_skill)
         if interactive and automation is None:
             flows += planning_briefs(
                 flow_snapshot,

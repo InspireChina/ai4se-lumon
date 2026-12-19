@@ -9,7 +9,7 @@ import tomllib
 from pathlib import Path
 
 from lumon.errors import PreflightError
-from lumon.flows.model import FlowCatalogSnapshot, FlowDefinition, FlowDiagnostic
+from lumon.flows.model import PLANNING_SKILLS, FlowCatalogSnapshot, FlowDefinition, FlowDiagnostic
 
 _FLOW_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _FLOW_SUFFIX = ".md"
@@ -18,6 +18,10 @@ _FLOW_DELIMITER = "---"
 
 class FlowValidationError(PreflightError):
     """Raised when a flow file or flow mutation is invalid."""
+
+
+class FlowAlreadyExistsError(FlowValidationError):
+    """Another workflow owns the requested file."""
 
 
 def validate_flow_id(flow_id: str) -> None:
@@ -149,9 +153,7 @@ class FlowCatalog:
         definition = _parse_flow(content, None)
         self._ensure_directory()
         path = self._path_for_id(definition.flow_id)
-        if path.exists() or path.is_symlink():
-            raise FlowValidationError(f"Flow already exists: {definition.flow_id}")
-        _atomic_write(path, definition.content.encode("utf-8"))
+        _atomic_write(path, definition.content.encode("utf-8"), create=True)
         return self._read(path)
 
     def save(self, content: str, *, expected_id: str | None = None) -> FlowDefinition:
@@ -304,6 +306,11 @@ def _parse_flow(content: str, path: Path | None) -> FlowDefinition:
         raise FlowValidationError("Flow id must use lowercase letters, numbers, '.', '_' or '-'.")
     name = _required_text(payload.get("name"), "name")
     brief = _required_text(payload.get("brief"), "brief")
+    planning_skill = payload.get("planning_skill")
+    if planning_skill is not None and (
+        not isinstance(planning_skill, str) or planning_skill not in PLANNING_SKILLS
+    ):
+        raise FlowValidationError("Unknown planning Skill.")
     enabled = payload.get("enabled", True)
     if not isinstance(enabled, bool):
         raise FlowValidationError("Flow enabled must be boolean.")
@@ -319,6 +326,7 @@ def _parse_flow(content: str, path: Path | None) -> FlowDefinition:
         path=path,
         content=content,
         body=body,
+        planning_skill=planning_skill,
     )
 
 
@@ -338,7 +346,7 @@ def _duplicate_ids(definitions: list[FlowDefinition]) -> set[str]:
     return {flow_id for flow_id, count in counts.items() if count > 1}
 
 
-def _atomic_write(path: Path, content: bytes) -> None:
+def _atomic_write(path: Path, content: bytes, *, create: bool = False) -> None:
     temporary: Path | None = None
     try:
         descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
@@ -347,6 +355,12 @@ def _atomic_write(path: Path, content: bytes) -> None:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
+        if create:
+            try:
+                os.link(temporary, path)
+            except FileExistsError as exc:
+                raise FlowAlreadyExistsError(f"Flow already exists: {path.stem}") from exc
+            return
         os.replace(temporary, path)
         temporary = None
     except OSError as exc:

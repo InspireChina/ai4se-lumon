@@ -438,7 +438,7 @@ it("keeps the workflow in place when a run finishes and opens the latest report"
   const history = vi.spyOn(dashboardApi, "autoTestHistory");
   const idle = { active_run: null, attempts: [], poll: null, starting: false };
   history.mockResolvedValueOnce({ ...idle, active_run: run, runs: [run] })
-    .mockResolvedValue({ ...idle, runs: [done] });
+    .mockResolvedValue({ ...idle, runs: [done], poll: { status: "idle", detail: "", checked_at: "2026-01-01T00:05:00Z" } });
   const report = vi.spyOn(dashboardApi, "autoTestRun").mockResolvedValue({
     ...done, model_name: "", pilot: false, revisions: [], criteria: [], builds: {}, gaps: [], cases: [],
   });
@@ -454,6 +454,7 @@ it("keeps the workflow in place when a run finishes and opens the latest report"
     expect(flow.querySelector('[aria-current="step"]')).toBeNull();
     expect(flow.querySelector(".panel-heading button")).toBeNull();
     expect(flow.querySelector(".status-pill")?.textContent).toBe("Completed");
+    expect(mount.textContent).not.toContain(messages.en.idle);
     expect(flow.textContent).toContain("1m 0s");
     expect(report).not.toHaveBeenCalled();
     history.mockResolvedValue({ ...idle, runs: [{ ...done, counts: { failed: 1 } }] });

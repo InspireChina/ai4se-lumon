@@ -21,7 +21,6 @@ import type {
   FlowDocument,
   FlowRun,
   FlowSummary,
-  PlanningWorkflow,
   JiraColumn,
   JiraSettings,
   JqlPreviewResult,
@@ -297,9 +296,6 @@ export const dashboardApi = {
     return request<WorkspaceSettings>(`/api/workspaces/${workspaceId}/settings`);
   },
 
-  listPlanningWorkflows(workspaceId: string): Promise<PlanningWorkflow[]> {
-    return request(`/api/workspaces/${workspaceId}/planning-workflows`, { cache: "no-store" });
-  },
   listFlows(workspaceId: string): Promise<FlowSummary[]> {
     return request<FlowSummary[]>(`/api/workspaces/${workspaceId}/flows`);
   },

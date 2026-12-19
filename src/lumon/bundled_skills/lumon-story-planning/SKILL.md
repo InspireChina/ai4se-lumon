@@ -19,7 +19,7 @@ description: 用于故事规划：把业务请求或已有上下文整理成清�
 仅在用户提供 JIRA Key/URL、`AGENTS.md` 明确要求使用 JIRA/TWG，或 Workspace
 已有明确的 JIRA/TWG 配置时进入此模式。
 0. 如果未安装 TWG CLI 可进行安装并引导授权登入
-1. 使用 TWG CLI 读取完整的 JIRA 上下文：
+1. 已有工作项时，使用 TWG CLI 读取完整的 JIRA 上下文。新建 Story 无需已有 Key。
 
    ```text
    twg jira workitem get <JIRA-KEY> --full -o json
@@ -100,9 +100,28 @@ description: 用于故事规划：把业务请求或已有上下文整理成清�
 
 ## JIRA 写入规则
 
-在 JIRA 模式下，规划阶段只读取 JIRA 并在当前会话中形成草稿。只有用户明确
-确认后，才可以通过 TWG CLI 写入或更新 JIRA；写入前必须重新读取当前工作项，
-确认没有新的人工修改。不得在本地创建一个与 JIRA 自动同步的 Story 镜像。
+规划阶段只读 JIRA。仅在用户明确批准最新草稿和写入目标后，才可通过 TWG 写入。
+修改草稿后需重新确认。无人值守运行只返回草稿。不得创建自动同步的本地镜像。
+
+### 新建 Story
+
+1. 核对站点和项目。用 `twg jira board query` 查询该项目的 Scrum 看板。
+   如已指定目标看板，先验证它属于该项目。用 `twg jira board sprints query`
+   按看板查询 `--state active`，读取全部分页，按 Sprint ID 去重。
+2. 草稿中列出目标项目、看板和当前活跃 Sprint 的名称与 ID。多个候选时请用户选择。
+   没有活跃 Sprint、查询不完整或权限不足时，保留草稿并说明原因，不建单。
+3. 获批后先查重，再核对所选 Sprint 仍在目标看板且状态为 active。目标变更时重新确认。
+   用 `twg jira workitem field create-metadata` 查询该项目 Story 类型可写的 Sprint 字段。
+   不猜测字段编号。字段不可写或不明确时停止，不得退回 Backlog。
+4. 用 `twg jira workitem create` 创建 Story，在同一次请求中通过 `--fields-json`
+   把该字段设为已确认的数字 Sprint ID。
+5. 回读新建的 Story，核对项目、类型、Sprint ID 和 active 状态。返回 Key、链接和
+   Sprint 名称。结果不明时报告已知的 Key 和未核实项，先查证，不重复创建。
+
+### 更新已有 Story
+
+写入前重新读取工作项。如有新的人工修改，先让用户重新确认。保留原 Sprint，
+只更新已批准的内容，写入后回读核对。
 
 ## 约束
 

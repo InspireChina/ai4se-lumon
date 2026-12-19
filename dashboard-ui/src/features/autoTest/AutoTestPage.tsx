@@ -234,7 +234,6 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
           <CircleAlert size={17} aria-hidden="true" />
           <span>{setupHint || copy.checkFailed}</span>
         </div>}
-      {idle && runs.length > 0 && <p className="auto-test-idle" role="status">{copy.idle}</p>}
       {resetKey && !busy && !runs.some(run => run.issue_key === resetKey && run.jira_site === settings?.jira_site) &&
         <p className="auto-test-reset-done" role="status"><Check size={15} aria-hidden="true" />{copy.resetDone.replace("{key}", resetKey)}</p>}
       <RunProgress run={active ?? runs[0]} pending={pending} copy={copy} date={date} now={now}

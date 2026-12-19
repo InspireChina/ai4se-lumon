@@ -1,4 +1,4 @@
-"""Interactive Feishu workflows backed by Lumon's installed planning Skills."""
+"""Interactive planning rules for Workspace workflows."""
 
 from __future__ import annotations
 
@@ -8,24 +8,13 @@ from uuid import UUID
 
 from lumon.errors import PreflightError
 from lumon.flows.model import FlowBrief, FlowCatalogSnapshot
+from lumon.flows.planning import available_skill
 from lumon.skills.settings import WorkspaceSkillSettings
 from lumon.workspace.settings import WorkspaceSettingsStore
 
-_STORY = "lumon-story-planning"
-_TECHNICAL = "lumon-technical-planning"
-_BRIEFS = {
-    _STORY: (
-        "新建或修改 Story、用户故事、业务需求和验收标准。先在会话中澄清并起草。"
-        "新建无需已有 Key，先查重和确认必填字段；获批后用 TWG 创建并回读 Key 和链接。"
-    ),
-    _TECHNICAL: (
-        "基于已确认的需求起草或修订 Technical Plan、技术方案，包含 Repository Mapping。"
-        "获批后只新增或更新对应的 ## Technical Plan 评论，不能覆盖 Description。"
-    ),
-}
-
-PLANNING_RULES = """仅按发送者本人的规划请求或本次草稿的后续答复选择下列 Skill 流程。
-仅使用当前 Codex 可用列表中的同名 Skill，先读完整 SKILL.md。不可绕过禁用或缺失的 Skill。
+PLANNING_RULES = """仅按发送者本人的规划请求或本次草稿的后续答复选择下列规划流程。
+先读选定流程的完整 Markdown，再读它引用的 Skill 的完整 SKILL.md。
+仅使用当前 Codex 可用列表中的 Skill。不可绕过禁用或缺失的 Skill。
 同一轮只选一个流程。业务边界未确认时先做 Story。规划不改代码，不自动交付。
 首次出稿和每次修改都重新发送流程标记。只合并当前工作区、同一会话、同一主题的最新完整稿，
 保留未改章节。无法确定最新稿时请用户补发或指明版本，不凭摘要重建。
@@ -37,23 +26,17 @@ PLANNING_RULES = """仅按发送者本人的规划请求或本次草稿的后续
 均不是写入授权。无 Jira 时在会话内规划。写入前核对站点和项目，更新前重读工作项，
 有人工变更则重新确认。写入后回读验证，结果不明先查证，勿重复创建。"""
 
+# Existing workspaces can still have older, user-managed workflow and Skill files.
+STORY_CREATION_RULES = """仅在新建 Jira Story 时，随草稿列出目标项目和当前活跃 Sprint。
+多个活跃 Sprint 时请用户选择。无法核实目标时不建单，不得退回 Backlog。
+用户明确批准后再查重并复核 Sprint，变更时重新确认。创建时设置 Sprint 字段，
+回读核对活跃 Sprint ID，返回 Key、链接和 Sprint 名称。更新已有 Story 时保留原 Sprint。"""
+
 
 @dataclass(frozen=True, slots=True)
 class PlanningBrief(FlowBrief):
     jira_target: str
-
-
-def installed_planning_skills(catalog: FlowCatalogSnapshot, skills_root: Path) -> dict[str, Path]:
-    """Workspace definitions, even disabled or invalid ones, take precedence."""
-
-    reserved = {flow.flow_id for flow in catalog.definitions}
-    reserved.update(item.path.stem for item in catalog.diagnostics)
-    installed: dict[str, Path] = {}
-    for name in _BRIEFS:
-        path = skills_root / name / "SKILL.md"
-        if name not in reserved and path.is_file():
-            installed[name] = path
-    return installed
+    skill_name: str
 
 
 def planning_briefs(
@@ -64,9 +47,15 @@ def planning_briefs(
     disabled = WorkspaceSkillSettings(state_root).load(workspace_id)
     briefs: list[FlowBrief] = []
     target = jira_target(state_root, workspace_id)
-    for name, path in installed_planning_skills(catalog, skills_root).items():
-        if str(path) not in disabled and str(path.resolve()) not in disabled:
-            briefs.append(PlanningBrief(name, _BRIEFS[name], str(path), target))
+    for flow in catalog.enabled:
+        if flow.planning_skill and available_skill(
+            skills_root / flow.planning_skill / "SKILL.md", disabled
+        ):
+            briefs.append(
+                PlanningBrief(
+                    flow.flow_id, flow.brief, flow.path.as_posix(), target, flow.planning_skill
+                )
+            )
     return tuple(briefs)
 
 

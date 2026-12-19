@@ -1,7 +1,6 @@
 import { LoaderCircle, Play, Save } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { usePlanningWorkflows } from "./PlanningWorkflows";
 import { dashboardApi } from "../../app/api";
 import { useI18n } from "../../shared/i18n";
 import type { FlowDocument, FlowRun, FlowSummary } from "../../shared/types";
@@ -65,7 +64,6 @@ const getFlowId = (flow: FlowSummary) => flow.flow_id;
 
 export function FlowsPage(props: FlowsPageProps): React.JSX.Element {
   const { t } = useI18n();
-  const planning = usePlanningWorkflows(props.workspaceId, props.onNotice, props.onError);
   const labels: MarkdownDocumentLabels = {
     title: t("flows.title"),
     subtitle: t("flows.subtitle"),
@@ -107,7 +105,6 @@ export function FlowsPage(props: FlowsPageProps): React.JSX.Element {
       labels={labels}
       starterContent={starterContent}
       api={flowApi}
-      builtIns={planning}
       getId={getFlowId}
       details={{
         label: t("resources.schedule"),
@@ -117,7 +114,6 @@ export function FlowsPage(props: FlowsPageProps): React.JSX.Element {
             workspaceId={props.workspaceId}
             flow={document}
             onDirtyChange={markDirty}
-            onScheduleSaved={planning.scheduleSaved}
             onNotice={props.onNotice}
             onError={props.onError}
             executionBlocked={executionBlocked}
@@ -133,7 +129,6 @@ export function FlowsPage(props: FlowsPageProps): React.JSX.Element {
 interface FlowSchedulePanelProps {
   workspaceId: string;
   flow: FlowDocument;
-  onScheduleSaved: (saved: FlowDocument) => void;
   onDirtyChange: (dirty: boolean) => void;
   onNotice: (message: string) => void;
   onError: (message: string) => void;
@@ -145,7 +140,6 @@ interface FlowSchedulePanelProps {
 function FlowSchedulePanel({
   workspaceId,
   flow: selectedFlow,
-  onScheduleSaved,
   onDirtyChange,
   onNotice,
   onError,
@@ -218,7 +212,6 @@ function FlowSchedulePanel({
       setSavedEnabled(saved.schedule_enabled);
       setScheduleExpression(saved.schedule_expression);
       setSavedExpression(saved.schedule_expression);
-      onScheduleSaved(saved);
       onDirtyChange(false);
       onNotice(t("flows.scheduleSaved"));
     } catch (reason) {

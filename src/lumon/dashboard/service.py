@@ -21,7 +21,6 @@ from lumon.agents.agent.config import (
     ObservabilityConfig,
 )
 from lumon.agents.agent.daemon import live_pid
-from lumon.agents.agent.planning import installed_planning_skills
 from lumon.agents.agent.runner import agent_codex_environment
 from lumon.auto_test.jira_columns import jira_columns
 from lumon.capabilities.catalog import CapabilityCatalog, CapabilityValidationError
@@ -57,8 +56,9 @@ from lumon.errors import (
     WorkspaceNotFoundError,
 )
 from lumon.flows.catalog import FlowCatalog, FlowValidationError
+from lumon.flows.defaults import ensure_planning_workflows
 from lumon.flows.model import FlowDefinition
-from lumon.flows.planning import PLANNING_NAMES, planning_preview, resolve_workflow
+from lumon.flows.planning import available_skill, resolve_workflow
 from lumon.flows.scheduler import FlowScheduler, LaunchdFlowScheduler
 from lumon.flows.service import FlowService
 from lumon.flows.store import FlowRun
@@ -229,17 +229,6 @@ class WorkspaceSettingsView:
     auto_scan: AutoScanSettingsView
     jira: JiraSettings
     jira_configured: bool
-
-
-@dataclass(frozen=True, slots=True)
-class PlanningWorkflow:
-    flow_id: str
-    skill_id: str
-    enabled: bool
-    codex_enabled: bool
-    content: str | None
-    schedule_enabled: bool
-    schedule_expression: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -807,42 +796,11 @@ class DashboardService:
         registration = self._require(workspace_id)
         return self.scan_service.artifact_path(registration.path, run_id, kind)
 
-    async def planning_workflows(self, workspace_id: UUID) -> tuple[PlanningWorkflow, ...]:
-        """Expose only the two installed Agent workflows and their actual Skill switches."""
-
-        workspace = self._require(workspace_id).path
-        root = self.initializer.skill_installer.skills_root
-        installed = installed_planning_skills(FlowCatalog(workspace).discover(), root)
-        if not installed:
-            return ()
-        inventory = await self.skills(workspace_id)
-        by_path = {skill.path: skill for skill in inventory.skills}
-        schedules = self.settings_store.load(workspace_id).flow_schedules
-        workflows: list[PlanningWorkflow] = []
-        for name, path in installed.items():
-            skill = by_path.get(str(path))
-            if not skill or skill.name != name:
-                continue
-            schedule = _flow_schedule(schedules, name)
-            if schedule is None or not schedule.skill_backed:
-                schedule = FlowScheduleSettings(name)
-            workflows.append(
-                PlanningWorkflow(
-                    name,
-                    skill.id,
-                    skill.enabled,
-                    skill.codex_enabled,
-                    planning_preview(path),
-                    schedule.enabled and skill.enabled,
-                    schedule.schedule_expression,
-                )
-            )
-        return tuple(workflows)
-
     def flows(self, workspace_id: UUID) -> tuple[FlowSummaryView, ...]:
         """List valid and invalid flow files for one Workspace."""
 
         registration = self._require(workspace_id)
+        ensure_planning_workflows(registration.path, workspace_id=workspace_id)
         catalog = FlowCatalog(registration.path)
         snapshot = catalog.discover()
         summaries = [_flow_summary(item) for item in snapshot.definitions]
@@ -911,7 +869,10 @@ class DashboardService:
                 _flow_schedule(settings.flow_schedules, flow_id) if previous is not None else None
             )
             if previous_schedule and previous_schedule.skill_backed:
-                previous_schedule = None
+                if previous and previous.planning_skill == flow_id:
+                    previous_schedule = replace(previous_schedule, skill_backed=False)
+                else:
+                    previous_schedule = None
             snapshot = self.settings_store.raw_snapshot(workspace_id)
             definition = catalog.save(content, expected_id=flow_id)
             destination_schedule = _flow_schedule(settings.flow_schedules, definition.flow_id)
@@ -925,7 +886,12 @@ class DashboardService:
                 next_schedule = replace(
                     previous_schedule,
                     flow_id=definition.flow_id,
-                    enabled=previous_schedule.enabled and definition.enabled,
+                    enabled=(
+                        previous_schedule.enabled
+                        and definition.enabled
+                        and previous is not None
+                        and previous.planning_skill == definition.planning_skill
+                    ),
                 )
                 schedules = (*schedules, next_schedule)
             updated_settings = replace(settings, flow_schedules=schedules)
@@ -980,22 +946,21 @@ class DashboardService:
         """Save and apply one Flow's machine-local schedule."""
 
         registration = self._require(workspace_id)
-        definition, skill_backed = await resolve_workflow(
-            registration.path,
-            workspace_id,
-            flow_id,
-            skills_root=self.initializer.skill_installer.skills_root,
-            state_root=self.registry.layout.root,
-            manager=self._skill_manager,
-        )
-        if enabled and not definition.enabled:
-            raise InvalidInputError("Enable the Flow before scheduling it.")
-        schedule = FlowScheduleSettings(
-            flow_id, enabled, schedule_expression, skill_backed=skill_backed
-        )
+        if enabled:
+            definition = await resolve_workflow(
+                registration.path,
+                workspace_id,
+                flow_id,
+                skills_root=self.initializer.skill_installer.skills_root,
+                state_root=self.registry.layout.root,
+                manager=self._skill_manager,
+            )
+            if not definition.enabled:
+                raise InvalidInputError("Enable the Flow before scheduling it.")
+        else:
+            definition = FlowCatalog(registration.path).read(flow_id)
+        schedule = FlowScheduleSettings(flow_id, enabled, schedule_expression)
         self._apply_flow_schedule(registration, schedule)
-        if skill_backed:
-            definition = replace(definition, path=Path(flow_id))
         return replace(
             _flow_document(definition),
             schedule_enabled=enabled,
@@ -1072,7 +1037,9 @@ class DashboardService:
             definition.flow_id,
         )
         document = _flow_document(definition)
-        if schedule is None or schedule.skill_backed:
+        if schedule is None or (
+            schedule.skill_backed and definition.planning_skill != definition.flow_id
+        ):
             return document
         return replace(
             document,
@@ -1183,31 +1150,40 @@ class DashboardService:
     async def skills(self, workspace_id: UUID) -> SkillInventory:
         return await self._skill_manager.inventory(self._require(workspace_id).path, workspace_id)
 
-    async def _active_skill_schedule(
+    async def _active_skill_schedules(
         self, workspace_id: UUID, skill_id: str
-    ) -> FlowScheduleSettings | None:
+    ) -> tuple[FlowScheduleSettings, ...]:
         schedules = self.settings_store.load(workspace_id).flow_schedules
-        active = {item.flow_id: item for item in schedules if item.enabled and item.skill_backed}
-        if not active:
-            return None
+        if not any(item.enabled for item in schedules):
+            return ()
         root = self.initializer.skill_installer.skills_root
+        catalog = FlowCatalog(self._require(workspace_id).path).discover()
+        dependencies = {flow.flow_id: flow.planning_skill for flow in catalog.definitions}
         inventory = await self.skills(workspace_id)
         for skill in inventory.skills:
             if skill.id == skill_id and skill.path == str(root / skill.name / "SKILL.md"):
-                return active.get(skill.name)
-        return None
+                return tuple(
+                    item
+                    for item in schedules
+                    if item.enabled
+                    and (item.flow_id if item.skill_backed else dependencies.get(item.flow_id))
+                    == skill.name
+                )
+        return ()
 
     async def set_skill_enabled(self, workspace_id: UUID, skill_id: str, enabled: bool) -> None:
         registration = self._require(workspace_id)
-        schedule = None if enabled else await self._active_skill_schedule(workspace_id, skill_id)
-        if schedule:
-            self._apply_flow_schedule(registration, replace(schedule, enabled=False))
+        paused: list[FlowScheduleSettings] = []
         try:
+            if not enabled:
+                for schedule in await self._active_skill_schedules(workspace_id, skill_id):
+                    self._apply_flow_schedule(registration, replace(schedule, enabled=False))
+                    paused.append(schedule)
             await self._skill_manager.set_enabled(
                 registration.path, workspace_id, skill_id, enabled
             )
         except LumonError:
-            if schedule:
+            for schedule in paused:
                 self._apply_flow_schedule(registration, schedule)
             raise
 
@@ -1592,32 +1568,31 @@ def _workflow_schedules(
         return ()
     schedules_by_id = {schedule.flow_id: schedule for schedule in schedules}
     summaries: list[WorkflowScheduleView] = []
+    if any(item.skill_backed for item in schedules):
+        ensure_planning_workflows(workspace, workspace_id=workspace_id)
     catalog = FlowCatalog(workspace).discover()
+    disabled: frozenset[str] = (
+        skills.load(workspace_id)
+        if any(flow.planning_skill for flow in catalog.definitions)
+        else frozenset()
+    )
     for definition in catalog.definitions:
         schedule = schedules_by_id.get(definition.flow_id)
-        if schedule is None or schedule.skill_backed:
+        if schedule is None or (
+            schedule.skill_backed and definition.planning_skill != definition.flow_id
+        ):
             continue
+        ready = not definition.planning_skill or available_skill(
+            skills_root / definition.planning_skill / "SKILL.md", disabled
+        )
         summaries.append(
             WorkflowScheduleView(
                 flow_id=definition.flow_id,
                 name=definition.name,
-                enabled=schedule.enabled and definition.enabled,
+                enabled=schedule.enabled and definition.enabled and ready,
                 schedule_expression=schedule.schedule_expression,
             )
         )
-    if any(item.skill_backed for item in schedules):
-        disabled = skills.load(workspace_id)
-        for name, path in installed_planning_skills(catalog, skills_root).items():
-            schedule = schedules_by_id.get(name)
-            if schedule and schedule.skill_backed:
-                summaries.append(
-                    WorkflowScheduleView(
-                        name,
-                        PLANNING_NAMES[name],
-                        schedule.enabled and str(path) not in disabled,
-                        schedule.schedule_expression,
-                    )
-                )
     return tuple(summaries)
 
 

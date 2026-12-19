@@ -1392,8 +1392,16 @@ def _validated_flow(flow_id: str | None, context: WorkspaceContext) -> FlowBrief
     if not isinstance(flow_id, str) or not flow_id.strip():
         return None
     normalized = flow_id.strip()
-    for brief in context.flow_briefs:
-        if isinstance(brief, PlanningBrief) and brief.flow_id == normalized:
-            return brief
-    available = FlowCatalog(context.path).discover().briefs
-    return next((brief for brief in available if brief.flow_id == normalized), None)
+    for flow in FlowCatalog(context.path).discover().enabled:
+        if flow.flow_id != normalized:
+            continue
+        if not flow.planning_skill:
+            return flow.flow_brief
+        for brief in context.flow_briefs:
+            if (
+                isinstance(brief, PlanningBrief)
+                and brief.flow_id == normalized
+                and brief.skill_name == flow.planning_skill
+            ):
+                return brief
+    return None
