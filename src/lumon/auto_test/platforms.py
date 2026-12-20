@@ -235,13 +235,15 @@ class PlatformLogin:
     accounts: tuple[tuple[str, SavedLoginProfile], ...] = field(repr=False)
     reference: str | None
 
-    def placeholders(self) -> dict[str, str]:
-        fields: dict[str, str] = {}
-        for reference, account in self.accounts:
-            fields["{{" + reference + ".username}}"] = account.username
-            if account.password:
-                fields["{{" + reference + ".password}}"] = account.password.get_secret_value()
-        return fields
+    def account_value(self, reference: str | None, *, password: bool) -> str:
+        account = dict(self.accounts).get(reference or "")
+        if account is None:
+            raise PreflightError("The selected QA account is unavailable for this environment.")
+        if not password:
+            return account.username
+        if account.password is None:
+            raise PreflightError("The selected QA account has no saved password.")
+        return account.password.get_secret_value()
 
     @property
     def has_password(self) -> bool:
@@ -267,7 +269,9 @@ def platform_login(
     if reference is None:
         return PlatformLogin(steps, credentials, (), None)
     accounts = tuple(
-        (key, account) for key, account in pool.items() if isinstance(account, SavedLoginProfile)
+        (key, account)
+        for key, account in pool.items()
+        if isinstance(account, SavedLoginProfile) and (platform != "android" or key == reference)
     )
     return PlatformLogin(steps, credentials, accounts, reference)
 

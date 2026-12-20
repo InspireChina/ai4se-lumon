@@ -7,7 +7,6 @@ from typing import Literal
 
 from pydantic import BaseModel, ValidationError
 
-from lumon.auto_test.diagnostics import RunLog
 from lumon.auto_test.ios_host import IosHost, simulator_host
 from lumon.auto_test.process import CommandFailed, CommandTimeout, command
 from lumon.errors import PreflightError
@@ -70,23 +69,3 @@ async def reconnect_screen(udid: str, expected: IosHost | None) -> None:
     if expected is not None and host != expected:
         raise PreflightError("The simulator host changed during this case.")
     await command(host.open_command(app, udid), label=f"Reconnect {host.names[0]}", timeout=10)
-
-
-async def restart_preview_device(udid: str, log: RunLog | None) -> None:
-    """Only before the first offline preview frame, with no recording or input in flight."""
-    state = await _device_state(udid)
-    if state == "Booted":
-        await command(
-            ("xcrun", "simctl", "shutdown", udid),
-            label="Stop the stalled preview simulator",
-            timeout=25,
-            log=log,
-        )
-    await command(
-        ("xcrun", "simctl", "bootstatus", udid, "-b"),
-        label="Boot the preview simulator once",
-        timeout=120,
-        log=log,
-    )
-    if await _device_state(udid) != "Booted":
-        raise PreflightError("The preview simulator did not finish booting.")

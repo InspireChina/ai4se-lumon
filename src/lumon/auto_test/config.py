@@ -46,7 +46,7 @@ class SettingsModel(BaseModel):
 
 
 class TargetSetup(SettingsModel):
-    """A trusted login or setup step performed before recording begins."""
+    """A configured setup instruction. Login values stay on the worker."""
 
     action: Literal["click", "fill", "wait"]
     selector: str = Field(min_length=1, max_length=500)
@@ -124,6 +124,8 @@ class IosTarget(BuildTarget):
 
 
 class QABackend(SettingsModel):
+    """Legacy profile data retained for round trips. Auto Test never requests these URLs."""
+
     repository: Identifier
     version_url: str
     environment: TestEnvironment | None = None

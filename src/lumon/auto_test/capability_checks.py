@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import AsyncGenerator, Collection
 from contextlib import asynccontextmanager
 
@@ -15,14 +14,10 @@ from lumon.auto_test.fixtures import CleanupError
 from lumon.auto_test.model import CapabilityCheckOutcome, Case, LookupData, Observation, Record
 from lumon.auto_test.planning import read_enabled_capability
 from lumon.auto_test.platforms import platform_account_pool, platform_profiles
+from lumon.auto_test.prompts import render_context, render_prompt
 from lumon.auto_test.runtime import TestRuntime
 from lumon.capabilities.catalog import CapabilityCatalog
 from lumon.errors import LumonError, PreflightError
-
-_VERIFY_RULES = """Check each expectation against the scoped QA record, read-only.
-For MCP give the server and observed value. For CLI read capability_context this turn,
-use the native shell and return null server with the exact short non-secret output line.
-Never echo an expected value. Mark unsupported results unverified."""
 
 
 class _CapabilityRequest(Record):
@@ -99,34 +94,18 @@ async def lookup_reference(
         if not capability.enabled:
             raise PreflightError("The QA Capability is disabled.")
         guidance = redact_diagnostic(capability.content, runtime.redactor)[:12000]
-    prompt = json.dumps(
-        {
-            "environment": environment,
-            "requirement": requirement,
-            "capability": guidance,
-            "accounts": _lookup_accounts(runtime, case, environment, selections),
-            "case": runtime.redactor(case.title),
-            "preconditions": redact_diagnostic(case.preconditions, runtime.redactor),
-        },
-        ensure_ascii=False,
+    prompt = render_context(
+        "data.lookup_context",
+        environment=environment,
+        requirement=requirement,
+        capability=guidance,
+        accounts=_lookup_accounts(runtime, case, environment, selections),
+        case=runtime.redactor(case.title),
+        preconditions=redact_diagnostic(case.preconditions, runtime.redactor),
     )
-    rules = """Query read-only in the selected QA scope. Check scoped records when authorized.
-Use the supplied usernames only as private query parameters, never as result IDs.
-Use only approved non-production data for this exact environment. If the route,
-account scope or environment mapping is ambiguous, return null without querying.
-Prefer existing eligible records. Never create records, change state or send messages.
-Do not search unrelated accounts. If this source cannot verify the requested state,
-return null promptly with a short reason. Do not retry a timed-out query.
-Verify role, eligibility, dates, state and history through business relationships.
-Respect project restrictions. Schema alone cannot prove access. Prove absence explicitly.
-Return a verified ID or null with a brief reason. Never guess or expose private fields."""
-    if option.server:
-        rules += "\nUse only the selected MCP server for this lookup."
-    else:
-        rules += (
-            "\nUse the enabled Capability CLI via native shell. "
-            "The successful query must print the ID alone on a line."
-        )
+    rules = render_prompt(
+        "data.lookup", route=render_prompt("data.mcp" if option.server else "data.cli")
+    )
     servers = (option.server,) if option.server else ()
     async with codex.session(allowed_mcp_servers=servers, workspace=workspace) as session:
         reply = await session.turn(
@@ -177,33 +156,26 @@ async def provision_record(
     guidance = read_enabled_capability(
         catalog, catalog.discover().enabled, capability_id, runtime.redactor
     )
-    if not guidance or not codex.story:
+    agent = codex.story
+    if not guidance or not agent:
         raise PreflightError("No enabled QA setup Capability for this Story.")
     accounts = _lookup_accounts(runtime, case, environment, selections)
-    context = json.dumps(
-        {
-            "environment": environment,
-            "targets": selections,
-            "tag": tag,
-            "capability": guidance,
-            "accounts": accounts,
-        },
-        ensure_ascii=False,
+    context = render_context(
+        "data.record_context",
+        environment=environment,
+        targets=selections,
+        tag=tag,
+        capability=guidance,
+        accounts=accounts,
     )
     cleanup = True
     try:
         async with codex.session(workspace=workspace) as session:
             reply = await session.turn(
-                context + "\nRequirement: " + requirement,
+                render_prompt("data.request", context=context, requirement=requirement),
                 None,
                 _ProvisionResult.model_json_schema(),
-                instructions="""Auto Test provision. Use this CLI without asking for confirmation
-only where its guide preauthorizes noninteractive setup and cleanup for this QA scope.
-Otherwise skip this route. Verify target, account, role, unique tag and cleanup method
-before creating one tagged record. No production, external sends or existing data edits.
-Read back by exact tag and account. Print one tab-separated query row with tag and
-nonsecret ID. Never echo or guess. If unavailable return null reference. Report
-write_attempted=true even if a write timed out or its outcome is unknown. Never replay.""",
+                instructions=render_prompt("data.provision"),
                 timeout=120,
             )
             receipt = _ProvisionResult.model_validate_json(reply)
@@ -219,19 +191,15 @@ write_attempted=true even if a write timed out or its outcome is unknown. Never 
         # A failed turn can still have committed a write. Reconcile by tag, never by guessed ID.
         if cleanup:
             try:
-                async with codex.session(workspace=workspace) as session:
-                    reply = await session.turn(
-                        context,
-                        None,
-                        _Cleanup.model_json_schema(),
-                        instructions="""Auto Test cleanup. Within the same preauthorized QA scope,
-proceed without asking for confirmation. Check exact tag, account and environment first.
-Remove only this attempt's verified record. Never guess, send externally or use production.
-If ownership is ambiguous, stop and return clean=false. Query the remaining count even
-when already absent. Print one tab-separated query row with tag and count. Never echo.
-Report clean only for confirmed zero remaining rows.""",
-                        timeout=90,
-                    )
+                with agent.cleanup_scope():
+                    async with codex.session(workspace=workspace) as session:
+                        reply = await session.turn(
+                            context,
+                            None,
+                            _Cleanup.model_json_schema(),
+                            instructions=render_prompt("data.cleanup"),
+                            timeout=90,
+                        )
                     verified = _Cleanup.model_validate_json(reply)
                     if not verified.clean or not session.commands.contains(f"{tag}\t0"):
                         raise PreflightError("QA cleanup not verified.")
@@ -286,19 +254,20 @@ async def _run_comparison(
         request = _CapabilityRequest.model_validate(arguments)
         content = read_enabled_capability(catalog, capabilities, request.capability_id, redact)
         if not content:
-            return {"type": "inputText", "text": "This Capability is unavailable or disabled."}
+            return {"type": "inputText", "text": render_prompt("tools.no_capability")}
         read_cli_guidance = True
         return {"type": "inputText", "text": content}
 
     tool = AutoTestTool(
         name="capability_context",
-        description="Read the Markdown for one enabled Workspace Capability by ID.",
+        description=render_prompt("tools.capability_context"),
         input_schema=_CapabilityRequest.model_json_schema(),
         handle=read_capability,
         max_calls=8,
     )
-    evidence = {
-        "qa_environments": [
+    prompt = render_context(
+        "data.verification_context",
+        qa_environments=[
             {
                 "platform": environment.platform,
                 "target": redact(environment.target) if environment.target is not None else None,
@@ -307,19 +276,19 @@ async def _run_comparison(
             }
             for environment in environments
         ],
-        "test_data": redact_diagnostic(case.test_data, redact),
-        "enabled_capabilities": [redact(item.capability_id) for item in capabilities],
-        "checks": [
+        test_data=redact_diagnostic(case.test_data, redact),
+        enabled_capabilities=[redact(item.capability_id) for item in capabilities],
+        checks=[
             {"number": number, "expected": redact_diagnostic(check, redact)}
             for number, check in enumerate(case.capability_checks, 1)
         ],
-    }
+    )
     async with codex.session(allowed_mcp_servers=available, workspace=workspace) as session:
         reply = await session.turn(
-            json.dumps(evidence, ensure_ascii=False),
+            prompt,
             tool,
             _CapabilityResults.model_json_schema(),
-            instructions=_VERIFY_RULES,
+            instructions=render_prompt("data.verify"),
             timeout=180,
         )
         servers = frozenset(session.successful_mcp_servers)

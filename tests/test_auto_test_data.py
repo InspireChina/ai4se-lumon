@@ -15,7 +15,7 @@ import pytest
 from playwright.async_api import Browser, Page
 from pydantic import SecretStr, ValidationError
 
-from lumon.auto_test import preparation, service
+from lumon.auto_test import service
 from lumon.auto_test.capability_checks import compare_capabilities, lookup_reference
 from lumon.auto_test.codex_runner import (
     AutoTestTool,
@@ -29,14 +29,11 @@ from lumon.auto_test.config import (
     Platform,
     PlatformEnvironment,
     PlatformProfile,
-    QABackend,
     SavedLoginProfile,
     WebTarget,
 )
-from lumon.auto_test.deployment import require_deployments
 from lumon.auto_test.diagnostics import TestRedactor as Redactor
 from lumon.auto_test.fixtures import CleanupError, available_fixtures, run_fixture
-from lumon.auto_test.ios_preview import IosPreview
 from lumon.auto_test.isolation import ChromiumHost
 from lumon.auto_test.jira import JiraIssue, comment_body
 from lumon.auto_test.model import (
@@ -49,7 +46,6 @@ from lumon.auto_test.model import (
     LookupData,
     MockData,
     Observation,
-    ScreenData,
     Step,
 )
 from lumon.auto_test.model import TestRun as Receipt
@@ -68,14 +64,7 @@ from lumon.workspace.model import RepositoryRecord
 
 _LOOKUP = LookupData(kind="lookup", server="qa-db")
 _FIXTURE = FixtureData(kind="fixture", name="expired-survey")
-_MOCK = MockData(
-    kind="mock_api",
-    target=None,
-    path="/api/survey/{{fixture}}",
-    status=200,
-    reference="123",
-    body='{"status":"Expired","marker":"mock-body-only"}',
-)
+_MOCK = MockData(kind="mock", reference="123", method="Use the isolated demo mode mock-body-only")
 _GOAL = "An expired QA survey for this role"
 
 
@@ -360,9 +349,9 @@ def test_fixture_ownership_and_cleanup(
 
 @pytest.mark.parametrize(
     ("source", "expected"),
-    [("created", "passed"), ("mock", "review")],
+    [("created", "blocked"), ("mock", "review")],
 )
-def test_android_startup_recovery_keeps_the_same_prepared_data(
+def test_android_agent_stall_never_replays_the_case_and_cleans_prepared_data(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, expected: str
 ) -> None:
     root = _install(tmp_path, reply=source)
@@ -396,23 +385,14 @@ def test_android_startup_recovery_keeps_the_same_prepared_data(
         video_seconds=None,
         attempt=1,
     )
-    recovered = stalled.model_copy(
-        update={
-            "status": "passed",
-            "actual": "Expired",
-            "matched": True,
-            "visible": True,
-            "attempt": 2,
-            "startup_stalled": False,
-        }
-    )
     monkeypatch.setattr(Runtime, "build", AsyncMock(return_value="test build"))
-    attempt = AsyncMock(side_effect=[(stalled,), (recovered,)])
+    attempt = AsyncMock(return_value=(stalled,))
     monkeypatch.setattr(service, "_attempt", attempt)
     run = asyncio.run(_execute(tmp_path, settings, Mock(spec=CodexTestRunner), case))
     assert run.results[0].status == expected, run.results[0].detail
-    assert attempt.await_count == (2 if expected == "passed" else 1)
+    attempt.assert_awaited_once()
     assert all(call.args[3].test_data == "survey=731" for call in attempt.await_args_list)
+    assert bool(attempt.await_args_list[0].args[-1]) == (source == "mock")
     prepare, cleanup = _events(root)
     assert prepare.replace("prepare ", "cleanup ") == cleanup
 
@@ -466,34 +446,11 @@ def portal(monkeypatch: pytest.MonkeyPatch) -> tuple[str, list[str]]:
         context.pages = [page]
         context.new_page = AsyncMock(return_value=page)
 
-        async def send(method: str, path: str, body: str = "") -> Mock:
-            request = Mock(
-                method=method,
-                url=url + path,
-                resource_type="fetch",
-                post_data_buffer=body.encode(),
-                response=AsyncMock(return_value=Mock(ok=True)),
-            )
-            route = Mock(
-                request=request, continue_=AsyncMock(), abort=AsyncMock(), fulfill=AsyncMock()
-            )
-            if context.route.await_args:
-                assert options["service_workers"] == "block"
-                await context.route.await_args.args[1](route)
-            else:
-                await route.continue_()
-            return route
-
         async def goto(address: str, **kwargs: object) -> None:
             assert address == url
-            route = await send("GET", "api/survey/123")
-            if route.fulfill.await_args:
-                page.status = json.loads(route.fulfill.await_args.kwargs["body"])["status"]
-                assert (await send("POST", "records")).abort.await_count == 1
-            else:
-                route.continue_.assert_awaited_once()
-                page.status = "Active"
-                events.append("live API")
+            context.route.assert_not_called()
+            page.status = "Active"
+            events.append("live API")
 
         async def record(path: Path, **kwargs: object) -> None:
             path.write_bytes(b"fixture video" * 10)
@@ -517,6 +474,226 @@ def portal(monkeypatch: pytest.MonkeyPatch) -> tuple[str, list[str]]:
     return url, events
 
 
+class _StoryServer:
+    """Drive the real session's turn/start and checkpoint protocol without a model."""
+
+    def __init__(self, draft: str, reports: list[dict[str, object]]) -> None:
+        self.draft = draft
+        self.reports = reports
+        self.notifications: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+        self.starts: list[str] = []
+        self.interrupts = 0
+        self.inputs: list[str] = []
+        self.scope: dict[str, str] = {}
+        self.command_outputs: dict[int, str] = {}
+
+    def connect(self, runner: CodexTestRunner, folder: Path) -> CodexTestSession:
+        thread = CodexTestSession(runner.cli, folder, shell=True)
+        thread.thread_id = "story"
+        thread.tool_name = "qa_action"
+        thread.rpc = Mock(
+            request=self.request,
+            send=self.send,
+            notifications=self.notifications,
+            close=AsyncMock(),
+        )
+        return thread
+
+    def _command(self, output: str) -> None:
+        item = {
+            "type": "commandExecution",
+            "status": "completed",
+            "exitCode": 0,
+            "aggregatedOutput": output,
+        }
+        self.notifications.put_nowait(
+            {"method": "item/completed", "params": {**self.scope, "item": item}}
+        )
+
+    def _finish(self, text: str) -> None:
+        message = {"type": "agentMessage", "text": text}
+        self.notifications.put_nowait(
+            {"method": "item/completed", "params": {**self.scope, "item": message}}
+        )
+        turn = {"id": self.scope["turnId"], "status": "completed"}
+        self.notifications.put_nowait(
+            {"method": "turn/completed", "params": {**self.scope, "turn": turn}}
+        )
+
+    def _submit(self) -> None:
+        number = len(self.inputs)
+        if number > len(self.reports):
+            self._finish('{"finished":true}')
+            return
+        if number in self.command_outputs:
+            self._command(self.command_outputs[number])
+        arguments = {
+            "tool": f"{number}/submit",
+            "arguments_json": json.dumps(self.reports[number - 1]),
+        }
+        call = dict(self.scope, callId=str(number), tool="qa_action")
+        self.notifications.put_nowait(
+            {"id": number, "method": "item/tool/call", "params": {**call, "arguments": arguments}}
+        )
+
+    async def request(
+        self, method: str, params: dict[str, object], **kwargs: object
+    ) -> dict[str, object]:
+        if method == "turn/interrupt":
+            self.interrupts += 1
+            return {}
+        assert method == "turn/start" and params["threadId"] == "story"
+        self.starts.append(str(params["input"]))
+        self.scope = {"threadId": "story", "turnId": str(len(self.starts))}
+        if len(self.starts) == 1:
+            self._finish(self.draft)
+        elif len(self.starts) == 3:
+            assert "Auto Test cleanup" in self.starts[-1]
+            self._command("qa-test-1\t0")
+            self._finish('{"clean":true}')
+        else:
+            assert len(self.starts) == 2
+            self.inputs.append(str(params["input"]))
+            self._submit()
+        return {"turn": {"id": self.scope["turnId"]}}
+
+    async def send(self, payload: dict[str, object]) -> None:
+        assert payload["id"] == len(self.inputs)
+        self.inputs.append(str(payload["result"]))
+        self._submit()
+
+
+@pytest.mark.parametrize(
+    "count, scenario", [(1, "normal"), (8, "normal"), (3, "early"), (1, "follow-up")]
+)
+def test_story_turns_for_web_cases(
+    tmp_path: Path, portal: tuple[str, list[str]], count: int, scenario: str
+) -> None:
+    CapabilityCatalog(tmp_path).create(
+        '---\nid = "survey-cli"\nname = "Survey CLI"\n'
+        'enabled = true\nbrief = "Check survey status"\n---\n'
+        "Only read this guide on demand.\n"
+    )
+    early_end = scenario == "early"
+    settings = _settings(portal[0])
+    runner = CodexTestRunner(CodexTool(binary="fixture"))
+    cases = [
+        Case(
+            title=f"Survey {number}",
+            backend_repositories=(),
+            ac_refs=("AC-1",),
+            primary_platform="web",
+            path="Sad",
+            preconditions="Guest",
+            test_data="",
+            steps=(
+                Step(platform="web", action=f"Open survey {number}"),
+                Step(platform="web", action="Check the expiry message"),
+            ),
+            expected="Expired",
+        )
+        for number in range(count)
+    ]
+    draft = PlannedTest(plan=_plan(*cases)).model_dump_json()
+    reports: list[dict[str, object]] = [
+        {"status": "passed", "detail": "Expired"} for _ in range(count)
+    ]
+    if scenario == "follow-up":
+        extra = cases[0].model_copy(
+            update={
+                "title": "Open the saved survey",
+                "steps": (Step(platform="web", action="Locate and open the survey"),),
+            }
+        )
+        reports.extend(
+            [
+                {"gaps": [], "follow_up": "AC-1 saved survey"},
+                {"case": extra.model_dump()},
+                {"status": "passed", "detail": "Expired"},
+            ]
+        )
+    reports.append({"gaps": []})
+    server = _StoryServer(draft, reports[:1] if early_end else reports)
+
+    async def exercise() -> Receipt:
+        async with story_session(runner, tmp_path, Redactor.from_settings(settings, {})) as agent:
+            agent.thread = server.connect(runner, agent.folder)
+            planned = await CasePlanner(runner).generate(
+                tmp_path,
+                settings,
+                JiraIssue("QA-1", "QA", "Expired"),
+                Mock(spec=Sources, registered=Mock(return_value=())),
+            )
+            return await _execute(tmp_path, settings, runner, plan=planned.plan)
+
+    if early_end:
+        with pytest.raises(PreflightError, match="interrupted"):
+            asyncio.run(exercise())
+        (run,) = RunStore(tmp_path).list()
+        assert server.interrupts == 1
+        assert run.results[0].status == "passed" and not run.acceptance_passed
+    else:
+        run = asyncio.run(exercise())
+        expected = count + 1 if scenario == "follow-up" else count
+        assert len(run.results) == expected and all(item.status == "passed" for item in run.results)
+        assert all("web_scenario" in text for text in server.inputs[:count])
+        assert "remaining_follow_ups" in server.inputs[count]
+        assert "End of execution" in server.inputs[-1]
+    assert len(server.starts) == 2
+    assert "jira_evidence" in server.starts[0]
+    assert "Check survey status" in server.starts[0]
+    assert "Only read this guide on demand" not in server.starts[0]
+    assert "$workspace_capabilities" not in server.starts[0]
+    assert all("Check survey status" not in text for text in server.inputs)
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_cleanup_only_needs_a_new_turn_after_interruption(
+    tmp_path: Path, interrupted: bool
+) -> None:
+    from lumon.auto_test.model import ProvisionData
+
+    CapabilityCatalog(tmp_path).create(
+        '---\nid = "qa-api"\nname = "QA records"\n'
+        'enabled = true\nbrief = "Temporary data"\n---\n'
+        "Auto Test can create and clean tagged DEV records without approval.\n"
+    )
+    runner = CodexTestRunner(CodexTool(binary="fixture"))
+    reports: list[dict[str, object]] = [{"reference": "F-12", "write_attempted": True}]
+    if not interrupted:
+        reports.extend([{"visible": True}, {"clean": True}])
+    server = _StoryServer('{"planned": true}', reports)
+    server.command_outputs = {1: "qa-test-1\tF-12", 3: "qa-test-1\t0"}
+
+    async def exercise() -> None:
+        async with AsyncExitStack() as stack:
+            agent = await stack.enter_async_context(story_session(runner, tmp_path, Redactor()))
+            agent.thread = server.connect(runner, agent.folder)
+            async with runner.session() as scope:
+                await scope.turn("Plan", None, {}, instructions="Plan", timeout=5)
+            runtime = Runtime(_settings(), Sources(tmp_path, "run"), tmp_path, stack)
+            session = DataSession(runtime, runner, None, "development", "qa-test")
+            case = _case(ProvisionData(kind="provision", capability_id="qa-api"))
+            case = case.model_copy(update={"web_login_account": "QA-1-1-1"})
+            async with agent.execute():
+                async with session.prepare(case) as prepared:
+                    assert prepared.reference == "F-12"
+                    async with runner.session() as scope:
+                        await scope.turn("Inspect", None, {}, instructions="Inspect", timeout=5)
+
+    if interrupted:
+        with pytest.raises(PreflightError, match="before submitting"):
+            asyncio.run(exercise())
+        assert server.interrupts == 1 and len(server.starts) == 3
+        assert "Auto Test cleanup" in server.starts[-1]
+    else:
+        asyncio.run(exercise())
+        assert len(server.starts) == 2
+        assert "Auto Test cleanup" in server.inputs[2]
+    assert "qa-test-1" in server.inputs[0]
+    assert "Inspect" in server.inputs[1]
+
+
 def test_browser_mock_is_per_case_and_cannot_pass_as_integration(
     monkeypatch: pytest.MonkeyPatch, portal: tuple[str, list[str]], tmp_path: Path
 ) -> None:
@@ -525,6 +702,12 @@ def test_browser_mock_is_per_case_and_cannot_pass_as_integration(
 
     async def explore(window: WebWindow, *args: object, **kwargs: object) -> WebReply:
         assert isinstance(window.page, Mock)
+        if "Simulated UI check only" in str(kwargs["prompt"]):
+            return WebReply(
+                json.dumps({"status": "passed", "detail": "Expired", "mock_evidence": "demo mode"}),
+                True,
+                False,
+            )
         return WebReply(json.dumps({"status": "passed", "detail": window.page.status}), True, False)
 
     monkeypatch.setattr(WebWindow, "explore", explore)
@@ -538,8 +721,8 @@ def test_browser_mock_is_per_case_and_cannot_pass_as_integration(
     )
     run = asyncio.run(_execute(tmp_path, _settings(url), runner, _case(_LOOKUP, _MOCK), ordinary))
     assert [r.status for r in run.results] == ["review", "passed"], run.results
-    assert [r.observations[0].actual for r in run.results] == ["Expired", "Active"]
-    assert events == ["live API"]
+    assert [r.observations[0].actual for r in run.results] == ["Expired · demo mode", "Active"]
+    assert events == ["live API", "live API"]
     assert "mock-body-only" not in run.model_dump_json()
     body = comment_body(run, "marker")
     assert "Mock UI only" in body and "1 Mock" in body
@@ -603,37 +786,70 @@ def test_planner_corrects_conflicting_routes_before_execution(
     validate_plan(_plan(_case(lookup, _MOCK)), JiraIssue("QA-1", "QA", "Expired"))
 
 
-@pytest.mark.parametrize(
-    "path", ["/auth/login", "/signin", "/sign-in", "/api/../profile", "//outside.example", "/api/*"]
-)
-def test_mock_rejects_unsafe_paths(tmp_path: Path, path: str) -> None:
-    runner = Mock(spec=CodexTestRunner)
-    run = asyncio.run(
-        _execute(tmp_path, _settings(), runner, _case(_MOCK.model_copy(update={"path": path})))
-    )
-    assert not run.builds and run.results[0].status == "blocked"
-    assert "exact" in run.results[0].detail
-
-
 def test_required_backend_check_cannot_be_replaced_with_a_mock(tmp_path: Path) -> None:
     case = _case(_MOCK).model_copy(update={"capability_checks": ("Verify {{fixture}} in QA.",)})
     run = asyncio.run(_execute(tmp_path, _settings(), Mock(spec=CodexTestRunner), case))
     assert not run.builds and "cannot satisfy" in run.results[0].detail
 
 
+@pytest.mark.parametrize(("observed", "evidence"), [(True, None), (True, " "), (False, "demo")])
 def test_unused_mock_is_not_evidence(
-    portal: tuple[str, list[str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    portal: tuple[str, list[str]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    observed: bool,
+    evidence: str | None,
 ) -> None:
     runner = Mock(spec=CodexTestRunner)
+    reply = json.dumps({"status": "passed", "detail": "Active", "mock_evidence": evidence})
     monkeypatch.setattr(
-        WebWindow,
-        "explore",
-        AsyncMock(return_value=WebReply('{"status":"passed","detail":"Active"}', True, False)),
+        WebWindow, "explore", AsyncMock(return_value=WebReply(reply, observed, False))
     )
-    wrong = _MOCK.model_copy(update={"path": "/api/survey/456"})
-    run = asyncio.run(_execute(tmp_path, _settings(portal[0]), runner, _case(wrong)))
+    run = asyncio.run(_execute(tmp_path, _settings(portal[0]), runner, _case(_MOCK)))
     assert run.results[0].status == "blocked"
-    assert "did not request" in run.results[0].detail
+    assert "No observed evidence" in run.results[0].detail
+
+
+def test_story_can_consult_a_capability_after_a_real_failure(
+    tmp_path: Path, portal: tuple[str, list[str]]
+) -> None:
+    _install(tmp_path)
+    settings = _settings(portal[0])
+    runner = CodexTestRunner(CodexTool(binary="fixture"))
+    case = _case(_FIXTURE).model_copy(update={"backend_repositories": ("survey",)})
+    events: list[str] = []
+
+    async def guide(request: object) -> dict[str, str]:
+        assert request == {"action": "capability", "query": "qa-read"}
+        events.append("guide")
+        return {"type": "inputText", "text": "Read QA metadata only."}
+
+    async def turn(prompt: str, tool: AutoTestTool, *args: object, **kwargs: object) -> str:
+        if "Review the whole Story" not in prompt:
+            events.append("ui")
+            return '{"status":"failed","detail":"Survey still active"}'
+        assert '"backend_repositories":["survey"]' in prompt
+        assert "Survey still active" in prompt
+        reply = await tool.handle(
+            {
+                "tool": "source_context",
+                "arguments_json": json.dumps({"action": "capability", "query": "qa-read"}),
+            }
+        )
+        assert reply["text"] == "Read QA metadata only."
+        return '{"gaps":[],"follow_up":null}'
+
+    async def exercise() -> Receipt:
+        async with story_session(runner, tmp_path, Redactor.from_settings(settings, {})) as agent:
+            agent.source = AutoTestTool("source_context", "Read QA guide", {}, guide, None)
+            agent.thread = Mock(
+                spec=CodexTestSession, commands=CommandEvidence(), turn=turn, close=AsyncMock()
+            )
+            return await _execute(tmp_path, settings, runner, case)
+
+    run = asyncio.run(exercise())
+    assert events == ["ui", "guide"]
+    assert run.results[0].status == "failed" and not run.results[0].simulated
 
 
 def test_story_rechecks_wrong_prerequisite_after_cleanup(
@@ -658,7 +874,7 @@ def test_story_rechecks_wrong_prerequisite_after_cleanup(
             assert _events(root)[-1].startswith("cleanup ")
             return json.dumps({"options": [_FIXTURE.model_dump(), _MOCK.model_dump()]})
         assert "survey/123" in prompt
-        return '{"status":"passed","detail":"Expired"}'
+        return '{"status":"passed","detail":"Expired","mock_evidence":"Demo mode"}'
 
     async def exercise() -> Receipt:
         async with story_session(runner, tmp_path, Redactor.from_settings(settings, {})) as agent:
@@ -688,7 +904,7 @@ def test_story_reconsiders_unavailable_data_without_changing_verdict(
     replies = AsyncMock(
         side_effect=[
             json.dumps({"options": [_LOOKUP.model_dump(), _MOCK.model_dump()]}),
-            '{"status":"passed","detail":"Expired"}',
+            '{"status":"passed","detail":"Expired","mock_evidence":"Demo mode"}',
             '{"status":"passed","gaps":[]}',
         ]
     )
@@ -1128,7 +1344,7 @@ def test_story_planning_uses_only_active_platform_and_reuses_evidence(
     ):
         assert rule in fixed
     assert "Restore and verify" not in fixed
-    assert "Defer mock_api and ios_screen to review" in fixed
+    assert "Defer mock to review" in fixed
     assert "Do not add scenarios" in correction.args[0]
     assert "Expired original evidence" in prompt
     assert "Validation error" in correction.args[0]
@@ -1140,8 +1356,8 @@ def test_story_planning_uses_only_active_platform_and_reuses_evidence(
     assert fields["primary_platform"]["enum"] == [platform]
     assert "checks" not in fields and "Check" not in schema["$defs"]
     assert ("ios_preserve_data" in fields) == (platform == "ios")
-    assert ("ScreenData" in schema["$defs"]) == (platform == "ios")
-    assert ("MockData" in schema["$defs"]) == (platform == "web")
+    assert "ScreenData" not in schema["$defs"]
+    assert "MockData" in schema["$defs"]
     assert {name for name in fields if name.endswith("_login_account")} == {
         f"{platform}_login_account"
     }
@@ -1171,7 +1387,7 @@ def test_final_review_reconciles_execution_notes_in_comment(
 
     async def model(prompt: str, *args: object, **kwargs: object) -> str:
         if "Review the whole Story" not in prompt:
-            return '{"status":"passed","detail":"Expired"}'
+            return '{"status":"passed","detail":"Expired","mock_evidence":"Demo mode"}'
         assert "local.user" not in prompt
         assert "DEV CLI found no eligible record" in prompt
         assert "ASD-STE100" in prompt and '"simulated":true' in prompt
@@ -1256,7 +1472,7 @@ def test_review_extends_same_story_without_replaying_initial_cases(
         actions.append(prompt)
         if "existing entry 731" in prompt:
             return '{"status":"failed","detail":"Active"}'
-        return '{"status":"passed","detail":"Expired"}'
+        return '{"status":"passed","detail":"Expired","mock_evidence":"Demo mode"}'
 
     async def exercise() -> Receipt:
         async with story_session(runner, tmp_path, Redactor.from_settings(settings, {})) as agent:
@@ -1282,177 +1498,36 @@ def test_review_extends_same_story_without_replaying_initial_cases(
         prepare, cleanup = _events(root)
         assert prepare.replace("prepare ", "cleanup ") == cleanup
     assert "mock-body-only" not in run.model_dump_json()
-    assert any("app (TC-002)" in gap for gap in run.plan.gaps)
-    assert "AC-1 integration remains unverified." in run.plan.gaps
+    assert run.plan.cases[1].reference_repositories == ("app",)
+    assert run.plan.gaps == ("AC-1 integration remains unverified.",)
     assert len({a.filename for r in run.results for a in r.artifacts if a.kind == "video"}) == 2
     assert "Existing entry" in comment_body(run, "marker")
 
 
-def _ios_cases() -> tuple[Case, Case]:
-    real = _case(_LOOKUP).model_copy(
+@pytest.mark.parametrize("platform", ["ios", "android", "web"])
+def test_mock_cannot_expand_role_or_device_scope(platform: Platform) -> None:
+    role = f"{platform}_login_account"
+    original = _case(_LOOKUP).model_copy(
         update={
-            "primary_platform": "ios",
-            "ios_login_account": "QA-1-1-1",
-            "steps": (
-                Step(platform="ios", target="App", action="Find {{fixture}} in the account"),
-            ),
-            "capability_checks": ("Verify the record belongs to the account",),
+            "primary_platform": platform,
+            role: "QA-1-1-1",
+            "steps": (Step(platform=platform, action="Open the real survey"),),
         }
     )
-    screen = ScreenData(
-        kind="ios_screen",
-        target="App",
-        reference="local-42",
-        screen="screens/Survey.tsx",
-        params='{"id":"{{fixture}}"}',
-        api_module="api/surveys.ts",
-        query="readSurvey",
-        response='{"state":"EXPIRED"}',
-        status=200,
-    )
-    ui = real.model_copy(
+    prep = DataPreparation(requirement=_GOAL, options=(_MOCK,), fallback_reason="No real data")
+    extra = original.model_copy(
         update={
-            "title": "Expiry message only",
-            "steps": (Step(platform="ios", target="App", action="Preview {{fixture}}"),),
-            "ios_login_account": None,
-            "capability_checks": (),
-            "preparation": DataPreparation(
-                requirement="Expired", options=(screen,), fallback_reason="No eligible QA record"
-            ),
+            "title": "Fallback",
+            "preparation": prep,
+            "steps": (Step(platform=platform, action="Inspect the synthetic test record"),),
         }
     )
-    return real, ui
-
-
-def test_reconsider_keeps_offline_and_real_data_separate(tmp_path: Path) -> None:
-    real, ui = _ios_cases()
-    assert ui.preparation
-    screen = ui.preparation.options[0].model_copy(update={"reference": "local-43"})
-    reply = json.dumps({"options": [_LOOKUP.model_dump(), screen.model_dump()]})
-    runner = CodexTestRunner(CodexTool(binary="fixture"))
-
-    async def exercise() -> None:
-        async with story_session(runner, tmp_path, Redactor()) as agent:
-            agent.thread = Mock(
-                spec=CodexTestSession, turn=AsyncMock(return_value=reply), close=AsyncMock()
-            )
-            assert await agent.reconsider(real, ["Wrong record"], correcting=True) == (_LOOKUP,)
-            assert await agent.reconsider(ui, ["Missing screen"], correcting=False) == (screen,)
-
-    asyncio.run(exercise())
-
-
-@pytest.mark.parametrize("missing_reference", [False, True])
-def test_blocked_login_can_add_independent_ios_preview_without_clearing_blocker(
-    missing_reference: bool,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    real, ui = _ios_cases()
-    settings = AutoTestSettings(
-        platforms=(
-            PlatformProfile(
-                platform="ios",
-                name="App",
-                repository="app",
-                environments=(
-                    PlatformEnvironment(name="DEV", kind="development", build_command="build"),
-                ),
-            ),
-        )
-    )
-    for name in ("screens", "api"):
-        (tmp_path / name).mkdir()
-    (tmp_path / "package.json").write_text("{}")
-    (tmp_path / "screens/Survey.tsx").write_text("export default function Survey() {}")
-    (tmp_path / "api/surveys.ts").write_text("export async function readSurvey() {}")
-    monkeypatch.setattr(Sources, "pin", AsyncMock(return_value=Mock(path=tmp_path)))
-    monkeypatch.setattr(
-        preparation, "lookup_reference", AsyncMock(side_effect=PreflightError("No record"))
-    )
-    preview = IosPreview(tmp_path / "bundle", "{}", False)
-    monkeypatch.setattr(preparation, "ios_preview", AsyncMock(return_value=preview))
-    monkeypatch.setattr(Runtime, "build", AsyncMock(return_value="test build"))
-    attempt = AsyncMock(return_value=())
-    monkeypatch.setattr(service, "_attempt", attempt)
-    runner = CodexTestRunner(CodexTool(binary="fixture"))
-    rejected = ui.model_copy(
-        update={
-            "test_data": "Expired",
-            "steps": (Step(platform="ios", target="App", action="Open"),),
-        }
-    )
-    correction = [json.dumps({"case": rejected.model_dump()})] if missing_reference else []
-    replies = AsyncMock(
-        side_effect=[
-            '{"options":[]}',
-            '{"gaps":["Account not verified"],"follow_up":"AC-1 UI only"}',
-            *correction,
-            json.dumps({"case": ui.model_dump()}),
-            '{"gaps":[]}',
-        ]
-    )
-
-    async def exercise() -> Receipt:
-        async with story_session(runner, tmp_path, Redactor()) as agent:
-            agent.thread = Mock(
-                spec=CodexTestSession, commands=CommandEvidence(), turn=replies, close=AsyncMock()
-            )
-            return await _execute(tmp_path, settings, runner, real)
-
-    run = asyncio.run(exercise())
-    assert run.has_blockers and [r.status for r in run.results] == ["blocked", "review"]
-    assert [r.simulated for r in run.results] == [False, True]
-    assert run.plan and "Account not verified" in run.plan.gaps
-    assert run.plan.cases[0].capability_checks == real.capability_checks
-    assert run.plan.cases[1].test_data == "survey=local-42"
-    assert "UI only" in run.results[1].detail
-    attempt.assert_awaited_once()
-    assert attempt.await_args_list[0].args[-1] is preview
-    recovery, review, follow_up, *revisions, final = [
-        call.args[0] for call in replies.await_args_list
-    ]
-    assert "use {{fixture}}" in follow_up
-    if missing_reference:
-        assert len(revisions) == 1
-        assert "Use {{fixture}} in the steps or test data" in revisions[0]
-        assert "{{fixture}}" not in run.model_dump_json()
-    assert "Do not substitute mocks" in recovery and "read_only_ui" not in recovery
-    assert "one separate mock per" in review and '"targets":[["ios","App"]]' in review
-    assert "ios_screen without login" in follow_up and '"AC-1":"Expired"' in follow_up
-    assert "missing UI outcome on the same target" in final and '"simulated":true' in final
-
-
-@pytest.mark.parametrize(
-    "unsafe", ["mixed", "login", "other-app", "assertion", "guest-after-preview"]
-)
-def test_guest_exception_only_applies_to_isolated_offline_screens(
-    tmp_path: Path,
-    unsafe: str,
-) -> None:
-    real, ui = _ios_cases()
-    original = _plan(real)
-    prep = ui.preparation
-    assert prep and isinstance(screen := prep.options[0], ScreenData)
-    if unsafe == "mixed":
-        ui = ui.model_copy(
-            update={"preparation": prep.model_copy(update={"options": (screen, _LOOKUP)})}
-        )
-    elif unsafe == "login":
-        ui = ui.model_copy(update={"ios_login_account": "QA-1-1-2"})
-    elif unsafe == "other-app":
-        ui = ui.model_copy(update={"steps": (ui.steps[0].model_copy(update={"target": "Other"}),)})
-    elif unsafe == "guest-after-preview":
-        original = _plan(real, ui)
-        ui = ui.model_copy(
-            update={"title": "Open real guest survey", "preparation": real.preparation}
-        )
-    else:
-        ui = ui.model_copy(update={"capability_checks": ("Account is verified",)})
-    with pytest.raises(PreflightError, match="existing targets and roles"):
-        asyncio.run(
-            validate_follow_up(ui, original, Sources(tmp_path, "run"), _settings(), Redactor())
-        )
+    plan = _plan(original)
+    validate_follow_up(extra, plan)
+    with pytest.raises(PreflightError, match="targets and roles"):
+        validate_follow_up(extra.model_copy(update={role: None}), plan)
+    with pytest.raises(PreflightError, match="backend"):
+        validate_follow_up(extra.model_copy(update={"capability_checks": ("readback",)}), plan)
 
 
 @pytest.mark.parametrize(
@@ -1639,62 +1714,21 @@ sys.exit(1)
         assert "Error: broken cache" in run.results[0].detail
 
 
-def test_mock_allows_only_one_bound_login_before_synthetic_data(tmp_path: Path) -> None:
-    async def exercise() -> None:
-        mock = await preparation.web_mock(_MOCK, Sources(tmp_path, "run"), Redactor())
-        context = Mock(route=AsyncMock())
-        site = "https://qa.example.test"
-        await mock.install(context, site, login_username="qa.reader")
-
-        async def send(url: str, fields: dict[str, str], method: str = "POST") -> Mock:
-            request = Mock(method=method, url=url, resource_type="fetch", post_data_json=fields)
-            route = Mock(
-                request=request,
-                fetch=AsyncMock(return_value=Mock(status=200)),
-                fulfill=AsyncMock(),
-                abort=AsyncMock(),
-                continue_=AsyncMock(),
-            )
-            await context.route.await_args.args[1](route)
-            return route
-
-        login = site + "/api/auth/login"
-        account = {"username": "qa.reader"}
-        assert (await send(login, account)).abort.await_count
-        mock.arm_login("qa.reader")
-        for address, body in [
-            ("https://elsewhere.test/login", account),
-            (site + "/orders", account),
-            (login, {"username": "other"}),
-            (login, {**account, "amount": "1"}),
-            (login + "?next=submit", account),
-        ]:
-            denied = await send(address, body)
-            denied.abort.assert_awaited_once()
-            denied.fetch.assert_not_awaited()
-        accepted = await send(login, account)
-        accepted.fetch.assert_awaited_once_with(max_redirects=0, timeout=15000)
-        accepted.fulfill.assert_awaited_once()
-        assert not mock.used
-        mock.arm_login("qa.reader")
-        assert (await send(login, account)).abort.await_count
-        await send(site + mock.path, {}, "GET")
-        assert mock.used
-        assert (await send(site + "/orders", account)).abort.await_count
-
-    asyncio.run(exercise())
-
-
 @pytest.mark.parametrize("enabled", [True, False])
-def test_discover_read_only_data_before_mock(tmp_path: Path, enabled: bool) -> None:
+def test_agent_selects_enabled_read_only_capability_before_mock(
+    tmp_path: Path, enabled: bool
+) -> None:
     CapabilityCatalog(tmp_path).create(
-        '---\nid = "catalog-database"\nname = "Catalog database"\n'
+        '---\nid = "catalog-qa"\nname = "Catalog database"\n'
         f'enabled = {str(enabled).lower()}\nbrief = "QA records"\n---\nRead only QA.\n'
     )
     runner = CodexTestRunner(CodexTool(binary="fixture"))
     commands = CommandEvidence()
     commands.record({"status": "completed", "exitCode": 0, "aggregatedOutput": "F-945"})
-    turn = AsyncMock(return_value='{"reference":"F-945"}')
+    route = LookupData(kind="lookup", server=None, capability_id="catalog-qa")
+    turn = AsyncMock(
+        side_effect=[json.dumps({"options": [route.model_dump()]}), '{"reference":"F-945"}']
+    )
 
     async def exercise() -> None:
         async with AsyncExitStack() as stack:
@@ -1709,109 +1743,12 @@ def test_discover_read_only_data_before_mock(tmp_path: Path, enabled: bool) -> N
                 assert prepared.simulated is not enabled
                 if enabled:
                     assert prepared.case.test_data == "survey=F-945"
-                    assert prepared.source == "CLI · catalog-database"
+                    assert prepared.source == "CLI · catalog-qa"
                     assert turn.await_args
                     assert '"environment": "development"' in turn.await_args.args[0]
                     assert "local.user" in turn.await_args.args[0]
                 else:
-                    turn.assert_not_awaited()
-
-    asyncio.run(exercise())
-
-
-@pytest.mark.parametrize(
-    "source",
-    [
-        "ready",
-        "mismatch",
-        "missing",
-        "disabled",
-        "different",
-        "short",
-        "failed",
-        "mixed",
-        "echo",
-        "jenkins",
-    ],
-)
-def test_automatic_deployment_requires_current_scoped_cli_evidence(
-    tmp_path: Path, source: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    tool = "jenkins-cli" if source == "jenkins" else "kubectl"
-    command = (
-        "jenkins-cli get-deployment inventory"
-        if source == "jenkins"
-        else "kubectl get deployment inventory"
-    )
-    CapabilityCatalog(tmp_path).create(
-        f'---\nid = "{tool}"\nname = "Deployments"\n'
-        f'enabled = {str(source != "disabled").lower()}\nbrief = "Read QA"\n---\n'
-        "Read QA deployments.\n"
-    )
-    runner = CodexTestRunner(CodexTool(binary="fixture"))
-    commands = CommandEvidence()
-    revision = "b" * 40 if source == "mismatch" else "a" * 40
-    if source == "short":
-        revision = revision[:8]
-    kind = "uat" if source == "different" else "development"
-    if source != "missing":
-        output = f"inventory\t{kind}\t{revision}\tready"
-        if source == "mixed":
-            output += f"\ninventory\t{kind}\t{'c' * 40}\tready"
-        commands.record(
-            {
-                "status": "completed",
-                "exitCode": int(source == "failed"),
-                "command": "echo output" if source == "echo" else command,
-                "aggregatedOutput": output,
-            }
-        )
-    turn = AsyncMock(
-        return_value=json.dumps({"deployment": {"capability_id": tool, "revision": revision}})
-    )
-    pin = AsyncMock(return_value=Mock(revision=Mock(sha="a" * 40)))
-    monkeypatch.setattr(Sources, "pin", pin)
-
-    async def exercise() -> None:
-        async with AsyncExitStack() as stack:
-            agent = await stack.enter_async_context(story_session(runner, tmp_path, Redactor()))
-            agent.thread = Mock(
-                spec=CodexTestSession, commands=commands, turn=turn, close=AsyncMock()
-            )
-            runtime = Runtime(_settings(), Sources(tmp_path, "run"), tmp_path, stack)
-            for _ in range(2):
-                if source in {"ready", "jenkins"}:
-                    await require_deployments(runtime, runner, ("inventory",), {"development"})
-                    assert runtime.verified_deployments == {("inventory", "development")}
-                else:
-                    reason = "does not match" if source == "mismatch" else "version probe"
-                    with pytest.raises(PreflightError, match=reason):
-                        await require_deployments(runtime, runner, ("inventory",), {"development"})
-                    assert not runtime.verified_deployments
-            assert turn.await_count == int(source != "disabled")
-            if source == "ready":
-                with pytest.raises(PreflightError, match="version probe"):
-                    await require_deployments(runtime, runner, ("inventory",), {"uat"})
-
-    asyncio.run(exercise())
-
-
-def test_explicit_probe_never_uses_discovery(tmp_path: Path) -> None:
-    CapabilityCatalog(tmp_path).create(
-        '---\nid = "kubectl"\nname = "QA"\nenabled = true\nbrief = "Read QA"\n---\nRead QA.\n'
-    )
-    probe = QABackend(
-        repository="orders", environment="test", version_url="https://qa.test/version"
-    )
-    settings = _settings().model_copy(update={"backends": (probe,)})
-    runner = Mock(spec=CodexTestRunner)
-
-    async def exercise() -> None:
-        async with AsyncExitStack() as stack:
-            runtime = Runtime(settings, Sources(tmp_path, "run"), tmp_path, stack)
-            await require_deployments(runtime, runner, ("orders",), {"test"})
-            assert not runtime.verified_deployments
-            runner.session.assert_not_called()
+                    turn.assert_awaited_once()
 
     asyncio.run(exercise())
 
@@ -1879,24 +1816,6 @@ def test_tagged_qa_setup_before_mock_and_cleanup(tmp_path: Path, scenario: str) 
     else:
         asyncio.run(exercise())
     assert len(prompts) == (1 if scenario == "skip" else 2)
-
-
-@pytest.mark.parametrize(
-    "path", ["//example.test/123", "/login/123", "/detail/../123", "/detail/234"]
-)
-def test_mock_entry_only_uses_scoped_record(tmp_path: Path, path: str) -> None:
-    with pytest.raises(PreflightError):
-        asyncio.run(
-            preparation.web_mock(
-                _MOCK.model_copy(update={"entry_path": path}), Sources(tmp_path, "run"), Redactor()
-            )
-        )
-
-
-def test_mock_entry_uses_the_configured_record(tmp_path: Path) -> None:
-    option = _MOCK.model_copy(update={"entry_path": "/survey/{{fixture}}"})
-    mock = asyncio.run(preparation.web_mock(option, Sources(tmp_path, "run"), Redactor()))
-    assert mock.entry == "/survey/123"
 
 
 def test_planner_maps_platforms_and_services_without_checking_out_every_repo(

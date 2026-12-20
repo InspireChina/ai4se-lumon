@@ -40,8 +40,13 @@ from typer.testing import CliRunner
 from lumon.agents.agent.config import AgentConfig, AgentConfigStore
 from lumon.auto_test import jira_media
 from lumon.auto_test import service as auto_test
-from lumon.auto_test.android import AndroidApp, AndroidDevice, AndroidSdk, find_apk, verify_apk
-from lumon.auto_test.android_screen import AndroidBuild, AndroidRecording, android_recording
+from lumon.auto_test.android import (
+    AndroidApp,
+    AndroidDevice,
+    AndroidSdk,
+    find_apk,
+    verify_apk,
+)
 from lumon.auto_test.capability_checks import compare_capabilities
 from lumon.auto_test.codex_runner import (
     COMPUTER_USE_SERVER,
@@ -62,12 +67,11 @@ from lumon.auto_test.config import (
     QABackend,
     SavedLoginProfile,
     TargetSetup,
-    TestEnvironment,
     WebTarget,
 )
 from lumon.auto_test.diagnostics import MAX_LOG_BYTES, Redact, RunLog
 from lumon.auto_test.diagnostics import TestRedactor as Redactor
-from lumon.auto_test.drivers import SetupTarget, origin
+from lumon.auto_test.drivers import origin, setup_value
 from lumon.auto_test.ios_computer import IosComputerUse, IosScreen, prepare_ios_computer_use
 from lumon.auto_test.ios_host import IosHost, simulator_host
 from lumon.auto_test.isolation import ChromiumHost, local_chromium
@@ -92,6 +96,7 @@ from lumon.auto_test.model import (
 from lumon.auto_test.model import TestRun as RunReceipt
 from lumon.auto_test.planning import CasePlanner, PlannedTest, redact_plan, validate_plan
 from lumon.auto_test.platforms import (
+    PlatformLogin,
     ios_environment,
     ios_login_setup,
     planner_platform_context,
@@ -100,9 +105,10 @@ from lumon.auto_test.platforms import (
     web_login_setup,
 )
 from lumon.auto_test.preflight import inspect_preflight
-from lumon.auto_test.probes import backend_probes
 from lumon.auto_test.process import command, owned_process
 from lumon.auto_test.runtime import (
+    AndroidBuild,
+    AndroidSession,
     IosBuild,
     IosRecording,
     Recording,
@@ -318,14 +324,6 @@ def _window() -> WebWindow:
     page.context.pages = [page]
     page.screenshot = AsyncMock(return_value=_PNG)
     return WebWindow(page, _HOST, page.url, Redactor())
-
-
-class FixtureScreen(SetupTarget):
-    async def require_target(self) -> None:
-        pass
-
-    async def setup_step(self, step: object, value: str) -> None:
-        raise AssertionError((step, value))
 
 
 def _git(directory: Path, *arguments: str) -> str:
@@ -593,18 +591,19 @@ def test_agent_discovers_web_build_from_pinned_source_without_a_profile(
             assert len(step["params"]["input"]) == 1
             scope["turnId"] = "turn-2"
             reply(step, {"turn": {"id": scope["turnId"]}})
-            assert "only tools" in call("expired", {})["text"]
-            updated = call("observe", {"app": "org.chromium.Test"}, "computer-use/get_app_state")
+            assert "only tools" in call("expired", {}, "1/source_context")["text"]
+            updated = call("observe", {"app": "org.chromium.Test"}, "1/computer-use/get_app_state")
             assert updated["type"] == "inputImage"
             assert updated["imageUrl"].startswith("data:image/png;base64,")
-            finish('{"status":"passed","detail":"Saved"}')
-            review = read("turn/start")
-            assert review["params"]["threadId"] == scope["threadId"]
-            assert "TC-001" in review["params"]["input"][0]["text"]
-            scope["turnId"] = "turn-4"
-            reply(review, {"turn": {"id": scope["turnId"]}})
-            assert "only tools" in call("expired-screen", {}, "computer-use/get_app_state")["text"]
-            finish('{"gaps":["AC-1: extra coverage gap"]}')
+            review = call("record", {"status":"passed","detail":"Saved"}, "1/submit")
+            assert "TC-001" in review["text"] and "2/submit" in review["text"]
+            stale = call("expired-screen", {}, "1/computer-use/get_app_state")
+            assert "checkpoint 2" in stale["text"]
+            unavailable = call("no-screen", {}, "2/computer-use/get_app_state")
+            assert "only tools" in unavailable["text"]
+            done = call("review", {"gaps":["AC-1: extra coverage gap"]}, "2/submit")
+            assert "End of execution" in done["text"]
+            finish('{"finished":true}')
             """)
     )
     binary.chmod(0o700)
@@ -749,7 +748,9 @@ def _fixture_app(app: Path, *, platform: str = "iphonesimulator") -> None:
 @pytest.mark.parametrize(
     ("screenshot_ok", "ios_status"), [(True, "passed"), (False, "passed"), (True, "failed")]
 )
+@pytest.mark.parametrize("protected", [True, False])
 def test_web_and_ios_mesh_builds_and_records_the_selected_custom_app(
+    protected: bool,
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
     monkeypatch: pytest.MonkeyPatch,
     screenshot_ok: bool,
@@ -806,7 +807,10 @@ def test_web_and_ios_mesh_builds_and_records_the_selected_custom_app(
             environments=(
                 PlatformEnvironment(name="Default", kind="test", build_command="exit 1"),
                 PlatformEnvironment(
-                    name="UAT", kind="uat", build_command=build_command, setup=setup
+                    name="UAT",
+                    kind="uat",
+                    build_command=build_command,
+                    setup=setup if protected else setup[1:],
                 ),
             ),
         ),
@@ -938,7 +942,13 @@ def test_web_and_ios_mesh_builds_and_records_the_selected_custom_app(
                 scope.recovery.needs_screen = False
                 events.append("Web step")
                 return _PASS
-            assert workspace == root and tool and tool.name == "ios_device"
+            assert workspace == root and tool
+            assert tool.name == ("fill_ios_login" if protected else "ios_device")
+            assert "LUMON_QA_MOBILE_USER" not in prompt
+            if protected:
+                await tool.handle({"field": "setup", "step": 1})
+                screen.fill_focused_login.assert_awaited_once_with(secret)
+                scope.recovery.needs_screen = False
             assert secret not in prompt
             assert "only the current step" not in str(options["instructions"])
             context = json.loads(prompt)
@@ -964,11 +974,7 @@ def test_web_and_ios_mesh_builds_and_records_the_selected_custom_app(
     monkeypatch.setattr("lumon.auto_test.runtime.owned_process", video)
     monkeypatch.setattr("lumon.auto_test.runtime._web_recording", web_video)
 
-    def prepare_login(*args: object, **kwargs: object) -> None:
-        events.append("iOS setup")
-
     screen = Mock(spec=IosScreen)
-    screen.setup = AsyncMock(side_effect=prepare_login)
     monkeypatch.setattr(IosRecording, "scoped_screen", AsyncMock(return_value=screen))
     monkeypatch.setattr(CodexTestRunner, "session", session)
 
@@ -990,12 +996,13 @@ def test_web_and_ios_mesh_builds_and_records_the_selected_custom_app(
     ios_execution = [
         "launch",
         "open",
-        "iOS setup",
         "record iOS",
         "Explore iOS",
         "io",
         "finish iOS video",
     ]
+    if protected:
+        ios_execution = ["launch", "open", "Explore iOS"]
     expected_events = [
         "create",
         "bootstatus",
@@ -1008,9 +1015,12 @@ def test_web_and_ios_mesh_builds_and_records_the_selected_custom_app(
     assert events == [*expected_events, "shutdown", "delete"]
     artifacts = {(item.target, item.kind): item for item in result.artifacts}
     assert artifacts[admin, "video"].filename.endswith(".webm")
-    assert artifacts[mobile, "video"].filename.endswith(".mp4")
-    assert ((mobile, "screenshot") in artifacts) == screenshot_ok
-    assert len(result.artifacts) == (3 + screenshot_ok) * attempts
+    if protected:
+        assert all(file.target != mobile for file in result.artifacts)
+    else:
+        assert artifacts[mobile, "video"].filename.endswith(".mp4")
+        assert ((mobile, "screenshot") in artifacts) == screenshot_ok
+        assert len(result.artifacts) == (3 + screenshot_ok) * attempts
     for artifact in result.artifacts:
         _, path = store.artifact(run.run_id, artifact.filename)
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
@@ -1653,19 +1663,32 @@ def test_local_server_cannot_claim_an_unrelated_http_success(tmp_path: Path) -> 
     asyncio.run(run())
 
 
-def test_missing_required_probe_blocks_before_build_and_preserves_the_requirement(
-    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("status", ["passed", "failed"])
+def test_real_ui_verdict_without_deployment_reader(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
 ) -> None:
     registry, workspace_id, _, _, _ = workspace
     service = _service(registry, workspace_id, FakeJira())
-    builds = _fixture_builds(monkeypatch, _plan(_case("Specific revision", backends=("backend",))))
+    case = _case("Save draft", backends=("backend",)).model_copy(
+        update={"reference_repositories": ("app",)}
+    )
+    builds = _fixture_builds(monkeypatch, _plan(case))
+    monkeypatch.setattr(Runtime, "record", _record)
+    response = json.dumps({"status": status, "detail": "Saved" if status == "passed" else "Draft"})
+    explore = AsyncMock(return_value=WebReply(response, True, False))
+    monkeypatch.setattr(WebWindow, "explore", explore)
     receipt = asyncio.run(service.poll(workspace_id))
     assert receipt.run_id is not None
     run = service.store(workspace_id).load(receipt.run_id)
-    assert not builds and not run.builds
-    assert run.results[0].status == "blocked"
-    assert "Set a version probe for backend in development" in run.results[0].detail
+    assert builds and run.builds
+    assert run.results[0].status == status
+    assert not run.results[0].simulated
     assert run.plan and run.plan.cases[0].backend_repositories == ("backend",)
+    assert not run.plan.gaps
+    assert run.acceptance_passed == (status == "passed")
+    explore.assert_awaited_once()
 
 
 def test_local_auto_test_report_does_not_create_a_jira_link() -> None:
@@ -1683,44 +1706,7 @@ def test_local_auto_test_report_does_not_create_a_jira_link() -> None:
     assert "/browse/" not in text and "Excel" not in text
 
 
-def test_required_probes_cannot_borrow_another_environments_revision() -> None:
-    url = "https://dev.example.test/version"
-    backend = QABackend(repository="service", environment="development", version_url=url)
-    settings = AutoTestSettings(backends=(backend,))
-    assert backend_probes(settings, ("service",), {"development"}) == [("service", url)]
-    assert not backend_probes(settings, ("service",), {"uat"}, required=False)
-    scopes: tuple[set[TestEnvironment], ...] = ({"uat"}, {"development", "uat"})
-    for environments in scopes:
-        with pytest.raises(PreflightError, match="service in uat"):
-            backend_probes(settings, ("service",), environments)
-    conflict = AutoTestSettings(
-        backends=(backend,), qa_environments={"uat": ("https://dev.example.test",)}
-    )
-    with pytest.raises(PreflightError, match="Conflicting"):
-        backend_probes(conflict, ("service",), {"development"})
-    old = AutoTestSettings(backends=(QABackend(repository="service", version_url=url),))
-    assert backend_probes(old, ("service",), {"test"}) == [("service", url)]
-    with pytest.raises(PreflightError, match="Set a version probe"):
-        backend_probes(old, ("service",), {"test", "uat"})
-
-
-def test_backend_repositories_require_an_explicit_version_probe(tmp_path: Path) -> None:
-    settings = AutoTestSettings(
-        qa_environments={"uat": ("https://uat.example.test",)},
-    )
-
-    async def run() -> None:
-        sources = Sources(tmp_path, "missing-backend")
-        async with AsyncExitStack() as stack:
-            runtime = Runtime(settings, sources, tmp_path, stack)
-            with pytest.raises(PreflightError, match="Set a version probe"):
-                await runtime.verify_backends(("backend",))
-        assert not sources.revisions
-
-    asyncio.run(run())
-
-
-def test_mesh_dispatches_steps_and_checks_with_scoped_recordings_and_probes(
+def test_mesh_runs_real_ui_without_contacting_legacy_version_urls(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     registry, workspace_id, _, _, sha = workspace
@@ -1825,7 +1811,7 @@ def test_mesh_dispatches_steps_and_checks_with_scoped_recordings_and_probes(
         assert not follow_redirects and not trust_env
         return client_type(transport=httpx.MockTransport(probe), timeout=timeout)
 
-    monkeypatch.setattr("lumon.auto_test.runtime.httpx.AsyncClient", scoped_client)
+    monkeypatch.setattr(httpx, "AsyncClient", scoped_client)
     monkeypatch.setattr("lumon.auto_test.runtime._web_recording", record)
     monkeypatch.setattr(WebWindow, "explore", explore)
     poll = asyncio.run(service.poll(workspace_id))
@@ -1840,7 +1826,7 @@ def test_mesh_dispatches_steps_and_checks_with_scoped_recordings_and_probes(
         (user, "Open the article."),
         (admin, "Return to the list."),
     ]
-    assert not active and probes == [backend.version_url for backend in settings.backends]
+    assert not active and not probes
     artifacts = run.results[0].artifacts
     assert len({item.filename for item in artifacts}) == 4
     assert {(item.kind, item.target) for item in artifacts} == {
@@ -2211,7 +2197,6 @@ def test_business_gap_does_not_stop_a_supported_case_or_publish_a_question(
         *,
         instructions: str,
         timeout: float,
-        screenshot: bytes | None = None,
     ) -> str:
         if tool.name == "source_context":
             assert jira.status == "IN QA"
@@ -2284,7 +2269,6 @@ def test_planner_compares_jira_linked_source_against_the_pinned_revision(
         *,
         instructions: str,
         timeout: float,
-        screenshot: bytes | None = None,
     ) -> str:
         assert tool.name == "source_context" and '"compare"' in instructions
 
@@ -3089,7 +3073,7 @@ def test_poll_pins_latest_branch_and_tests_once_until_an_eligible_retest(
                 }
             ),
             _case("Visual outcome"),
-            _case("Needs a deployment probe", backends=("backend",)),
+            _case("Needs test data").model_copy(update={"test_data": "{{fixture}}"}),
         ),
     )
     monkeypatch.setattr(Runtime, "record", _record)
@@ -3110,7 +3094,8 @@ def test_poll_pins_latest_branch_and_tests_once_until_an_eligible_retest(
         result = service.store(workspace_id).load(first.run_id)
         assert result.revisions[0].sha == head
         assert result.revisions[0].branch == "main"
-        assert result.plan and "backend" in result.plan.gaps[-1]
+        assert result.plan and result.plan.cases[0].reference_repositories == ("backend",)
+        assert not result.plan.gaps
         assert (root / "repos" / "app" / "index.html").read_text() == "installed revision"
         assert builds == [("web", "latest registered branch")]
         assert [case.status for case in result.results] == ["passed", "failed", "review", "blocked"]
@@ -3400,9 +3385,7 @@ def test_dashboard_workflow_saves_a_sequence_and_uses_it_for_planning(
     assert "Editor comment" not in instructions
     assert "A database is optional" in instructions
     assert "portal" not in instructions.lower()
-    assert all(
-        method in instructions for method in ("lookup", "fixture", "Computer Use", "mock_api")
-    )
+    assert all(method in instructions for method in ("lookup", "fixture", "Computer Use", "mock"))
     assert "Legacy guidance for case planning." not in runner.turn.await_args_list[-1].args[0]
     assert "Legacy guidance for case planning." in legacy.read_text(encoding="utf-8")
 
@@ -3530,7 +3513,6 @@ def test_legacy_web_settings_do_not_change_execution_mode(
                 runtime = Runtime(loaded.auto_test, sources, directory, stack)
                 await runtime.build("web", choice=choice)
                 assert runtime.web is not None and runtime.web.setup == setup
-                assert runtime.web.deployed == bool(app_url)
                 if app_url:
                     assert runtime.web.start_url == app_url
                     assert not sources.revisions and not directory.exists()
@@ -3743,6 +3725,7 @@ def test_planner_platform_context_omits_credentials_and_commands(
     prompt: str = runner.turn.await_args_list[0].args[0]
     evidence = json.loads(prompt.split("\n", 1)[1])
     assert evidence["configured_web_environment"] is None
+    assert evidence["workspace_capabilities"] == []
     context = evidence["configured_platforms"]
     assert context[0]["environments"] == [
         {
@@ -3809,6 +3792,8 @@ def test_planner_reads_only_enabled_redacted_capabilities(
     async def turn(prompt: str, tool: AutoTestTool, *args: object, **kwargs: object) -> str:
         evidence = json.loads(prompt.split("\n", 1)[1])
         assert tool.name == "source_context" and secret not in prompt
+        assert "Use the QA article reference." not in prompt
+        assert "disabled-state" not in prompt
         assert evidence["available_mcp_servers"] == (["qa_db"] if available else [])
         assert evidence["workspace_capabilities"] == [
             {
@@ -4600,7 +4585,7 @@ def test_web_startup_uses_the_pinned_worktree_and_cleans_up(
                 if mode == "ready":
                     identity = await runtime.build("web")
                     assert sha in identity and runtime.web is not None
-                    assert runtime.web.start_url == app_url and not runtime.web.deployed
+                    assert runtime.web.start_url == app_url
                     assert await runtime.build("web", target_name="Portal") == identity
                     _, directory = receipt.read_text().splitlines()
                     checkout = Path(directory)
@@ -4689,7 +4674,7 @@ def test_standard_build_requires_the_workspace_environment(tmp_path: Path) -> No
 
 
 @pytest.mark.parametrize("selected", [False, True])
-def test_deployed_qa_uses_the_configured_url_and_runs_setup_before_recording(
+def test_deployed_qa_leaves_configured_setup_to_agent(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
     monkeypatch: pytest.MonkeyPatch,
     selected: bool,
@@ -4771,11 +4756,8 @@ def test_deployed_qa_uses_the_configured_url_and_runs_setup_before_recording(
     context.route_web_socket.assert_not_called()
     context.new_cdp_session.assert_not_called()
     page.on.assert_not_called()
-    assert [event[0] for event in events.mock_calls] == (
-        ["goto", "fill", "start"] if selected else ["goto", "start"]
-    )
-    if selected:
-        fill.assert_awaited_once_with("fixture-login", timeout=15000)
+    assert [event[0] for event in events.mock_calls] == ["goto", "start"]
+    fill.assert_not_awaited()
 
 
 def test_playwright_launches_local_visible_chromium_with_a_filtered_environment(
@@ -4801,68 +4783,6 @@ def test_playwright_launches_local_visible_chromium_with_a_filtered_environment(
     options = launch.await_args.kwargs
     assert options["headless"] is False and "executable_path" not in options
     assert "LUMON_QA_BROWSER_PASSWORD" not in options["env"]
-
-
-def test_deployed_qa_checks_configured_backend_revisions(
-    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _, _, root, _, sha = workspace
-    url = "https://qa.example.test"
-    environment = PlatformEnvironment(name="QA", kind="test", app_url=url + "/index")
-    profile = PlatformProfile(
-        name="Web", platform="web", repository="app", environments=(environment,)
-    )
-    settings = AutoTestSettings(
-        platforms=(profile,),
-        qa_environments={"test": ("https://qa.example.test",)},
-        backends=(
-            QABackend(
-                repository="app", environment="uat", version_url="https://uat.example.test/version"
-            ),
-            QABackend(repository="app", version_url="https://qa.example.test/version"),
-            QABackend(
-                repository="unrelated",
-                environment="test",
-                version_url="https://other.example.test/version",
-            ),
-        ),
-    )
-    monkeypatch.setattr(Runtime, "_chromium", AsyncMock(return_value=Mock(version="fixture")))
-    fetched: list[str] = []
-    revision = sha
-
-    def probe(request: httpx.Request) -> httpx.Response:
-        fetched.append(str(request.url))
-        return httpx.Response(200, json={"revision": revision})
-
-    transport = httpx.MockTransport(probe)
-    client_type = httpx.AsyncClient
-
-    def scoped_client(
-        *, timeout: float, follow_redirects: bool, trust_env: bool
-    ) -> httpx.AsyncClient:
-        assert not follow_redirects and not trust_env
-        return client_type(transport=transport, timeout=timeout)
-
-    monkeypatch.setattr("lumon.auto_test.runtime.httpx.AsyncClient", scoped_client)
-
-    async def run() -> None:
-        nonlocal revision
-        sources = Sources(root, "deployed-backend")
-        try:
-            async with AsyncExitStack() as stack:
-                runtime = Runtime(settings, sources, root / "build", stack)
-                await runtime.build("web")
-                await runtime.verify_backends(())
-                revision = "a" * 40
-                with pytest.raises(PreflightError, match="does not match the pinned revision"):
-                    await runtime.verify_backends(())
-        finally:
-            await sources.close()
-
-    asyncio.run(run())
-    assert fetched == ["https://qa.example.test/version"] * 2
 
 
 def test_worker_records_the_redacted_driver_error_for_the_run_and_case(
@@ -5144,57 +5064,7 @@ def test_planner_accepts_ios_target_when_saved_workflow_has_old_isolation_note(
     assert "Return a null iOS target until the simulator has network isolation." in instructions
 
 
-def test_ios_setup_checks_the_owned_app_and_unique_element(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root: dict[str, object] = {
-        "pid": 123,
-        "frame": {"x": 0, "y": 0, "width": 400, "height": 800},
-        "children": [
-            {
-                "AXUniqueId": "draft-status",
-                "AXLabel": "Saved",
-                "frame": {"width": 100, "height": 40},
-            }
-        ],
-    }
-    commands: list[tuple[str, ...]] = []
-
-    async def fake_command(arguments: tuple[str, ...], **options: object) -> bytes:
-        commands.append(arguments)
-        if "describe-ui" in arguments:
-            return json.dumps([root]).encode()
-        if "screenshot" in arguments:
-            Path(arguments[-1]).write_bytes(_PNG)
-        return b""
-
-    monkeypatch.setattr("lumon.auto_test.ios_computer.command", fake_command)
-    computer = IosComputerUse(tmp_path / "xcodebuildmcp", tmp_path / "axe", "fixture-device")
-    screen = IosScreen(computer, 123, tmp_path)
-    step = TargetSetup(action="wait", selector="draft-status")
-
-    async def run() -> None:
-        await screen.setup((step,))
-        await screen.setup((TargetSetup(action="click", selector="Saved"),))
-        assert any("--label" in argv for argv in commands)
-        assert await screen.screenshot() == _PNG
-        children = cast(list[object], root["children"])
-        children.append(children[0])
-        with pytest.raises(PreflightError, match="more than one element"):
-            await screen.setup((step,))
-        children.pop()
-        root["frame"] = {}
-        with pytest.raises(PreflightError, match="invalid bounds"):
-            await screen.setup((step,))
-        root["frame"] = {"x": 0, "y": 0, "width": 400, "height": 800}
-        root["pid"] = 456
-        with pytest.raises(PreflightError, match="foreground"):
-            await screen.setup((step,))
-
-    asyncio.run(run())
-
-
-def test_ios_computer_use_prepares_a_pinned_tool_and_scopes_the_server(
+def test_ios_protected_login_uses_pinned_helper(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     package = tmp_path / "xcodebuildmcp"
@@ -5217,13 +5087,7 @@ def test_ios_computer_use_prepares_a_pinned_tool_and_scopes_the_server(
     assert computer.axe == package / "bundled" / "axe"
     assert call.await_args is not None
     assert "--package=xcodebuildmcp@2.7.0" in call.await_args.args[0]
-    server = computer.server_config()
-    assert server["env"] == {
-        "XCODEBUILDMCP_SIMULATOR_ID": "fixture-device",
-        "XCODEBUILDMCP_ENABLED_WORKFLOWS": "ui-automation",
-        "XCODEBUILDMCP_SENTRY_DISABLED": "true",
-    }
-    assert "session_set_defaults" not in cast(list[str], server["enabled_tools"])
+    assert computer.simulator_id == "fixture-device"
 
 
 def test_ios_account_setup_sends_values_only_through_stdin(
@@ -5254,22 +5118,21 @@ def test_ios_account_setup_sends_values_only_through_stdin(
         return json.dumps([root]).encode() if "describe-ui" in argv else b""
 
     monkeypatch.setattr("lumon.auto_test.ios_computer.command", fake_command)
-    screen = IosScreen(IosComputerUse(tmp_path / "mcp", axe, "fixture-device"), 123, tmp_path)
-    step = TargetSetup(action="fill", selector="username", environment_variable="LUMON_QA_USERNAME")
+    screen = IosScreen(IosComputerUse(axe, "fixture-device"), 123)
     fake_account = "fixture-account"
-    asyncio.run(screen.setup((step,), credentials={"LUMON_QA_USERNAME": fake_account}))
+    asyncio.run(screen.fill_focused_login(fake_account))
     assert received.read_text() == fake_account
     assert fake_account not in arguments.read_text()
     assert all(fake_account not in arg for argv in commands for arg in argv)
     assert "--stdin" in arguments.read_text()
     asyncio.run(screen.fill_focused_login("qa+fixture@example.test"))
     assert received.read_text() == "qa+fixture@example.test"
-    other_app = IosScreen(screen.computer, 456, tmp_path)
+    other_app = IosScreen(screen.computer, 456)
     with pytest.raises(PreflightError, match="foreground"):
         asyncio.run(other_app.fill_focused_login("must-not-be-typed"))
     assert received.read_text() == "qa+fixture@example.test"
     with pytest.raises(PreflightError, match="US keyboard"):
-        asyncio.run(screen.setup((step,), credentials={"LUMON_QA_USERNAME": "测试"}))
+        asyncio.run(screen.fill_focused_login("测试"))
 
 
 def _blocked_attempt(workspace_id: UUID) -> RunReceipt:
@@ -5597,16 +5460,12 @@ def test_login_profile_without_password_round_trips_and_supplies_qa_username(
     settings = AutoTestSettings(
         platforms=dashboard.settings_store.load_test_platforms(workspace_id).platforms
     )
-    screen = FixtureScreen()
-    fill = AsyncMock()
-    monkeypatch.setattr(screen, "setup_step", fill)
     username_step = TargetSetup(
         action="fill", selector="#user", environment_variable=account["username_variable"]
     )
     target = WebTarget(repository="app", output="dist", setup=(username_step,))
     steps, credentials = web_login_setup(settings, target, "QA-1-1-1")
-    asyncio.run(screen.setup(steps, credentials=credentials))
-    fill.assert_awaited_once_with(username_step, username)
+    assert setup_value(PlatformLogin(steps, credentials, (), None), 1) == (username_step, username)
 
     password_variable = account["password_variable"]
     monkeypatch.setenv(password_variable, "fixture-environment-value")
@@ -5616,8 +5475,7 @@ def test_login_profile_without_password_round_trips_and_supplies_qa_username(
     target = target.model_copy(update={"setup": (password_step,)})
     steps, credentials = web_login_setup(settings, target, "QA-1-1-1")
     with pytest.raises(PreflightError, match="A configured QA account value is unavailable"):
-        asyncio.run(screen.setup(steps, credentials=credentials))
-    fill.assert_awaited_once()
+        setup_value(PlatformLogin(steps, credentials, (), None), 1)
 
 
 def test_saved_login_password_is_write_only_and_reused_for_qa_setup(
@@ -5682,9 +5540,6 @@ def test_saved_login_password_is_write_only_and_reused_for_qa_setup(
     planner_metadata = json.dumps(planner_platform_context(settings))
     assert username in planner_metadata and password not in planner_metadata
 
-    screen = FixtureScreen()
-    fill = AsyncMock()
-    monkeypatch.setattr(screen, "setup_step", fill)
     username_variable = public_account["username_variable"]
     password_variable = public_account["password_variable"]
     monkeypatch.setenv(password_variable, "fixture-fallback")
@@ -5694,8 +5549,8 @@ def test_saved_login_password_is_write_only_and_reused_for_qa_setup(
     )
     target = WebTarget(repository="app", output="dist", setup=steps)
     steps, credentials = web_login_setup(settings, target, "QA-1-1-1")
-    asyncio.run(screen.setup(steps, credentials=credentials))
-    assert [invocation.args[1] for invocation in fill.await_args_list] == [username, password]
+    login = PlatformLogin(steps, credentials, (), None)
+    assert [setup_value(login, i)[1] for i in (1, 2)] == [username, password]
     assert "selected_account" not in sidecar.read_text()
 
     renamed_version = renamed.json()["platforms_version"]
@@ -5782,8 +5637,6 @@ def test_web_cases_use_the_planner_account_choice_in_each_fresh_session(
         browser = cast(Browser, Mock(spec=Browser))
         return WebBuild(browser, "http://127.0.0.1", chosen.setup, "development"), "fixture build"
 
-    logins: list[tuple[str, ...]] = []
-
     @asynccontextmanager
     async def recording(
         build: WebBuild,
@@ -5791,17 +5644,7 @@ def test_web_cases_use_the_planner_account_choice_in_each_fresh_session(
         *,
         redactor: Redactor,
         log: RunLog | None,
-        credentials: Mapping[str, str],
-        login_username: str | None,
-        login_reference: str | None,
     ) -> AsyncGenerator[Recording]:
-        assert login_reference == ("QA-1-1-1", "QA-1-1-2", None)[len(logins)]
-        assert login_username == (manager.username, viewer.username, None)[len(logins)]
-        screen = FixtureScreen()
-        fill = AsyncMock()
-        monkeypatch.setattr(screen, "setup_step", fill)
-        await screen.setup(build.setup, credentials=credentials)
-        logins.append(tuple(call.args[1] for call in fill.await_args_list))
         yield Recording(_window(), path, time.monotonic())
         path.write_bytes(b"fixture recording" * 20)
 
@@ -5817,11 +5660,6 @@ def test_web_cases_use_the_planner_account_choice_in_each_fresh_session(
         "blocked",
         "blocked",
     ]
-    assert logins == (
-        [("fixture.manager", "fixture-1"), ("fixture.viewer", "fixture-2"), ()]
-        if legacy_setup
-        else [(), (), ()]
-    )
     assert turn.await_count == 1
     prompt = turn.await_args_list[0].args[0]
     assert "Can approve drafts" in prompt and "Read-only access" in prompt
@@ -5831,6 +5669,7 @@ def test_web_cases_use_the_planner_account_choice_in_each_fresh_session(
     for call, preferred in ((approver, "QA-1-1-1"), (viewer_call, "QA-1-1-2")):
         context = json.loads(call.args[0])
         assert context["preferred_login_profile"] == preferred
+        assert bool(context.get("setup")) == legacy_setup
         assert call.args[1].name == "fill_web_login"
         assert [profile["id"] for profile in context["login_profiles"]] == [preferred]
         assert "fixture-1" not in call.args[0] and "fixture-2" not in call.args[0]
@@ -5922,8 +5761,6 @@ def test_ios_cases_use_the_planner_account_choice_in_each_fresh_session(
             self.directory / target.app, target.bundle_id, "fixture-device"
         ), "fixture build"
 
-    logins: list[tuple[str, ...]] = []
-
     @asynccontextmanager
     async def recording(
         build: IosBuild,
@@ -5931,15 +5768,8 @@ def test_ios_cases_use_the_planner_account_choice_in_each_fresh_session(
         *,
         reinstall: bool,
         log: RunLog | None,
-        setup: tuple[TargetSetup, ...],
-        credentials: Mapping[str, str],
         record_visuals: bool,
     ) -> AsyncGenerator[IosRecording]:
-        screen = FixtureScreen()
-        fill = AsyncMock()
-        monkeypatch.setattr(screen, "setup_step", fill)
-        await screen.setup(setup, credentials=credentials)
-        logins.append(tuple(call.args[1] for call in fill.await_args_list))
         yield IosRecording(build, path, time.monotonic(), visual_evidence=record_visuals, host=host)
         if record_visuals:
             path.write_bytes(b"fixture recording" * 20)
@@ -5950,11 +5780,6 @@ def test_ios_cases_use_the_planner_account_choice_in_each_fresh_session(
     assert receipt.run_id is not None
     run = service.store(workspace_id).load(receipt.run_id)
     assert [result.status for result in run.results] == ["passed", "passed", "passed", "blocked"]
-    assert logins == (
-        [("fixture.manager", "fixture-1"), ("fixture.viewer", "fixture-2"), ()]
-        if legacy_setup
-        else [(), (), ()]
-    )
     prompt = turn.await_args_list[0].args[0]
     assert "Can approve drafts" in prompt and "Read-only access" in prompt
     assert "fixture.manager" not in prompt and "fixture-1" not in prompt
@@ -5967,6 +5792,7 @@ def test_ios_cases_use_the_planner_account_choice_in_each_fresh_session(
     for call, preferred in ((approver, "QA-1-1-1"), (viewer_call, "QA-1-1-2")):
         context = json.loads(call.args[0])
         assert context["preferred_login_profile"] == preferred
+        assert bool(context.get("setup")) == legacy_setup
         assert all(
             "password" not in entry and "username" not in entry
             for entry in context["login_profiles"]
@@ -5991,13 +5817,11 @@ def test_ios_cases_use_the_planner_account_choice_in_each_fresh_session(
             asyncio.run(send_field(tool, "QA-1-2-1", "password"))
         assert fill.await_count == 2
     assert run.results[0].observations[0].actual == "Saved [REDACTED]"
-    assert all(
-        {artifact.kind for artifact in result.artifacts} == {"video", "screenshot"}
-        for result in run.results[:3]
-    )
+    assert all(not item.artifacts for item in run.results[:2])
+    assert {a.kind for a in run.results[2].artifacts} == {"video", "screenshot"}
     assert guest.args[1] is None
     assert "login_profiles" not in json.loads(guest.args[0])
-    assert capture.await_count == 3
+    assert capture.await_count == 1
     assert "fixture-1" not in run.model_dump_json() and "fixture-2" not in run.model_dump_json()
 
 
@@ -6189,18 +6013,25 @@ def test_android_rejects_incompatible_apk_or_foreign_emulator(
 
 
 @pytest.mark.parametrize(
-    ("observed", "password", "expected"),
+    ("observation", "password", "expected"),
     [
-        (True, False, "passed"),
-        (False, False, "review"),
-        (True, True, "passed"),
-        (True, True, "blocked"),
+        ("fresh", False, "passed"),
+        ("stale", False, "review"),
+        ("none", False, "review"),
+        ("fresh", True, "passed"),
+        ("startup", True, "blocked"),
+        ("wrong_image", False, "review"),
+        ("guest", False, "passed"),
+        ("link", False, "review"),
+        ("missing_video", False, "blocked"),
+        ("bad_video", False, "blocked"),
+        ("abort", True, "blocked"),
     ],
 )
 def test_android_case_requires_live_evidence_and_records_visuals(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
     monkeypatch: pytest.MonkeyPatch,
-    observed: bool,
+    observation: str,
     password: bool,
     expected: str,
 ) -> None:
@@ -6212,13 +6043,23 @@ def test_android_case_requires_live_evidence_and_records_visuals(
         username="fixture", password=SecretStr("fixture-secret") if password else None
     )
     dev = PlatformEnvironment(
-        name="DEV", kind="development", build_command="make apk", accounts=(account,)
+        name="DEV",
+        kind="development",
+        build_command="make apk",
+        accounts=(
+            account,
+            SavedLoginProfile(username="other-account", password=SecretStr("other-password")),
+        ),
     )
     profile = PlatformProfile(
         name="Android", platform="android", repository="app", environments=(dev,)
     )
     login = platform_login(
-        AutoTestSettings(platforms=(profile,)), "android", (profile.name, dev), (), "QA-1-1-1"
+        AutoTestSettings(platforms=(profile,)),
+        "android",
+        (profile.name, dev),
+        (),
+        None if observation == "guest" else "QA-1-1-1",
     )
     app = AndroidApp(root / "app.apk", "org.example.app", ".Main", "1")
     build = AndroidBuild(
@@ -6228,39 +6069,79 @@ def test_android_case_requires_live_evidence_and_records_visuals(
     @asynccontextmanager
     async def record(
         self: Runtime, platform: Platform, path: Path, **kwargs: object
-    ) -> AsyncGenerator[AndroidRecording]:
+    ) -> AsyncGenerator[AndroidSession]:
         assert platform == "android"
-        yield AndroidRecording(build, path, login)
-        path.write_bytes(b"fixture video" * 15)
+        yield AndroidSession(build, path, login)
+
+    scratch: list[Path] = []
 
     async def turn(
-        self: CodexTestRunner,
+        self: CodexTestSession,
         prompt: str,
-        tool: AutoTestTool,
+        tool: AutoTestTool | None,
         schema: dict[str, object],
         **kwargs: object,
     ) -> str:
         assert "android_scenario" in prompt and "ios_scenario" not in prompt
-        assert "read_only" not in json.loads(prompt)
-        assert "Stay in the target Android app" in str(kwargs["instructions"])
-        assert kwargs["screenshot"] == _PNG and tool.name == "test_screen"
-        if observed:
-            image = await tool.handle({"action": {"type": "screenshot"}})
-            assert image["imageUrl"].startswith("data:image/png")
-        status = "startup_stalled" if expected == "blocked" else "passed"
+        assert tool is None and "screenshot" not in kwargs
+        instructions = str(kwargs["instructions"])
+        assert "view_image" in instructions and "emulator-5554" in instructions
+        assert "fixture-secret" not in prompt + instructions
+        assert "other-account" not in prompt + instructions
+        assert self.story
+        (directory,) = self.story.folder.glob("android-*")
+        scratch.append(directory)
+        if observation == "guest":
+            assert "preferred_login_profile" not in prompt and not list(directory.iterdir())
+        else:
+            private = directory / "login.json"
+            assert private.parent == directory and stat.S_IMODE(private.stat().st_mode) == 0o600
+            assert json.loads(private.read_text()) == {
+                "username": "fixture",
+                "password": "fixture-secret" if password else None,
+            }
+        if observation == "abort":
+            raise PreflightError("Interrupted test session.")
+        assert ("Do not record video" in instructions) == password
+        video = directory / "video.webm"
+        if observation != "missing_video":
+            header = b"bad!" if observation == "bad_video" else b"\x1a\x45\xdf\xa3"
+            video.write_bytes(header + bytes(200))
+        image = directory / "screen.png"
+        if observation == "link":
+            (directory / "other.png").write_bytes(_PNG)
+            image.symlink_to(directory / "other.png")
+        else:
+            image.write_bytes(_PNG)
+        self.commands.record({"type": "commandExecution", "status": "completed", "exitCode": 0})
+        if observation != "none":
+            path = image if observation != "wrong_image" else directory / "other.png"
+            self.commands.record({"type": "imageView", "path": str(path)})
+        if observation == "stale":
+            self.commands.record({"type": "commandExecution", "status": "failed"})
+        status = "startup_stalled" if observation == "startup" else "passed"
         return json.dumps({"status": status, "detail": "Observed the screen."})
 
     monkeypatch.setattr(Runtime, "record", record)
-    monkeypatch.setattr(AndroidRecording, "capture_png", AsyncMock(return_value=_PNG))
-    monkeypatch.setattr(AndroidRecording, "require_target", AsyncMock())
-    monkeypatch.setattr(CodexTestRunner, "turn", turn)
+    monkeypatch.setattr(AndroidDevice, "require_owned", AsyncMock())
+    monkeypatch.setattr(CodexTestSession, "turn", turn)
     poll = asyncio.run(service.poll(workspace_id))
     assert poll.run_id is not None
     result = service.store(workspace_id).load(poll.run_id).results[0]
     assert result.status == expected, result.detail
+    assert len(scratch) == 1 and not scratch[0].exists()
+    assert "fixture-secret" not in result.model_dump_json()
+    if observation in ("missing_video", "bad_video", "abort"):
+        assert {file.kind for file in result.artifacts} == (set() if password else {"screenshot"})
+        return
     assert result.observations[0].platform == "android"
-    assert result.observations[0].recording is not None
-    assert {file.kind for file in result.artifacts} == {"screenshot", "video"}
+    if password:
+        assert result.observations[0].recording is None
+        assert not result.artifacts
+    else:
+        assert result.observations[0].recording is not None
+        kinds = {"screenshot", "video"} if expected == "passed" else {"video"}
+        assert {file.kind for file in result.artifacts} == kinds
 
 
 def test_android_preflight_checks_the_registered_repository_and_stable_sdk(
@@ -6318,41 +6199,6 @@ def test_android_preflight_checks_the_registered_repository_and_stable_sdk(
     stable.parent.mkdir(parents=True)
     stable.touch()
     assert check() == "ready" and execute.await_count == 2
-
-
-def test_android_recording_scopes_actions_to_the_foreground_app_and_stops_on_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    dev = PlatformEnvironment(name="DEV", kind="development", build_command="make apk")
-    device = AndroidDevice("adb", "emulator-5554", "owned")
-    app = AndroidApp(tmp_path / "app.apk", "org.example.app", ".Main", "1")
-    build = AndroidBuild(app, device, "Android", dev, "test")
-    login = platform_login(AutoTestSettings(), "android", None, (), None)
-    video = tmp_path / "test.webm"
-    calls: list[tuple[str, ...]] = []
-
-    async def run(self: AndroidDevice, *args: str, **kwargs: object) -> bytes:
-        calls.append(args)
-        if args[:2] == ("emu", "screenrecord"):
-            if args[-1] == "stop":
-                video.write_bytes(b"test video" * 20)
-            return b"OK\r\n"
-        assert args == ("shell", "dumpsys", "window", "displays")
-        if len(calls) == 1:
-            return b"mCurrentFocus=Window{987 u0 org.example.app/.Main}"
-        return b"mCurrentFocus=Window{123 u0 com.other.app/.Main}"
-
-    monkeypatch.setattr(AndroidDevice, "launch", AsyncMock())
-    monkeypatch.setattr(AndroidDevice, "run", run)
-
-    async def attempt() -> None:
-        async with android_recording(build, video, login) as session:
-            await session.handle({"action": {"type": "click", "x": 12, "y": 12}})
-
-    with pytest.raises(PreflightError, match="foreground"):
-        asyncio.run(attempt())
-    assert calls[-1] == ("emu", "screenrecord", "stop")
-    assert all("input" not in args for args in calls)
 
 
 def test_recording_conversion_keeps_selected_pair_and_falls_back_on_failure(

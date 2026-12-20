@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
@@ -16,7 +15,6 @@ from lumon.auto_test.codex_runner import CodexTestRunner
 from lumon.auto_test.config import TestEnvironment
 from lumon.auto_test.diagnostics import redact_diagnostic, report_text
 from lumon.auto_test.fixtures import CleanupError, run_fixture
-from lumon.auto_test.ios_preview import IosPreview, ios_preview
 from lumon.auto_test.model import (
     Case,
     DataOption,
@@ -24,13 +22,10 @@ from lumon.auto_test.model import (
     LookupData,
     MockData,
     ProvisionData,
-    ScreenData,
 )
-from lumon.auto_test.platforms import select_ios_environment
+from lumon.auto_test.prompts import render_prompt
 from lumon.auto_test.runtime import TestRuntime
 from lumon.auto_test.story import StoryAgent
-from lumon.auto_test.web_mock import WebMock, web_mock
-from lumon.capabilities.catalog import CapabilityCatalog
 from lumon.errors import LumonError, PreflightError
 
 _MARKER = "{{fixture}}"
@@ -47,13 +42,9 @@ class PreparedCase:
     case: Case
     source: str = ""
     simulated: bool = False
-    mock: WebMock | IosPreview | None = None
+    mock_method: str = ""
     reference: str = field(default="", repr=False)
     fallback_reason: str = ""
-
-
-def _is_mock(option: DataOption) -> bool:
-    return isinstance(option, (MockData, ScreenData))
 
 
 def _bind(case: Case, reference: str) -> Case:
@@ -91,7 +82,7 @@ class DataSession:
         assert case.preparation is not None
         requirement = redact_diagnostic(case.preparation.requirement, self.runtime.redactor)
         simulated = False
-        mock = None
+        method = ""
         if isinstance(option, LookupData):
             reference = await lookup_reference(
                 self.runtime,
@@ -124,74 +115,36 @@ class DataSession:
                 run_fixture(self.fixture_root, self.environment, option.name, tag)
             )
             source = f"fixture · {option.name}"
-        elif isinstance(option, ScreenData):
-            if self.environment != "development" or case.targets() != (("ios", option.target),):
-                raise PreflightError("An isolated screen needs a single matching DEV iOS target.")
-            if case.requires_backend:
-                raise PreflightError("A mock cannot satisfy required backend checks.")
-            selection = select_ios_environment(
-                self.runtime.settings, None, target_name=option.target
-            )
-            if not selection:
-                raise PreflightError("Select a registered iOS repository.")
-            pinned = await self.runtime.sources.pin(selection[0].repository)
-            mock = await ios_preview(pinned, option, self.runtime.directory, self.runtime.redactor)
-            reference, simulated, source = option.reference, True, "isolated iOS API"
         else:
-            if case.platforms != ("web",) or case.targets() != (("web", option.target),):
-                raise PreflightError("A mock API needs a single matching Web target.")
-            mock = await web_mock(option, self.runtime.sources, self.runtime.redactor)
-            reference, simulated, source = option.reference, True, "mock API"
+            method = self.runtime.redactor(option.method)
+            reference, simulated, source = option.reference, True, "Agent simulation"
+        if simulated and (len(case.targets()) != 1 or case.ios_preserve_data):
+            raise PreflightError("Use a single fresh target for simulated data.")
         if simulated and case.requires_backend:
             raise PreflightError("A mock cannot satisfy required backend checks.")
         if self.runtime.redactor(reference) != reference:
             raise PreflightError("The reference contains restricted values.")
-        return PreparedCase(_bind(case, reference), source, simulated, mock, reference)
-
-    def _additional_lookups(self, case: Case) -> tuple[LookupData, ...]:
-        assert case.preparation
-        options = case.preparation.options
-        used = {option.capability_id for option in options if isinstance(option, LookupData)}
-        catalog = CapabilityCatalog(self.runtime.sources.workspace)
-        alternatives: list[LookupData] = []
-        for item in catalog.discover().enabled:
-            if re.search(r"(?:^|[-_.])(?:prod|production)(?:$|[-_.])", item.capability_id):
-                continue
-            if item.capability_id in used:
-                continue
-            if not re.search(
-                r"(?:^|[-_.])(db|database|sql|postgres|mysql)(?:$|[-_.])", item.capability_id
-            ):
-                continue
-            alternatives.append(
-                LookupData(kind="lookup", server=None, capability_id=item.capability_id)
-            )
-        return tuple(alternatives[:2])
+        if simulated and not method:
+            method = source
+        return PreparedCase(_bind(case, reference), source, simulated, method, reference)
 
     async def _options(self, case: Case, reasons: list[str]) -> AsyncGenerator[DataOption]:
         assert case.preparation is not None
         correcting = bool(reasons)
         planned = dict.fromkeys(case.preparation.options)
-        discovered: tuple[LookupData, ...] = ()
         alternatives: tuple[DataOption, ...] = ()
         if not correcting:
             for option in planned:
-                if not _is_mock(option) and not isinstance(option, ProvisionData):
+                if isinstance(option, (LookupData, FixtureData)):
                     yield option
-            # Reuse the proven lookup path, including account, scope and output checks.
-            if reasons:
-                discovered = self._additional_lookups(case)
-                for lookup in discovered:
-                    yield lookup
             for option in planned:
                 if isinstance(option, ProvisionData):
                     yield option
         agent = getattr(self.codex, "story", None)
         can_replan = (
             correcting
-            or discovered
-            or not any(map(_is_mock, planned))
-            or any(isinstance(item, LookupData) for item in planned)
+            or not any(isinstance(item, MockData) for item in planned)
+            or any(isinstance(item, (LookupData, FixtureData)) for item in planned)
         )
         if can_replan and reasons and isinstance(agent, StoryAgent) and agent.thread is not None:
             self._log("Reconsider prerequisites using the failed routes.")
@@ -201,12 +154,12 @@ class DataSession:
                 reasons.append("Could not verify another data route.")
             else:
                 for option in alternatives:
-                    if not _is_mock(option) and option not in discovered:
+                    if not isinstance(option, MockData):
                         yield option
         # Exhaust newly discovered real routes before accepting any simulated evidence.
         candidates = alternatives if correcting else (*planned, *alternatives)
         for option in dict.fromkeys(candidates):
-            if _is_mock(option):
+            if isinstance(option, MockData):
                 yield option
 
     @asynccontextmanager
@@ -216,7 +169,9 @@ class DataSession:
         assert case.preparation is not None
         reasons: list[str] = []
         if rejected:
-            reasons.append(f"Exclude record {rejected.reference}. {rejected.reason}")
+            reasons.append(
+                render_prompt("data.exclude", reference=rejected.reference, reason=rejected.reason)
+            )
         index = 0
         async for option in self._options(case, reasons):
             index += 1

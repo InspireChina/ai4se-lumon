@@ -21,9 +21,11 @@ from lumon.agents.agent.config import AgentConfig
 from lumon.agents.agent.runner import agent_codex_environment
 from lumon.auto_test.config import IDENTIFIER_PATTERN
 from lumon.auto_test.diagnostics import RunLog
+from lumon.auto_test.execution import ExecutionTurn
 from lumon.auto_test.ios_host import IosHost
 from lumon.auto_test.isolation import ChromiumHost
 from lumon.auto_test.process import build_environment
+from lumon.auto_test.prompts import render_prompt
 from lumon.errors import LumonError, PreflightError
 from lumon.tools.codex import CodexTool
 from lumon.tools.codex_mcp import CodexMcpManager
@@ -84,7 +86,7 @@ class ComputerUseRecovery:
         if tool == f"{COMPUTER_USE_SERVER}/get_app_state":
             return None
         if self.needs_screen:
-            return "Call get_app_state on the original application before any further action."
+            return render_prompt("tools.need_screen")
         return None
 
     def note(self, message: str) -> None:
@@ -92,47 +94,31 @@ class ComputerUseRecovery:
             self.log.append(f"Computer Use · {message}\n")
 
 
-def _deployment_reader(command: str) -> str | None:
-    # Correlate evidence with a deployment read in this turn. A shell print,
-    # local revision lookup or literal SHA in the command cannot attest a rollout.
-    if re.search(r"\b(?:echo|printf|git)\s|[0-9a-fA-F]{40}", command):
-        return None
-    if re.search(r"\bkubectl\b[^|;&\n]*\bget\s+(?:deploy(?:ments?)?|pods?)\b", command):
-        return "kubectl"
-    if re.search(
-        r"\bjenkins(?:-cli)?\b[^|;&\n]*\b(?:get|read|show)[- ]deployment\b", command, re.I
-    ):
-        return "jenkins"
-    return None
-
-
 class CommandEvidence:
-    """Keep fingerprints of short output lines for this turn, never the command or raw output."""
+    """Track the last viewed image and short output fingerprints for one checkpoint."""
 
     def __init__(self) -> None:
         self._lines: set[bytes] = set()
-        self._deployments: set[tuple[str, bytes]] = set()
+        self.last_image: str | None = None
 
     def record(self, item: Mapping[str, object]) -> None:
+        # A later shell command can change the UI even if the command fails.
+        self.last_image = None
+        if item.get("type") == "imageView":
+            path = item.get("path")
+            if isinstance(path, str):
+                self.last_image = path
+            return
         if item.get("status") != "completed" or item.get("exitCode") != 0:
             return
         output = item.get("aggregatedOutput")
         if not isinstance(output, str):
             return
-        command = item.get("command")
-        provider = _deployment_reader(command) if isinstance(command, str) else None
         for line in output[:65536].splitlines():
             if len(self._lines) >= 4096:
                 break
             if line.strip() and len(line) <= 500:
-                fingerprint = hashlib.sha256(line.strip().encode()).digest()
-                self._lines.add(fingerprint)
-                if provider and line.count("\t") == 3:
-                    self._deployments.add((provider, fingerprint))
-
-    def deployment_matches(self, provider: str, line: str) -> bool:
-        # Each discovery turn requests one scope. Conflicting rows are not proof.
-        return self._deployments == {(provider, hashlib.sha256(line.encode()).digest())}
+                self._lines.add(hashlib.sha256(line.strip().encode()).digest())
 
     def contains(self, line: str) -> bool:
         return hashlib.sha256(line.strip().encode()).digest() in self._lines
@@ -157,7 +143,6 @@ class CodexTestRunner:
         *,
         instructions: str,
         timeout: float | None,
-        screenshot: bytes | None = None,
     ) -> str:
         async with self.session() as session:
             return await session.turn(
@@ -166,7 +151,6 @@ class CodexTestRunner:
                 output_schema,
                 instructions=instructions,
                 timeout=timeout,
-                screenshot=screenshot,
             )
 
     async def available_mcp_servers(self, workspace: Path) -> tuple[str, ...]:
@@ -243,7 +227,6 @@ class CodexTestSession:
         self.scratch = scratch
         self.thread_id: str | None = None
         self.tool_name: str | None = None
-        self.turn_number = 0
         self.turn_completed = False
         self.allowed_mcp_servers = allowed_mcp_servers
         self.workspace_mcp_configs = workspace_mcp_configs
@@ -252,7 +235,6 @@ class CodexTestSession:
         self._app_access: dict[str, object] | None = None
         self._threads: set[str] = set()
         self.recovery: ComputerUseRecovery | None = None
-        self.local_tools: tuple[AutoTestTool, ...] = ()
         self.shell = shell
         self.commands = CommandEvidence()
         self._mcp_tools: dict[str, frozenset[str]] = {}
@@ -334,9 +316,8 @@ class CodexTestSession:
         *,
         instructions: str,
         timeout: float | None,
-        screenshot: bytes | None = None,
+        execution: ExecutionTurn | None = None,
     ) -> str:
-        inputs: list[dict[str, str]] = [{"type": "text", "text": prompt}]
         self.turn_completed = False
         self.commands = CommandEvidence()
         self.successful_mcp_servers.clear()
@@ -345,50 +326,21 @@ class CodexTestSession:
             async with asyncio.timeout(timeout):
                 if self.story is not None:
                     return await self.story.turn(
-                        self, prompt, tool, output_schema, instructions, timeout, screenshot
+                        self, prompt, tool, output_schema, instructions, timeout
                     )
-                if self.local_tools:
-                    # Only Story dispatch filters native responses and enforces screen checks.
-                    raise PreflightError("Local Web tools require an Auto Test story.")
+                if self.recovery is not None:
+                    raise PreflightError("Scoped UI tools require an Auto Test story.")
                 thread_id = await self._thread(tool, instructions)
-                self.turn_number += 1
-                if screenshot is not None:
-                    image = self.scratch / f"screen-{self.turn_number}.png"
-                    image.write_bytes(screenshot)
-                    inputs.append({"type": "localImage", "path": str(image)})
-                started = await self.rpc.request(
-                    "turn/start",
-                    {
-                        "threadId": thread_id,
-                        "input": inputs,
-                        "effort": self.cli.reasoning_effort,
-                        "outputSchema": _strict_output_schema(output_schema),
-                    },
-                )
-                turn_id = _id(started.get("turn"))
+                if execution is not None:
+                    return await self._checkpoint(execution, thread_id, tool, prompt, output_schema)
+                turn_id = await self._start_turn(thread_id, prompt, output_schema)
                 try:
-                    result = await _finish_turn(
-                        self.rpc,
-                        thread_id,
-                        turn_id,
-                        tool,
-                        self._mcp_tools,
-                        self.successful_mcp_servers,
-                        reference_hashes=self._reference_hashes,
-                        computer_use=self.computer_use,
-                        commands=self.commands,
-                    )
+                    result = await self._read_turn(thread_id, turn_id, tool)
                     self.turn_completed = True
                     return result
                 finally:
                     if not self.turn_completed:
-                        # A failed driver must not keep using tools on the next case.
-                        with suppress(CodexRpcError, OSError, TimeoutError):
-                            await self.rpc.request(
-                                "turn/interrupt",
-                                {"threadId": thread_id, "turnId": turn_id},
-                                timeout=5,
-                            )
+                        await self.interrupt(thread_id, turn_id)
         except TimeoutError as exc:
             raise PreflightError("Codex timed out during Auto Test.") from exc
         except ValidationError as exc:
@@ -397,6 +349,89 @@ class CodexTestSession:
             raise PreflightError(
                 "Codex CLI could not complete Auto Test. Check the Agent login and CLI version."
             ) from exc
+
+    async def _start_turn(self, thread_id: str, prompt: str, schema: dict[str, object]) -> str:
+        started = await self.rpc.request(
+            "turn/start",
+            {
+                "threadId": thread_id,
+                "input": [{"type": "text", "text": prompt}],
+                "effort": self.cli.reasoning_effort,
+                "outputSchema": _strict_output_schema(schema),
+            },
+        )
+        return _id(started.get("turn"))
+
+    async def interrupt(self, thread_id: str, turn_id: str) -> None:
+        with suppress(CodexRpcError, OSError, TimeoutError):
+            await self.rpc.request(
+                "turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=5
+            )
+
+    async def _read_turn(
+        self,
+        thread_id: str,
+        turn_id: str,
+        tool: AutoTestTool | None,
+        execution: ExecutionTurn | None = None,
+    ) -> str:
+        return await _finish_turn(
+            self.rpc,
+            thread_id,
+            turn_id,
+            tool,
+            self._mcp_tools,
+            self.successful_mcp_servers,
+            reference_hashes=self._reference_hashes,
+            computer_use=self.computer_use,
+            commands=self.commands,
+            execution=execution,
+        )
+
+    async def _checkpoint(
+        self,
+        execution: ExecutionTurn,
+        thread_id: str,
+        tool: AutoTestTool | None,
+        prompt: str,
+        schema: dict[str, object],
+    ) -> str:
+        task = execution.checkpoint(prompt, schema)
+        received = False
+        try:
+            if execution.turn_id is None:
+                acknowledgement: dict[str, object] = {
+                    "additionalProperties": False,
+                    "type": "object",
+                    "properties": {"finished": {"type": "boolean", "enum": [True]}},
+                }
+                execution.turn_id = await self._start_turn(
+                    thread_id,
+                    render_prompt("execution.start", checkpoint=task),
+                    acknowledgement,
+                )
+            else:
+                await execution.resume(self.rpc, task)
+            result = await self._read_turn(thread_id, execution.turn_id, tool, execution)
+            received = True
+            return result
+        finally:
+            if not received:
+                execution.failed = True
+                if execution.turn_id:
+                    await self.interrupt(thread_id, execution.turn_id)
+
+    async def finish_execution(self, execution: ExecutionTurn) -> None:
+        assert execution.turn_id and self.thread_id
+        try:
+            async with asyncio.timeout(60):
+                await execution.resume(self.rpc, render_prompt("execution.done"))
+                reply = await self._read_turn(self.thread_id, execution.turn_id, None)
+                if json.loads(reply) != {"finished": True}:
+                    raise PreflightError("Invalid Auto Test execution acknowledgement.")
+                self.turn_completed = True
+        except (CodexRpcError, OSError, ValueError) as exc:
+            raise PreflightError("Could not finish the Auto Test execution turn.") from exc
 
     async def scoped_tools(self) -> tuple[AutoTestTool, ...]:
         """Open a tool transport only. No model turn runs on this privileged connection."""
@@ -432,7 +467,7 @@ class CodexTestSession:
                 tools.append(self._scoped_tool(thread, server, name, _fields(descriptor)))
         if not tools:
             raise PreflightError("No approved tool is available for this observation.")
-        return (*self.local_tools, *tools)
+        return tuple(tools)
 
     def _scoped_tool(
         self, thread: str, server: str, name: str, descriptor: dict[str, object]
@@ -457,15 +492,11 @@ class CodexTestSession:
                     if name == "get_app_state":
                         return {
                             "type": "inputText",
-                            "text": "Reconnected. Call get_app_state on the same application.",
+                            "text": render_prompt("tools.reconnected"),
                         }
                     return {
                         "type": "inputText",
-                        "text": (
-                            f"No reply from {name}. The operation may have taken effect. "
-                            "Call get_app_state on the same application now. Do not repeat the "
-                            "action. Verify the result on the fresh screen or report review."
-                        ),
+                        "text": render_prompt("tools.uncertain", tool=name),
                     }
             else:
                 response = await self.rpc.request("mcpServer/tool/call", params)
@@ -493,7 +524,7 @@ class CodexTestSession:
                 self.recovery.needs_screen = True
             return {
                 "type": "inputText",
-                "text": "No image. Call get_app_state before continuing.",
+                "text": render_prompt("tools.no_image"),
             }
         payload = response.get("structuredContent") or response.get("content")
         report = {"isError": response.get("isError") is True, "content": payload}
@@ -884,8 +915,9 @@ async def _finish_turn(
     reference_hashes: set[bytes],
     computer_use: ComputerHost | None,
     commands: CommandEvidence,
+    execution: ExecutionTurn | None = None,
 ) -> str:
-    calls: set[str] = set()
+    calls: set[str] = execution.calls if execution else set()
     final_text = ""
     while True:
         message = await rpc.notifications.get()
@@ -896,13 +928,17 @@ async def _finish_turn(
         if method == "item/tool/call":
             if tool is None:
                 raise PreflightError("Codex requested an unavailable Auto Test tool.")
-            await _handle_call(rpc, message.get("id"), params, thread_id, turn_id, tool, calls)
+            submitted = await _handle_call(
+                rpc, message.get("id"), params, thread_id, turn_id, tool, calls, execution
+            )
+            if submitted is not None:
+                return submitted
             continue
         if params.get("threadId") != thread_id:
             continue
         if method == "item/completed" and params.get("turnId") == turn_id:
             item = _fields(params.get("item"))
-            if item.get("type") == "commandExecution":
+            if item.get("type") in ("commandExecution", "imageView"):
                 commands.record(item)
                 continue
             text = _read_completed_item(
@@ -918,6 +954,8 @@ async def _finish_turn(
             turn = _fields(params.get("turn"))
             if turn.get("id") != turn_id:
                 continue
+            if execution is not None:
+                raise PreflightError("Codex ended the execution before submitting the checkpoint.")
             if turn.get("status") != "completed" or not final_text or len(final_text) > 1024 * 1024:
                 raise PreflightError("Codex did not return a complete Auto Test result.")
             return final_text
@@ -977,7 +1015,7 @@ def _record_mcp_call(
     ):
         successful.add(server)
         if not computer_use and len(reference_hashes) < 4096:
-            # Only keep bounded, per-turn fingerprints, never raw QA tool responses.
+            # Only keep bounded, per-task fingerprints, never raw QA tool responses.
             content = result.get("structuredContent") or result.get("content")
             for token in re.finditer(r"[A-Za-z0-9_.-]+", json.dumps(content)[:65536]):
                 if len(reference_hashes) >= 4096:
@@ -993,7 +1031,8 @@ async def _handle_call(
     turn_id: str,
     tool: AutoTestTool,
     calls: set[str],
-) -> None:
+    execution: ExecutionTurn | None,
+) -> str | None:
     call_id = params.get("callId")
     if (
         not isinstance(request_id, (str, int))
@@ -1009,8 +1048,14 @@ async def _handle_call(
     if tool.max_calls is not None and len(calls) >= tool.max_calls:
         raise PreflightError("Codex exceeded the Auto Test tool call limit.")
     calls.add(call_id)
-    reply = await tool.handle(params.get("arguments"))
+    if execution:
+        reply = await execution.dispatch(request_id, _fields(params.get("arguments")), tool)
+        if isinstance(reply, str):
+            return reply
+    else:
+        reply = await tool.handle(params.get("arguments"))
     await rpc.send({"id": request_id, "result": {"success": True, "contentItems": [reply]}})
+    return None
 
 
 def _fields(value: object) -> dict[str, object]:

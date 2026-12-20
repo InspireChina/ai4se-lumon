@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 from pydantic.json_schema import SkipJsonSchema
 
 from lumon.auto_test.config import Identifier, Platform, ProfileName
+from lumon.auto_test.prompts import render_prompt
 
 ISSUE_PATTERN = r"^[A-Z][A-Z0-9_]*-[1-9][0-9]*$"
 CaseStatus = Literal["passed", "failed", "review", "blocked", "not_run"]
@@ -38,7 +39,7 @@ class Step(Record):
 
 
 class LookupData(Record):
-    """CLI uses null server and an enabled capability_id. MCP uses a listed server."""
+    __doc__ = render_prompt("schema.lookup")
 
     kind: Literal["lookup"]
     server: Identifier | None
@@ -46,9 +47,7 @@ class LookupData(Record):
 
 
 class ProvisionData(Record):
-    """After real lookup, provision a tagged test record via a write-enabled QA CLI.
-    Require reversible setup and independent readback. Never send notifications.
-    """
+    __doc__ = render_prompt("schema.provision")
 
     kind: Literal["provision"]
     capability_id: Identifier
@@ -60,45 +59,23 @@ class FixtureData(Record):
 
 
 class MockData(Record):
-    kind: Literal["mock_api"]
-    target: ProfileName | None
-    entry_path: str = Field(default="", max_length=350)
-    path: Annotated[str, Field(min_length=2, max_length=350)]
-    status: int = Field(ge=200, le=599)
+    __doc__ = render_prompt("schema.simulation")
+
+    kind: Literal["mock"]
     reference: Identifier
-    body: str = Field(max_length=8000)
-    repository: Identifier | None = None
-    fixture_file: str | None = Field(default=None, max_length=350)
+    method: Text
 
 
-class ScreenData(Record):
-    """DEV UI only. Read source_context guide ios_screen for the pinned module contract."""
-
-    kind: Literal["ios_screen"]
-    target: ProfileName | None
-    reference: Identifier
-    screen: Text
-    params: Text
-    api_module: Text
-    query: Identifier
-    response: Text
-    status: int = Field(ge=200, le=599)
-    mutation: Identifier | None = None
-    after: Text | None = None
-    messages: Text | None = None
-    overlay: Text | None = None
-
-
-DataOption = LookupData | ProvisionData | FixtureData | MockData | ScreenData
+DataOption = LookupData | ProvisionData | FixtureData | MockData
 
 
 class DataPreparation(Record):
-    """Find one record for one scenario. Options are alternative ways to obtain it."""
+    __doc__ = render_prompt("schema.preparation")
 
-    requirement: Text = Field(description="Describe the necessary state in plain language.")
+    requirement: Text = Field(description=render_prompt("schema.requirement"))
     options: tuple[DataOption, ...] = Field(max_length=6)
     fallback_reason: Text | None = Field(
-        default=None, description="Mock only: real routes checked, obstacle and remaining gap."
+        default=None, description=render_prompt("schema.fallback_reason")
     )
 
 
@@ -114,37 +91,25 @@ class Case(Record):
     android_login_account: LoginAccountRef | Literal["unavailable"] | None = None
     ios_preserve_data: bool = Field(
         default=False,
-        description="Reuse local data only from the last real iOS case on this target and role.",
+        description=render_prompt("schema.preserve_data"),
     )
     ios_login_account: LoginAccountRef | Literal["unavailable"] | None = None
     steps: tuple[Step, ...] = Field(min_length=1, max_length=12)
     expected: Text
     backend_repositories: tuple[str, ...] = Field(
         max_length=12,
-        description="Only required deployment proofs. Use reference_repositories for context.",
+        description=render_prompt("schema.backend"),
     )
     reference_repositories: tuple[str, ...] = Field(default=(), max_length=12)
     capability_checks: tuple[Text, ...] = Field(
         default=(),
         max_length=8,
-        description="Required observable backend outcomes after UI actions. Never list tool IDs.",
+        description=render_prompt("schema.checks"),
     )
 
     @property
     def requires_backend(self) -> bool:
         return bool(self.backend_repositories or self.capability_checks)
-
-    @property
-    def isolated_screen(self) -> bool:
-        if self.requires_backend or not self.preparation:
-            return False
-        if self.web_login_account or self.ios_login_account or self.android_login_account:
-            return False
-        options = self.preparation.options
-        return bool(options) and all(
-            isinstance(option, ScreenData) and self.targets() == (("ios", option.target),)
-            for option in options
-        )
 
     @property
     def platforms(self) -> tuple[Platform, ...]:
@@ -166,8 +131,8 @@ def case_schema(
     case = definitions.get("Case", {}).get("properties", {})
     # Only the enabled build choices and their corresponding account fields can be selected.
     for platform, choices in (
-        ("web", ("WebChoice", "MockData")),
-        ("ios", ("IosChoice", "IosEnvironmentChoice", "ScreenData")),
+        ("web", ("WebChoice",)),
+        ("ios", ("IosChoice", "IosEnvironmentChoice")),
         ("android", ("MobileEnvironmentChoice",)),
     ):
         if platform in platforms:
@@ -222,7 +187,7 @@ MAX_CASES = 80
 
 
 class ManualCheck(Record):
-    """Instructions for the reader, never an execution or a request for a reply."""
+    __doc__ = render_prompt("schema.manual")
 
     ac_refs: tuple[str, ...] = Field(min_length=1, max_length=100)
     action: Annotated[str, Field(min_length=1, max_length=300)]
@@ -236,12 +201,7 @@ class CasePlan(Record):
     manual_checks: tuple[ManualCheck, ...] = Field(
         default=(),
         max_length=20,
-        description=(
-            "Actual email, SMS or push receipt and other human-only checks. Use [] if none. "
-            "Give a safe action and expected result in the issue language. Prefer separate ACs. "
-            "Do not create cases, gaps or questions for manual steps. Never move failures, "
-            "missing QA data, permissions or build errors here."
-        ),
+        description=render_prompt("schema.manual_checks"),
     )
     # Load older receipts without asking the planner for these fields.
     questions: SkipJsonSchema[tuple[ClarificationQuestion, ...]] = Field(default=(), max_length=5)

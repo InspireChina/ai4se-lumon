@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
@@ -25,7 +26,6 @@ from lumon.auto_test.diagnostics import RunLog
 from lumon.auto_test.diagnostics import TestRedactor as Redactor
 from lumon.auto_test.ios_computer import IosComputerUse
 from lumon.auto_test.ios_host import IosHost
-from lumon.auto_test.ios_preview import IosPreview
 from lumon.auto_test.process import CommandTimeout
 from lumon.auto_test.runtime import IosBuild, IosRecording
 from lumon.auto_test.runtime import TestRuntime as Runtime
@@ -72,17 +72,11 @@ class Device:
             assert argv[3:] == ("--terminate-running-process", "owned", "qa.notes")
             self.pid += 1
             return f"qa.notes: {self.pid}".encode()
-        if action == "get_app_container":
-            return str(self.root).encode()
         if action == "describe-ui":
-            frame = {"width": 32, "height": 32}
-            root = dict(pid=self.pid, frame=frame, AXLabel="Open test record")
+            root = dict(pid=self.pid)
             return json.dumps([root] if self.foreground else []).encode()
         if action == "screenshot":
             Path(argv[-1]).write_bytes(_PNG)
-        if action == "tap":
-            assert "Open test record" in argv
-            (self.root / "Documents/lumon-events").write_text("read\n")
         if action == "openurl":
             self.foreground = not self.browser_fallback
             assert argv == ("xcrun", "simctl", "openurl", "owned", _ORIGIN + "/survey?id=21")
@@ -95,14 +89,12 @@ class Device:
 
     @asynccontextmanager
     async def record(
-        self, *, preview: bool = False, preserve: bool = False, account: str | None = None
+        self, *, preserve: bool = False, account: str | None = None
     ) -> AsyncGenerator[IosRecording]:
-        mock = IosPreview(self.root / "bundle", "{}", False) if preview else None
         async with self.worker.record(
             "ios",
             self.root / "test.mp4",
             login_account=account,
-            mock=mock,
             ios_preserve_data=preserve,
         ) as session:
             assert isinstance(session, IosRecording)
@@ -135,8 +127,6 @@ def device(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Device:
     )
     app = tmp_path / "Notes.app"
     app.mkdir()
-    (tmp_path / "bundle").write_bytes(b"offline")
-    (tmp_path / "Documents").mkdir()
     worker.ios_builds[None] = IosBuild(
         app,
         "qa.notes",
@@ -151,97 +141,26 @@ def device(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Device:
         monkeypatch.setattr(
             adapter, "simulator_host", AsyncMock(return_value=(IosHost.DEVICE_HUB, tmp_path))
         )
-    computer = IosComputerUse(tmp_path, Path("axe"), "owned")
+    computer = IosComputerUse(Path("axe"), "owned")
     monkeypatch.setattr(runtime, "prepare_ios_computer_use", AsyncMock(return_value=computer))
     monkeypatch.setattr(runtime, "_ios_video", fake.video)
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
     return fake
 
 
-@pytest.mark.parametrize(
-    ("action", "failures", "boots"),
-    [
-        ("screenshot", 1, 0),
-        ("describe-ui", 1, 0),
-        ("screenshot", 2, 1),
-    ],
-)
-def test_offline_recovery_verifies_fresh_pid_before_recording(
-    device: Device, action: str, failures: int, boots: int
-) -> None:
-    device.failures[action] = failures
-
+def test_simulated_session_cannot_seed_real_ios_case(device: Device) -> None:
     async def exercise() -> None:
-        async with device.record(preview=True) as session:
-            assert session.preview and session.preview_documents
-            assert service.ios_device_tool(session) is None
-            screen, frame = session.preview
-            assert screen.app_pid == session.app_pid == device.pid and frame == _PNG
-            assert device.calls[-3:] == ["screenshot", "video", "get_app_container"]
-            tool = screen.preview_tool(session.preview_documents)
-            reply = await tool.handle({"action": "tap", "label": "Open test record"})
-            assert reply["type"] == "inputImage"
+        async with device.worker.record(
+            "ios", device.root / "demo.mp4", login_account=_ROLE, simulated=True
+        ):
+            pass
         with pytest.raises(PreflightError, match="matching real"):
-            async with device.record(preserve=True):
-                pytest.fail("A preview cannot persist into real tests")
+            async with device.record(account=_ROLE, preserve=True):
+                pytest.fail("A simulation must never seed real acceptance")
+        async with device.record(account=_ROLE):
+            assert "uninstall" in device.calls
 
     asyncio.run(exercise())
-    assert device.calls.count("shutdown") == device.calls.count("bootstatus") == boots
-    assert device.calls.count("install") == device.calls.count("tap") == 1
-    assert device.worker.log and "timed out" in device.worker.log.read()
-    assert "sensitive" not in device.worker.log.read()
-
-
-@pytest.mark.parametrize(
-    ("failure", "reason"),
-    [
-        ("hang", "timed out"),
-        ("shared", "owned"),
-        ("probe", "CoreSimulator"),
-        ("launch", "launch timed out"),
-        ("boot", "bootstatus timed out"),
-    ],
-)
-def test_preview_stops_before_input_with_device_cause(
-    device: Device, failure: str, reason: str
-) -> None:
-    device.failures["screenshot"] = 10
-    if failure == "shared":
-        device.name = "Personal phone"
-    if failure == "probe":
-        device.failures["list"] = 10
-    if failure == "launch":
-        device.failures["launch"] = 1
-    if failure == "boot":
-        device.failures["bootstatus"] = 1
-
-    async def exercise() -> None:
-        async with device.record(preview=True):
-            pytest.fail("No usable initial frame")
-
-    with pytest.raises(PreflightError, match=reason):
-        asyncio.run(exercise())
-    assert "video" not in device.calls and "tap" not in device.calls
-    assert device.calls.count("shutdown") == int(failure in ("hang", "boot"))
-    assert device.calls.count("screenshot") <= 4
-    if failure == "probe":
-        assert device.calls.count("list") == 2
-
-
-@pytest.mark.parametrize("action", ["tap", "screenshot"])
-def test_uncertain_action_is_not_replayed_or_hidden_by_api_verification(
-    device: Device, action: str
-) -> None:
-    async def exercise() -> None:
-        async with device.record(preview=True) as session:
-            assert session.preview and session.preview_documents
-            device.failures[action] = 2
-            tool = session.preview[0].preview_tool(session.preview_documents)
-            await tool.handle({"action": "tap", "label": "Open test record"})
-
-    with pytest.raises(PreflightError, match="timed out"):
-        asyncio.run(exercise())
-    assert "shutdown" not in device.calls and device.calls.count("tap") == 1
 
 
 def test_session_reuse_skips_setup_only_for_the_same_real_account(device: Device) -> None:
@@ -249,11 +168,11 @@ def test_session_reuse_skips_setup_only_for_the_same_real_account(device: Device
         with pytest.raises(PreflightError, match="matching real"):
             async with device.record(account=_ROLE, preserve=True):
                 pytest.fail("Missing previous session")
-        async with device.record(account=_ROLE):
-            assert device.calls.count("describe-ui") == 1
+        async with device.record(account=_ROLE) as session:
+            assert session.login and session.login.setup
         async with device.record(account=_ROLE, preserve=True) as session:
             assert session.preserved
-            assert device.calls.count("describe-ui") == 1
+            assert session.login and not session.login.setup
             assert "uninstall" not in device.calls
         with pytest.raises(PreflightError, match="matching real"):
             async with device.record(account="QA-1-1-2", preserve=True):
@@ -282,6 +201,7 @@ def test_device_operation_requires_fresh_evidence(device: Device, action: str) -
     assert "uninstall" not in device.calls and "install" not in device.calls
     assert device.calls.count("launch") == (2 if action == "relaunch" else 1)
     assert device.calls.count("openurl") == int(action == "open_url")
+    assert ("describe-ui" in device.calls) == (action == "open_url")
 
 
 @pytest.mark.parametrize(
@@ -329,31 +249,6 @@ def test_link_timeout_never_discloses_url_or_retries(device: Device) -> None:
     assert "survey" not in str(error.value) and "sensitive" not in str(error.value)
 
 
-def test_no_tap_is_reported_before_api_verification(device: Device) -> None:
-    async def exercise() -> None:
-        async with device.record(preview=True) as session:
-            assert session.preview and session.preview_documents
-            tool = session.preview[0].preview_tool(session.preview_documents)
-            await tool.handle({"action": "observe"})
-
-    with pytest.raises(PreflightError, match="Open test record"):
-        asyncio.run(exercise())
-
-
-def test_wrong_foreground_never_receives_preview_input(device: Device) -> None:
-    async def exercise() -> None:
-        async with device.record(preview=True) as session:
-            assert session.preview and session.preview_documents
-            device.foreground = False
-            tool = session.preview[0].preview_tool(session.preview_documents)
-            await tool.handle({"action": "input", "text": "private"})
-
-    with pytest.raises(PreflightError, match="foreground"):
-        asyncio.run(exercise())
-    assert not (device.root / "Documents/lumon-input").exists()
-    assert "shutdown" not in device.calls
-
-
 @pytest.mark.parametrize("fallback", [False, True])
 def test_case_link_keeps_query_local_and_rejects_browser_fallback(
     device: Device, fallback: bool
@@ -389,3 +284,45 @@ def test_failed_or_mixed_account_session_cannot_be_reused(device: Device) -> Non
                 pytest.fail("Mixed accounts")
 
     asyncio.run(exercise())
+
+
+def test_recovery_opens_only_the_same_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build = IosBuild(tmp_path / "App.app", "qa.notes", "owned-device")
+    recording = IosRecording(
+        build, tmp_path / "video.mp4", time.monotonic(), app_pid=17, host=IosHost.DEVICE_HUB
+    )
+    host = tmp_path / "DeviceHub.app"
+    monkeypatch.setattr(
+        ios_recovery, "simulator_host", AsyncMock(return_value=(IosHost.DEVICE_HUB, host))
+    )
+    inventory = {
+        "devices": {
+            "ios": [
+                {
+                    "udid": build.udid,
+                    "name": "Lumon Auto Test",
+                    "state": "Booted",
+                    "isAvailable": True,
+                }
+            ]
+        }
+    }
+    reconnect = AsyncMock(side_effect=[json.dumps(inventory).encode(), b""])
+    monkeypatch.setattr(ios_recovery, "command", reconnect)
+    helper = AsyncMock()
+    monkeypatch.setattr(runtime, "prepare_ios_computer_use", helper)
+
+    async def recover() -> None:
+        recovery = ComputerUseRecovery(AsyncMock(), None)
+        tool = service.ios_device_tool(recording, recovery)
+        assert tool
+        await tool.handle({"field": "reconnect"})
+        assert recovery.needs_screen
+
+    asyncio.run(recover())
+    helper.assert_not_awaited()
+    reconnect.assert_awaited_with(
+        IosHost.DEVICE_HUB.open_command(host, build.udid), label="Reconnect Device Hub", timeout=10
+    )

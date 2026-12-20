@@ -7,6 +7,8 @@ import json
 import logging
 import os
 import re
+import shutil
+import stat
 import time
 from collections import Counter
 from collections.abc import AsyncGenerator, Callable, Coroutine
@@ -25,7 +27,6 @@ from playwright.async_api import Error as PlaywrightError
 from pydantic import Field, ValidationError
 
 from lumon.agents.agent.config import AgentConfigStore
-from lumon.auto_test.android_screen import AndroidRecording, AndroidRequest
 from lumon.auto_test.capability_checks import compare_capabilities
 from lumon.auto_test.clarifications import Answered, Assessment, assess, check_answers
 from lumon.auto_test.codex_runner import (
@@ -45,7 +46,6 @@ from lumon.auto_test.config import (
     TestEnvironment,
     jira_status_matches,
 )
-from lumon.auto_test.deployment import require_deployments
 from lumon.auto_test.diagnostics import (
     Redact,
     TestRedactor,
@@ -53,10 +53,11 @@ from lumon.auto_test.diagnostics import (
     redact_diagnostic,
     report_text,
 )
+from lumon.auto_test.drivers import MAX_PNG_BYTES, setup_value, validated_png
+from lumon.auto_test.execution import ExecutionTurn
 from lumon.auto_test.fixtures import CleanupError
 from lumon.auto_test.ios_computer import approved_link, open_qa_link
 from lumon.auto_test.ios_host import IosHost
-from lumon.auto_test.ios_preview import IosPreview
 from lumon.auto_test.ios_recovery import reconnect_screen
 from lumon.auto_test.jira import (
     JiraError,
@@ -83,6 +84,7 @@ from lumon.auto_test.model import (
     Record,
     Step,
     TestRun,
+    Text,
     VisualStatus,
     platform_label,
 )
@@ -102,8 +104,10 @@ from lumon.auto_test.platforms import (
 )
 from lumon.auto_test.preflight import inspect_preflight
 from lumon.auto_test.preparation import DataSession, PreparedCase, RejectedData
+from lumon.auto_test.prompts import render_prompt
 from lumon.auto_test.runtime import (
     SIMULATOR_NAME,
+    AndroidSession,
     IosRecording,
     Recording,
     TestRuntime,
@@ -113,7 +117,6 @@ from lumon.auto_test.sources import Sources
 from lumon.auto_test.store import RunStore, test_worker_lock
 from lumon.auto_test.story import CoverageReview, StoryAgent, story_session
 from lumon.auto_test.targets import MobileEnvironmentChoice, WebChoice
-from lumon.auto_test.web_mock import WebMock
 from lumon.errors import LumonError, PreflightError, WorkspaceNotFoundError
 from lumon.tools.safety import sanitize_output
 from lumon.usage import record_usage
@@ -126,30 +129,15 @@ _DRIVER_ERRORS = (
     ValueError,
     OSError,
 )
-_VISUAL_RULES = """Verify inputs and recheck mismatches. Report observations.
-Use failed for confirmed defects and review if unsure."""
-
-_APP_RULES = f"""{_VISUAL_RULES}
-Check device, app and connection. Use startup_stalled only for repeated loading before
-any interaction, login or write. Describe checks. Report later stalls as review."""
-
-_IOS_RULES = f"""{_APP_RULES}
-Use Computer Use only in the specified QA app on {SIMULATOR_NAME}.
-After reconnecting, inspect the same device. Use only Lumon tools for restart or links."""
-
-_PREVIEW_RULES = f"""{_VISUAL_RULES}
-Isolated UI only. Never sign in. Use test_screen and 'Open test record' to open or reopen.
-Check return to this launcher. Report unverified behavior."""
-
-_ANDROID_RULES = f"""{_APP_RULES}
-Stay in the target Android app. Leave restarts to Lumon. Observe with test_screen."""
-
-_WRONG_DATA = "Use wrong_data only with separate evidence of an invalid record before any write."
+_VISUAL_RULES = render_prompt("ui.visual")
+_APP_RULES = render_prompt("ui.mobile", visual=_VISUAL_RULES)
+_WRONG_DATA = render_prompt("schema.wrong_data")
 
 
 class _WebOutcome(Record):
     status: VisualStatus | Literal["wrong_data"] = Field(description=_WRONG_DATA)
     detail: str = Field(min_length=1, max_length=500, pattern=r"\S")
+    mock_evidence: Text | None = None
 
 
 class _WrongData(PreflightError):
@@ -158,13 +146,15 @@ class _WrongData(PreflightError):
 
 class _IosDeviceRequest(Record):
     account_id: LoginAccountRef | None = None
-    field: Literal["username", "password", "reconnect", "open_url", "relaunch"]
+    field: Literal["username", "password", "setup", "reconnect", "open_url", "relaunch"]
+    step: int | None = Field(default=None, strict=True, ge=1)
     url: str | None = Field(default=None, min_length=1, max_length=2048, repr=False)
 
 
 class _MobileOutcome(Record):
     status: VisualStatus | Literal["wrong_data", "startup_stalled"] = Field(description=_WRONG_DATA)
     detail: str = Field(min_length=1, max_length=500, pattern=r"\S")
+    mock_evidence: Text | None = None
 
 
 class _Stopped(Exception):
@@ -643,7 +633,8 @@ async def execute_plan(
             redactor=redactor,
             advise_build=agent.advise_build,
         )
-        builds = _CaseBuilds(runtime, planned, progress, fixture_root)
+        await stack.enter_async_context(agent.execute())
+        builds = _CaseBuilds(runtime, planned, progress, fixture_root, execution=agent.execution)
         await _execute_cases(builds, codex, evidence, start=0)
         if agent.thread is not None and (progress.run.results or planned.plan.gaps):
             await _review_story(builds, agent, codex, evidence)
@@ -742,13 +733,7 @@ async def _follow_up_draft(
             sanitized = redact_plan(single, runtime.redactor)
             if any(target in builds.blockers for target in case.targets()):
                 raise PlanValidationError("This target still needs an unavailable build.")
-            await validate_follow_up(
-                sanitized.cases[0],
-                builds.planned.plan,
-                runtime.sources,
-                runtime.settings,
-                runtime.redactor,
-            )
+            validate_follow_up(sanitized.cases[0], builds.planned.plan)
             return sanitized
         except (PlanValidationError, ValidationError) as exc:
             if attempt:
@@ -789,7 +774,7 @@ async def _append_follow_up(builds: _CaseBuilds, agent: StoryAgent, goal: str) -
     number = len(original.cases) + 1
     updated = original.model_copy(update={"cases": (*original.cases, case)})
     builds.planned = builds.planned.model_copy(update={"plan": updated})
-    safe = _execution_plan(sanitized, start=number)
+    safe = _execution_plan(sanitized)
     extended = receipt.model_copy(
         update={
             "cases": (*receipt.cases, *safe.cases),
@@ -802,7 +787,7 @@ async def _append_follow_up(builds: _CaseBuilds, agent: StoryAgent, goal: str) -
     return True
 
 
-def _execution_plan(plan: CasePlan, *, start: int = 1) -> CasePlan:
+def _execution_plan(plan: CasePlan) -> CasePlan:
     # Keep only the requirement in receipts. Raw preparation options
     # are execution inputs and must not be persisted or published.
     plan = plan.model_copy(
@@ -817,42 +802,8 @@ def _execution_plan(plan: CasePlan, *, start: int = 1) -> CasePlan:
             )
         }
     )
-    # Pending and blocked cases may never bind a reference. Keep the executable plan intact.
-    plan = redact_plan(plan, report_text)
-    references: dict[str, list[str]] = {}
-    for index, case in enumerate(plan.cases, start):
-        for name in dict.fromkeys(case.reference_repositories):
-            if name not in case.backend_repositories:
-                references.setdefault(name, []).append(f"TC-{index:03d}")
-    if not references:
-        return plan
-    gaps = list(plan.gaps)
-    for name, cases in references.items():
-        if len(gaps) >= 180:
-            break
-        note = f"Source reference only. Deployment revision not verified for {name}"
-        gaps.append(f"{note} ({', '.join(cases)})"[:1200])
-    return plan.model_copy(update={"gaps": tuple(gaps)})
-
-
-async def _missing_probes(
-    runtime: TestRuntime, codex: CodexTestRunner, planned: PlannedTest, start: int = 0
-) -> dict[int, str]:
-    settings = runtime.settings
-    missing: dict[int, str] = {}
-    for index, case in enumerate(planned.plan.cases[start:], start):
-        if not case.backend_repositories:
-            continue
-        try:
-            kinds: set[TestEnvironment] = set()
-            for platform, target in case.targets():
-                _, kind, _ = _planned_target(settings, planned, platform, target)
-                if kind is not None:
-                    kinds.add(kind)
-            await require_deployments(runtime, codex, case.backend_repositories, kinds)
-        except PreflightError as exc:
-            missing[index] = str(exc)
-    return missing
+    # A source reference is context, not an unresolved acceptance criterion.
+    return redact_plan(plan, report_text)
 
 
 def _planned_target(
@@ -862,7 +813,7 @@ def _planned_target(
     TestEnvironment | None,
     tuple[PlatformProfile, PlatformEnvironment] | None,
 ]:
-    """Use the same target and environment for probe validation and building."""
+    """Resolve the configured target for data preparation and building."""
     if platform == "web":
         web = _target_choice(
             settings,
@@ -903,6 +854,7 @@ class _CaseBuilds:
     planned: PlannedTest
     progress: RunProgress
     fixture_root: Path | None
+    execution: ExecutionTurn | None = None
     built: set[PlatformTarget] = field(default_factory=set[PlatformTarget])
     blockers: dict[PlatformTarget, str] = field(default_factory=dict[PlatformTarget, str])
     unresolved_cleanup: set[int] = field(default_factory=set[int])
@@ -1066,13 +1018,10 @@ async def _execute_cases(
     start: int,
 ) -> None:
     runtime, progress = builds.runtime, builds.progress
-    missing_probes = await _missing_probes(runtime, codex, builds.planned, start)
-    for reason in dict.fromkeys(missing_probes.values()):
-        progress.log.append(runtime.redactor(reason) + "\n")
     results = list(progress.run.results)
     for index, case in enumerate(builds.planned.plan.cases[start:], start):
         case_id = results[index].case_id
-        blocker = missing_probes.get(index) or next(
+        blocker = next(
             (builds.blockers[target] for target in case.targets() if target in builds.blockers), ""
         )
         if blocker:
@@ -1102,6 +1051,8 @@ async def _execute_cases(
             current_step=None,
             total_steps=None,
         )
+        if builds.execution:
+            builds.execution.require_active()
 
 
 def _ui_verdict(
@@ -1122,7 +1073,7 @@ def _should_restart(prepared: PreparedCase, current: tuple[Observation, ...]) ->
         and not prepared.case.ios_preserve_data
         and len(prepared.case.targets()) == 1
         and len(current) == 1
-        and current[0].platform in ("ios", "android")
+        and current[0].platform == "ios"
         and current[0].startup_stalled
     )
 
@@ -1152,21 +1103,23 @@ async def _test_case(
                 if prepared.source:
                     sources.append(prepared.source)
                 await builds.ensure(case)
-                await runtime.verify_backends(case.backend_repositories, targets=case.targets())
                 exercise = partial(_attempt, runtime, codex, progress.run, case, case_id, evidence)
                 try:
-                    current = await exercise(attempt, artifacts, progress.step, prepared.mock)
+                    current = await exercise(
+                        attempt, artifacts, progress.step, prepared.mock_method
+                    )
                     if attempt == 1 and _should_restart(prepared, current):
                         # Keep this record and its cleanup alive. Never replay preparation.
                         observations.extend(current)
                         progress.log.append(f"{case_id} · Startup stalled. Restart app once.\n")
                         progress.step(None)
                         attempt = 2
-                        if current[0].platform == "ios":
-                            target = current[0].target
-                            if identity := await runtime.retry_ios_runtime(target):
-                                builds.record_build(("ios", target), identity)
-                        current = await exercise(attempt, artifacts, progress.step, prepared.mock)
+                        target = current[0].target
+                        if identity := await runtime.retry_ios_runtime(target):
+                            builds.record_build(("ios", target), identity)
+                        current = await exercise(
+                            attempt, artifacts, progress.step, prepared.mock_method
+                        )
                 except _WrongData as exc:
                     if (
                         attempt != 1
@@ -1228,7 +1181,7 @@ async def _test_case(
 
 
 class _RecordingOptions(TypedDict, total=False):
-    mock: WebMock | IosPreview
+    simulated: bool
     ios_preserve_data: bool
 
 
@@ -1237,9 +1190,9 @@ class _AttemptFiles:
     case_id: str
     attempt: int
     paths: dict[PlatformTarget, Path]
-    mock: WebMock | IosPreview | None = None
-    recordings: dict[PlatformTarget, Recording | IosRecording | AndroidRecording] = field(
-        default_factory=dict[PlatformTarget, Recording | IosRecording | AndroidRecording]
+    mock_method: str = ""
+    recordings: dict[PlatformTarget, Recording | IosRecording | AndroidSession] = field(
+        default_factory=dict[PlatformTarget, Recording | IosRecording | AndroidSession]
     )
     screenshots: list[Artifact] = field(default_factory=list[Artifact])
 
@@ -1251,12 +1204,12 @@ class _AttemptFiles:
         login_account: str | None,
         *,
         preserve: bool = False,
-    ) -> AsyncGenerator[Recording | IosRecording | AndroidRecording]:
+    ) -> AsyncGenerator[Recording | IosRecording | AndroidSession]:
         options: _RecordingOptions = {}
-        if self.mock:
-            options["mock"] = self.mock
         if preserve:
             options["ios_preserve_data"] = True
+        if self.mock_method:
+            options["simulated"] = True
         async with runtime.record(
             target[0],
             self.paths[target],
@@ -1270,7 +1223,7 @@ class _AttemptFiles:
     async def capture_launch(
         self,
         target: PlatformTarget,
-        recording: IosRecording | AndroidRecording,
+        recording: IosRecording,
         runtime: TestRuntime,
     ) -> None:
         screenshot = await _save_screenshot(
@@ -1309,7 +1262,7 @@ async def _attempt(
     attempt: int,
     artifacts: list[Artifact],
     on_step: Callable[[int | None], None],
-    mock: WebMock | IosPreview | None = None,
+    mock_method: str = "",
 ) -> tuple[Observation, ...]:
     paths: dict[PlatformTarget, Path] = {}
     for number, (platform, target) in enumerate(case.targets(), 1):
@@ -1317,7 +1270,7 @@ async def _attempt(
         label = f"{platform}-{number}" if target is not None else platform
         name = f"{run.issue_key[:80]}-{run.run_id}-{case_id}-{label}-{attempt}.{extension}"
         paths[platform, target] = evidence / name
-    files = _AttemptFiles(case_id, attempt, paths, mock)
+    files = _AttemptFiles(case_id, attempt, paths, mock_method)
     try:
         observations = await _ordered_steps(runtime, codex, run, case, files, on_step)
     finally:
@@ -1325,7 +1278,7 @@ async def _attempt(
         artifacts.extend(files.screenshots)
     count = sum(file.kind == "video" and file.attempt == attempt for file in artifacts)
     count += sum(
-        isinstance(recording, (IosRecording, AndroidRecording))
+        isinstance(recording, (IosRecording, AndroidSession))
         and not recording.visual_evidence
         and not any(file.filename == recording.path.name for file in artifacts)
         for recording in files.recordings.values()
@@ -1384,9 +1337,10 @@ async def _ordered_steps(
                 name,
                 files.attempt,
                 tuple(observations),
+                files.mock_method,
             )
             if (
-                isinstance(recording, (IosRecording, AndroidRecording))
+                isinstance(recording, IosRecording)
                 and observation.startup_stalled
                 and not recording.visual_evidence
             ):
@@ -1407,14 +1361,19 @@ async def _explore(
     codex: CodexTestRunner,
     run: TestRun,
     case: Case,
-    recording: Recording | IosRecording | AndroidRecording,
+    recording: Recording | IosRecording | AndroidSession,
     target: str | None,
     attempt: int,
     prior: tuple[Observation, ...],
+    mock_method: str = "",
 ) -> Observation:
     expected, prompt = _visual_prompt(
         runtime.redactor, run, case, recording, target, prior, attempt
     )
+    if mock_method:
+        prompt = render_prompt(
+            "ui.simulation", scenario=prompt, method=json.dumps(mock_method, ensure_ascii=False)
+        )
     platform: Platform
     if isinstance(recording, Recording):
         platform = "web"
@@ -1425,18 +1384,25 @@ async def _explore(
             log=runtime.log,
             prompt=prompt,
             schema=_WebOutcome.model_json_schema(),
-            instructions=_VISUAL_RULES
-            + " Verify only this scenario. Leave later targets to Lumon.",
+            instructions=render_prompt("ui.web_scenario", visual=_VISUAL_RULES),
         )
         reply, confirmed, uncertain = result.text, result.confirmed, result.uncertain_action
     else:
-        platform = "android" if isinstance(recording, AndroidRecording) else "ios"
+        platform = "android" if isinstance(recording, AndroidSession) else "ios"
         reply, confirmed, uncertain = await _mobile_turn(runtime, codex, case, recording, prompt)
     try:
         schema = _WebOutcome if platform == "web" else _MobileOutcome
         outcome = schema.model_validate_json(reply)
     except ValidationError:
         raise PreflightError(f"Codex returned an invalid {platform} Auto Test result.") from None
+    if mock_method and (not confirmed or not (outcome.mock_evidence or "").strip()):
+        raise PreflightError("No observed evidence that the test app used simulated data.")
+    if outcome.mock_evidence:
+        if not mock_method:
+            raise PreflightError("Unexpected simulated data in a real test.")
+        outcome = outcome.model_copy(
+            update={"detail": (outcome.detail + " · " + outcome.mock_evidence)[:500]}
+        )
     if not confirmed and outcome.status != "review":
         label = {"ios": "Simulator", "web": "Chromium", "android": "Android"}[platform]
         outcome = _MobileOutcome(
@@ -1447,7 +1413,8 @@ async def _explore(
             status="review", detail=("An action timed out. No replay. " + outcome.detail)[:500]
         )
     if outcome.status == "startup_stalled" and (
-        isinstance(recording, Recording) or not _before_input(recording)
+        isinstance(recording, Recording)
+        or (isinstance(recording, IosRecording) and not _before_input(recording))
     ):
         outcome = _MobileOutcome(
             status="review", detail="Loading stalled after interaction. No replay."
@@ -1476,86 +1443,134 @@ async def _mobile_turn(
     runtime: TestRuntime,
     codex: CodexTestRunner,
     case: Case,
-    recording: IosRecording | AndroidRecording,
+    recording: IosRecording | AndroidSession,
     prompt: str,
 ) -> tuple[str, bool, bool]:
-    recovery: ComputerUseRecovery | None = None
-    if isinstance(recording, IosRecording) and recording.preview_documents:
-        if not recording.preview:
-            raise PreflightError("No initial iOS preview screen.")
-        screen, screenshot = recording.preview
-        initial = f"Screenshot size in pixels: {screen.image_size}."
-        reply = await codex.turn(
+    if isinstance(recording, AndroidSession):
+        return await _android_turn(codex, recording, prompt)
+    recovery = ComputerUseRecovery(
+        partial(reconnect_screen, recording.build.udid, recording.host), runtime.log
+    )
+    device_tool = ios_device_tool(recording, recovery, runtime.redactor, test_data=case.test_data)
+    instructions = render_prompt(
+        "ui.ios",
+        host=recording.host.value,
+        name=recording.host.names[0],
+        device=recording.build.udid,
+        mobile=_APP_RULES,
+        simulator=SIMULATOR_NAME,
+        reconnect=render_prompt("ui.reconnect")
+        if device_tool and recording.app_pid and recording.host is IosHost.DEVICE_HUB
+        else "",
+    )
+    async with codex.session(
+        computer_use=recording.host, workspace=runtime.sources.workspace
+    ) as session:
+        session.recovery = recovery
+        reply = await session.turn(
             prompt,
-            screen.preview_tool(recording.preview_documents),
+            device_tool,
             _MobileOutcome.model_json_schema(),
-            instructions=f"{_PREVIEW_RULES} {initial}",
+            instructions=instructions,
             timeout=None,
-            screenshot=screenshot,
         )
-        confirmed = screen.actions > 0
-    elif isinstance(recording, AndroidRecording):
-        tool = AutoTestTool(
-            name="test_screen",
-            description=(
-                "Observe, click, drag, wait or type. For login, type exact profile "
-                "placeholders only in the matching fields. Keep passwords masked."
-            ),
-            input_schema=AndroidRequest.model_json_schema(),
-            handle=recording.handle,
-            max_calls=80,
+        confirmed = not recovery.needs_screen and (
+            COMPUTER_USE_SERVER in session.successful_mcp_servers
         )
-        reply = await codex.turn(
-            prompt,
-            tool,
-            _MobileOutcome.model_json_schema(),
-            instructions=_ANDROID_RULES,
-            timeout=None,
-            screenshot=await recording.capture_png(),
+    return reply, confirmed, recovery.uncertain_action
+
+
+async def _android_turn(
+    codex: CodexTestRunner, recording: AndroidSession, prompt: str
+) -> tuple[str, bool, bool]:
+    if codex.story is None:
+        raise PreflightError("Android testing requires a scoped Story session.")
+    device = recording.build.device
+    await device.require_owned()
+    recording.image = None
+    # A fresh directory prevents other targets and previous attempts from supplying evidence.
+    with TemporaryDirectory(dir=codex.story.folder, prefix="android-") as folder:
+        directory = Path(folder)
+        if recording.login.reference:
+            _stage_login(directory, recording.login)
+        instructions = render_prompt(
+            "ui.android",
+            mobile=_APP_RULES,
+            serial=device.serial,
+            adb=json.dumps(device.adb),
+            directory=json.dumps(folder),
+            video=render_prompt("ui.record" if recording.visual_evidence else "ui.private"),
         )
-        confirmed = recording.observations > 0
-    else:
-        recovery = ComputerUseRecovery(partial(_recover_ios_window, recording), runtime.log)
-        device_tool = ios_device_tool(
-            recording, recovery, runtime.redactor, test_data=case.test_data
-        )
-        instructions = (
-            f"Use {recording.host.value} ({recording.host.names[0]}). "
-            f"The worker device ID is {recording.build.udid}. {_IOS_RULES}"
-        )
-        if device_tool and recording.app_pid and recording.host is IosHost.DEVICE_HUB:
-            instructions += " Use reconnect if Device Hub loses this window."
-        async with codex.session(
-            computer_use=recording.host, workspace=runtime.sources.workspace
-        ) as session:
-            session.recovery = recovery
+        async with codex.session() as session:
             reply = await session.turn(
                 prompt,
-                device_tool,
+                None,
                 _MobileOutcome.model_json_schema(),
                 instructions=instructions,
                 timeout=None,
             )
-            confirmed = not recovery.needs_screen and (
-                COMPUTER_USE_SERVER in session.successful_mcp_servers
-            )
-    return reply, confirmed, bool(recovery and recovery.uncertain_action)
+            viewed = session.commands.last_image
+        await device.require_owned()
+        confirmed = _collect_android_evidence(recording, directory, viewed)
+        return reply, confirmed, False
 
 
-def _before_input(recording: IosRecording | AndroidRecording) -> bool:
-    if isinstance(recording, AndroidRecording):
-        return not recording.interacted
+def _stage_login(directory: Path, login: PlatformLogin) -> None:
+    # Only the selected test account is exposed to the local script for this checkpoint.
+    account = dict(login.accounts).get(login.reference or "")
+    if not account:
+        raise PreflightError("The selected Android QA account is unavailable.")
+    password = account.password.get_secret_value() if account.password else None
+    fd = os.open(directory / "login.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as stream:
+        json.dump({"username": account.username, "password": password}, stream)
+
+
+def _collect_android_evidence(
+    recording: AndroidSession, directory: Path, viewed: str | None
+) -> bool:
+    screen = directory / "screen.png"
+    confirmed = viewed == str(screen) and _submitted_media(screen, MAX_PNG_BYTES)
+    if confirmed:
+        image = validated_png(screen.read_bytes())
+        if recording.visual_evidence:
+            recording.image = image
+    if not recording.visual_evidence:
+        return confirmed
+
+    video = directory / "video.webm"
+    if not _submitted_media(video, 128 * 1024 * 1024):
+        raise PreflightError("Missing or invalid Android video.")
+    with video.open("rb") as source:
+        if source.read(4) != b"\x1a\x45\xdf\xa3":
+            raise PreflightError("Expected a WebM recording.")
+        source.seek(0)
+        with NamedTemporaryFile(dir=recording.path.parent, delete_on_close=False) as dest:
+            shutil.copyfileobj(source, dest)
+            dest.close()
+            Path(dest.name).replace(recording.path)
+    return confirmed
+
+
+def _submitted_media(path: Path, limit: int) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return (
+        stat.S_ISREG(info.st_mode)
+        and info.st_nlink == 1
+        and 0 < info.st_size <= limit
+        and path.resolve() == path
+    )
+
+
+def _before_input(recording: IosRecording) -> bool:
     return (
         not recording.preserved
         and not recording.login_started.is_set()
         and not (recording.login and recording.login.setup)
     )
-
-
-async def _recover_ios_window(recording: IosRecording) -> None:
-    await reconnect_screen(recording.build.udid, recording.host)
-    screen = await recording.scoped_screen()
-    await screen.require_target()
 
 
 async def _ios_device_action(
@@ -1564,14 +1579,14 @@ async def _ios_device_action(
     if not recording.app_pid or request.account_id is not None:
         raise PreflightError("Use a running iOS test app without an account argument.")
     if request.field == "reconnect":
-        await _recover_ios_window(recording)
+        await reconnect_screen(recording.build.udid, recording.host)
         return
-    screen = await recording.scoped_screen()
-    await screen.require_target()
     recording.login_started.set()  # A subsequent stall must never replay this scenario.
     if request.field == "relaunch":
         await recording.relaunch()
     else:
+        screen = await recording.scoped_screen()
+        await screen.require_target()
         await open_qa_link(recording.build.udid, request.url or "", recording.link_origins, redact)
         # Let the URL handler take focus before rejecting a browser fallback.
         await asyncio.sleep(0.5)
@@ -1585,27 +1600,26 @@ def ios_device_tool(
     *,
     test_data: str = "",
 ) -> AutoTestTool | None:
-    if recording.preview_documents or recording.preview:
-        return None
     login = recording.login
-    accounts = dict(login.accounts) if login else {}
-    if not accounts and not recording.app_pid:
+    accounts = login.accounts if login else ()
+    has_setup = bool(login and any(step.action == "fill" for step in login.setup))
+    if not accounts and not recording.app_pid and not has_setup:
         return None
 
     clean = redact or TestRedactor()
-    description = "With null account_id, reconnect or relaunch with local data."
-    if accounts:
-        description += (
-            " Focus the matching login field first. Use username for email. "
-            "Fill passwords only in masked fields. Verify input."
-        )
-    if recording.link_origins:
-        description += " Use open_url for credential-free HTTPS links on listed origins."
-        if approved_link(test_data, recording.link_origins, clean):
-            description += " Set url to 'test_data' for the case link including its hidden query."
+    description = render_prompt(
+        "tools.ios_device",
+        login=render_prompt("tools.ios_login") if accounts or has_setup else "",
+        link=render_prompt("tools.ios_link") if recording.link_origins else "",
+        case_link=render_prompt("tools.ios_case_link")
+        if recording.link_origins and approved_link(test_data, recording.link_origins, clean)
+        else "",
+    )
 
     async def operate(arguments: object) -> dict[str, str]:
         request = _IosDeviceRequest.model_validate(arguments)
+        if request.field != "setup" and request.step is not None:
+            raise PreflightError("Use step only for configured login fields.")
         if request.field != "open_url" and request.url is not None:
             raise PreflightError("Supply a URL only for open_url.")
         if request.field == "open_url" and request.url == "test_data":
@@ -1614,25 +1628,24 @@ def ios_device_tool(
             await _ios_device_action(recording, request, clean)
             if recovery:
                 recovery.needs_screen = True
-            return {"type": "inputText", "text": "Inspect this device with get_app_state."}
-        account = accounts.get(request.account_id or "")
-        if account is None:
-            raise PreflightError("The selected iOS account is unavailable for this environment.")
-        if request.field == "password":
-            if account.password is None:
-                raise PreflightError("The selected iOS account needs a password.")
-            value = account.password.get_secret_value()
+            return {"type": "inputText", "text": render_prompt("tools.ios_inspect")}
+        if not login:
+            raise PreflightError("No iOS login configured.")
+        if request.field == "setup":
+            _, value = setup_value(login, request.step)
         else:
-            value = account.username
-        if login and request.account_id != login.reference:
-            recording.other_account_used = True
+            value = login.account_value(request.account_id, password=request.field == "password")
+            if request.account_id != login.reference:
+                recording.other_account_used = True
         recording.login_started.set()
         screen = await recording.scoped_screen()
         await screen.fill_focused_login(value)
-        return {"type": "inputText", "text": "Input sent. Verify the focused field."}
+        if recovery:
+            recovery.needs_screen = True
+        return {"type": "inputText", "text": render_prompt("tools.ios_verify")}
 
     return AutoTestTool(
-        name="fill_ios_login" if accounts else "ios_device",
+        name="fill_ios_login" if accounts or has_setup else "ios_device",
         description=description,
         input_schema=_IosDeviceRequest.model_json_schema(),
         handle=operate,
@@ -1644,7 +1657,7 @@ def _visual_prompt(
     redactor: TestRedactor,
     run: TestRun,
     case: Case,
-    recording: Recording | IosRecording | AndroidRecording,
+    recording: Recording | IosRecording | AndroidSession,
     target: str | None,
     prior: tuple[Observation, ...],
     attempt: int,
@@ -1655,7 +1668,7 @@ def _visual_prompt(
     if isinstance(recording, Recording):
         platform, label = "web", "Web"
         device = {}
-    elif isinstance(recording, AndroidRecording):
+    elif isinstance(recording, AndroidSession):
         platform, label = "android", "Android"
         device = {"package": recording.build.app.package}
     else:
@@ -1703,27 +1716,28 @@ def _visual_prompt(
 def _login_context(
     login: PlatformLogin | None, redact: Redact, *, platform: Platform
 ) -> dict[str, object]:
-    if login is None or not login.accounts:
+    if login is None:
         return {}
+    context: dict[str, object] = {}
+    if login.setup:
+        context["setup"] = [
+            {"step": index, "action": step.action, "selector": redact(step.selector)}
+            for index, step in enumerate(login.setup, 1)
+        ]
     profiles: list[dict[str, str]] = []
     for reference, account in login.accounts:
-        if platform == "web" and reference != login.reference:
+        if platform != "ios" and reference != login.reference:
             continue
         profile = {"id": reference, "note": redact(account.note)}
-        if platform != "android":
-            profile["username_kind"] = "email" if "@" in account.username else "username"
-        else:
-            profile["username"] = "{{" + reference + ".username}}"
-            if account.password:
-                profile["password"] = "{{" + reference + ".password}}"
+        profile["username_kind"] = "email" if "@" in account.username else "username"
         profiles.append(profile)
-    if not profiles:
-        return {}
-    return {"login_profiles": profiles, "preferred_login_profile": login.reference}
+    if profiles:
+        context.update(login_profiles=profiles, preferred_login_profile=login.reference)
+    return context
 
 
 def _finalized_recordings(
-    recordings: dict[PlatformTarget, Recording | IosRecording | AndroidRecording],
+    recordings: dict[PlatformTarget, Recording | IosRecording | AndroidSession],
     case_id: str,
     attempt: int,
 ) -> list[Artifact]:
@@ -1748,20 +1762,25 @@ def _finalized_recordings(
 
 
 async def _save_screenshot(
-    recording: Recording | IosRecording | AndroidRecording,
+    recording: Recording | IosRecording | AndroidSession,
     *,
     case_id: str,
     target: PlatformTarget,
     attempt: int,
     stalled_launch: bool = False,
 ) -> Artifact | None:
-    if isinstance(recording, (IosRecording, AndroidRecording)) and not recording.visual_evidence:
+    if isinstance(recording, IosRecording) and not recording.visual_evidence:
         if not stalled_launch or not _before_input(recording):
             return None
     path = recording.path.with_suffix(".png")
     try:
-        async with asyncio.timeout(5):
-            image = await recording.capture_png()
+        if isinstance(recording, AndroidSession):
+            if recording.image is None:
+                return None
+            image = recording.image
+        else:
+            async with asyncio.timeout(5):
+                image = await recording.capture_png()
         with NamedTemporaryFile(dir=path.parent, delete_on_close=False) as stream:
             stream.write(image)
             stream.close()
