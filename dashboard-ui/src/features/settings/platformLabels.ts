@@ -16,7 +16,7 @@ const en = {
   appUrl: "App URL", startupUrlRequired: "Set an App URL for the startup command.",
   environment: "Environment", fetchUrl: "Fetch URL", buildCommand: "Build command", testAccounts: "Test accounts",
   localBuild: "Build from source", xcodeBuild: "Xcode build",
-  setup: "Setup before recording",
+  setup: "Agent setup steps",
   addStep: "Add step", selector: "Selector", variable: "QA variable",
   click: "Click", fill: "Fill", wait: "Wait for", capability: "Capability",
 };
@@ -36,7 +36,7 @@ const zhTW: PlatformLabels = {
   appUrl: "應用網址", startupUrlRequired: "請為啟動命令設定應用網址。",
   environment: "環境", fetchUrl: "下載網址", buildCommand: "建置命令", testAccounts: "測試帳號",
   localBuild: "從原始碼構建", xcodeBuild: "Xcode 建置",
-  setup: "錄影前準備",
+  setup: "Agent 準備步驟",
   addStep: "新增步驟", selector: "定位器", variable: "QA 變數",
   click: "點擊", fill: "填入", wait: "等待顯示", capability: "能力對照",
 };
@@ -54,7 +54,7 @@ const zhCN: PlatformLabels = {
   appUrl: "应用网址", startupUrlRequired: "请为启动命令设置应用网址。",
   environment: "环境", fetchUrl: "下载地址", buildCommand: "构建命令", testAccounts: "测试账号",
   localBuild: "从源代码构建", xcodeBuild: "Xcode 构建",
-  setup: "录屏前准备",
+  setup: "Agent 准备步骤",
   addStep: "添加步骤", selector: "定位器", variable: "QA 变量",
   click: "点击", fill: "填入", wait: "等待显示", capability: "能力对照",
 };
