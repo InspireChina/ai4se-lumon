@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import tomli_w
+from cryptography.fernet import Fernet, InvalidToken
 from pydantic import SecretStr, ValidationError, model_validator
 
 from lumon.auto_test.config import (
@@ -187,10 +188,16 @@ class WorkspaceSettingsStore:
 
         path = self._test_platforms_path(workspace_id)
         try:
-            return AutoTestPlatformSettings.model_validate_json(path.read_bytes())
-        except FileNotFoundError:
-            return AutoTestPlatformSettings()
-        except (OSError, ValidationError) as exc:
+            content = path.read_bytes()
+            if content.startswith(b"lumon:v1:"):
+                cipher = Fernet(path.with_suffix(".key").read_bytes())
+                content = cipher.decrypt(content.removeprefix(b"lumon:v1:"))
+            return AutoTestPlatformSettings.model_validate_json(content)
+        except FileNotFoundError as exc:
+            if not path.exists():
+                return AutoTestPlatformSettings()
+            raise PreflightError("Restore the missing Auto Test platform key.") from exc
+        except (OSError, ValueError, InvalidToken) as exc:
             raise PreflightError(f"Unable to read Auto Test platforms: {path}") from exc
 
     def prepare_test_platforms_update(
@@ -202,9 +209,12 @@ class WorkspaceSettingsStore:
             raise InvalidInputError(
                 "Set an App URL for each Web environment with a startup command."
             )
+        urls: dict[tuple[str, str, str, str, str], SecretStr] = {}
         saved: dict[UUID, SecretStr] = {}
         for profile in self.load_test_platforms(workspace_id).platforms or ():
             for environment in profile.environments:
+                if environment.fetch_url:
+                    urls[_fetch_identity(profile, environment)] = environment.fetch_url
                 for account in environment.accounts:
                     if (
                         isinstance(account, SavedLoginProfile)
@@ -220,7 +230,14 @@ class WorkspaceSettingsStore:
                 accounts = tuple(
                     _with_saved_password(account, saved) for account in environment.accounts
                 )
-                environments.append(environment.model_copy(update={"accounts": accounts}))
+                fetch = environment.fetch_url
+                if fetch and fetch.get_secret_value() == "**********":
+                    fetch = urls.get(_fetch_identity(profile, environment))
+                    if not fetch:
+                        raise InvalidInputError("Enter the Fetch URL for this platform again.")
+                environments.append(
+                    environment.model_copy(update={"accounts": accounts, "fetch_url": fetch})
+                )
             updated.append(profile.model_copy(update={"environments": tuple(environments)}))
         return AutoTestPlatformSettings(platforms=tuple(updated))
 
@@ -232,14 +249,26 @@ class WorkspaceSettingsStore:
             try:
                 if settings.platforms is None:
                     path.unlink(missing_ok=True)
+                    path.with_suffix(".key").unlink(missing_ok=True)
                     return
                 path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             except OSError as exc:
                 raise PreflightError(f"Unable to save Auto Test platforms: {path}") from exc
             for directory in (self.layout.root, self.layout.profiles, path.parent):
                 _secure_directory(directory)
-            content = settings.model_dump_json(context=PLATFORM_CREDENTIALS_STORAGE)
-            atomic_write(path, content.encode(), mode=0o600)
+            content = settings.model_dump_json(context=PLATFORM_CREDENTIALS_STORAGE).encode()
+            key = path.with_suffix(".key")
+            encrypt = any(env.fetch_url for p in settings.platforms for env in p.environments)
+            try:
+                if encrypt:
+                    if not key.exists():
+                        atomic_write(key, Fernet.generate_key())
+                    content = b"lumon:v1:" + Fernet(key.read_bytes()).encrypt(content)
+                atomic_write(path, content, mode=0o600)
+                if not encrypt:
+                    key.unlink(missing_ok=True)
+            except (OSError, ValueError) as exc:
+                raise PreflightError("Unable to save the Auto Test platform profile.") from exc
 
     def load(self, workspace_id: UUID) -> WorkspaceSettings:
         """Load a profile, returning safe defaults when it has not been created."""
@@ -323,7 +352,9 @@ class WorkspaceSettingsStore:
             try:
                 path.unlink(missing_ok=True)
                 path.with_name("skills.json").unlink(missing_ok=True)
-                self._test_platforms_path(workspace_id).unlink(missing_ok=True)
+                platforms = self._test_platforms_path(workspace_id)
+                platforms.unlink(missing_ok=True)
+                platforms.with_suffix(".key").unlink(missing_ok=True)
                 if path.parent.is_dir() and not any(path.parent.iterdir()):
                     path.parent.rmdir()
                 if self.layout.profiles.is_dir() and not any(self.layout.profiles.iterdir()):
@@ -354,6 +385,12 @@ class WorkspaceSettingsStore:
                     raise PreflightError(f"Unable to roll back Workspace settings: {path}") from exc
                 return
             atomic_write(path, snapshot, mode=0o600)
+
+
+def _fetch_identity(
+    profile: PlatformProfile, environment: PlatformEnvironment
+) -> tuple[str, str, str, str, str]:
+    return profile.name, profile.repository, profile.platform, environment.name, environment.kind
 
 
 def _with_saved_password(account: LoginProfile, saved: Mapping[UUID, SecretStr]) -> LoginProfile:

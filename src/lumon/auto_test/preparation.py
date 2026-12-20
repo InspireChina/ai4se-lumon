@@ -11,7 +11,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from lumon.auto_test.capability_checks import lookup_reference
+from lumon.auto_test.capability_checks import lookup_reference, provision_record
 from lumon.auto_test.codex_runner import CodexTestRunner
 from lumon.auto_test.config import TestEnvironment
 from lumon.auto_test.diagnostics import redact_diagnostic, report_text
@@ -23,6 +23,7 @@ from lumon.auto_test.model import (
     FixtureData,
     LookupData,
     MockData,
+    ProvisionData,
     ScreenData,
 )
 from lumon.auto_test.platforms import select_ios_environment
@@ -104,6 +105,20 @@ class DataSession:
             source = (
                 f"lookup · {option.server}" if option.server else f"CLI · {option.capability_id}"
             )
+        elif isinstance(option, ProvisionData):
+            reference = await stack.enter_async_context(
+                provision_record(
+                    self.runtime,
+                    self.codex,
+                    case,
+                    environment=self.environment,
+                    selections=self.selections,
+                    capability_id=option.capability_id,
+                    tag=tag,
+                    requirement=requirement,
+                )
+            )
+            source = f"QA setup · {option.capability_id}"
         elif isinstance(option, FixtureData):
             reference, simulated = await stack.enter_async_context(
                 run_fixture(self.fixture_root, self.environment, option.name, tag)
@@ -158,9 +173,10 @@ class DataSession:
         correcting = bool(reasons)
         planned = dict.fromkeys(case.preparation.options)
         discovered: tuple[LookupData, ...] = ()
+        alternatives: tuple[DataOption, ...] = ()
         if not correcting:
             for option in planned:
-                if not _is_mock(option):
+                if not _is_mock(option) and not isinstance(option, ProvisionData):
                     yield option
             # Reuse the proven lookup path, including account, scope and output checks.
             if reasons:
@@ -168,19 +184,30 @@ class DataSession:
                 for lookup in discovered:
                     yield lookup
             for option in planned:
-                if _is_mock(option):
+                if isinstance(option, ProvisionData):
                     yield option
         agent = getattr(self.codex, "story", None)
-        if isinstance(agent, StoryAgent) and agent.thread is not None:
+        can_replan = (
+            correcting
+            or discovered
+            or not any(map(_is_mock, planned))
+            or any(isinstance(item, LookupData) for item in planned)
+        )
+        if can_replan and reasons and isinstance(agent, StoryAgent) and agent.thread is not None:
             self._log("Reconsider prerequisites using the failed routes.")
             try:
                 alternatives = await agent.reconsider(case, reasons, correcting=correcting)
             except (LumonError, TimeoutError, ValidationError):
                 reasons.append("Could not verify another data route.")
             else:
-                for option in sorted(alternatives, key=_is_mock):
-                    if option not in discovered:
+                for option in alternatives:
+                    if not _is_mock(option) and option not in discovered:
                         yield option
+        # Exhaust newly discovered real routes before accepting any simulated evidence.
+        candidates = alternatives if correcting else (*planned, *alternatives)
+        for option in dict.fromkeys(candidates):
+            if _is_mock(option):
+                yield option
 
     @asynccontextmanager
     async def prepare(

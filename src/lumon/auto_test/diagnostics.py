@@ -9,6 +9,7 @@ import stat
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from urllib.parse import unquote, urlsplit
 
 from lumon.auto_test.config import AutoTestSettings, SavedLoginProfile
 from lumon.errors import PreflightError
@@ -114,7 +115,15 @@ class TestRedactor:
             for env in profile.environments
             for account in env.accounts
         }
+        downloads = tuple(
+            env.fetch_url.get_secret_value()
+            for p in settings.platforms or ()
+            for env in p.environments
+            if env.fetch_url
+        )
         passwords = (
+            *downloads,
+            *(unquote(token) for url in downloads if (token := urlsplit(url).password)),
             *(account.password.get_secret_value() for account in accounts if account.password),
             *(environment[name] for name in password_variables if environment.get(name)),
         )

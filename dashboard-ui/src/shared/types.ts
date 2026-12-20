@@ -30,6 +30,7 @@ export interface TestPlatformEnvironment {
   description: string;
   startup_command: string;
   app_url?: string;
+  fetch_url?: string | null;
   build_command?: string;
   app_path?: string;
   bundle_id?: string;

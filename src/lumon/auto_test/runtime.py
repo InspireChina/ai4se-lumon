@@ -32,6 +32,7 @@ from lumon.auto_test.android_screen import (
     android_recording,
     android_video,
 )
+from lumon.auto_test.artifacts import Mobile, fetch_build
 from lumon.auto_test.build_recovery import BuildAdvisor, BuildRecovery
 from lumon.auto_test.config import (
     BUILD_TIMEOUT_SECONDS,
@@ -301,6 +302,20 @@ class TestRuntime:
         await self._build_steps("web", target, directory)
         return await self._build_web(target, directory, source.revision.sha)
 
+    async def _download(
+        self, repository: str, platform: Mobile, env: PlatformEnvironment, checkout: Path
+    ) -> str:
+        assert env.fetch_url
+        record = next((r for r in self.sources.registered() if r.name == repository), None)
+        if not record:
+            raise PreflightError("Select a registered repository for the mobile build.")
+        source = self.sources.pinned.get(repository)
+        pinned = source.revision.sha if source else ""
+        if self.log:
+            self.log.append(f"Check {platform} artifact for {repository} ({record.branch})\n")
+        cache = Path.home() / ".cache" / "lumon" / "mobile"
+        return await fetch_build(env.fetch_url, record, platform, checkout, cache, pinned)
+
     async def _prepare_android(
         self, choice: MobileEnvironmentChoice | None, *, target_name: str | None
     ) -> str:
@@ -315,23 +330,28 @@ class TestRuntime:
             self.android_builds[target_name] = previous
             return previous.identity
         sdk = android_sdk(build_environment())
-        source = await self.sources.pin(profile.repository)
         self.directory.mkdir(parents=True, exist_ok=True)
         directory = Path(mkdtemp(prefix="android-", dir=self.directory))
-        checkout = await source.copy_for_build(directory / "source")
-        shell = ("/bin/zsh", "-fc") if Path("/bin/zsh").exists() else ("/bin/sh", "-c")
-        await self._build_command(
-            (*shell, environment.build_command),
-            label="Custom Android APK build",
-            cwd=checkout,
-        )
+        checkout = directory / "source"
+        if environment.fetch_url:
+            revision = await self._download(profile.repository, "android", environment, checkout)
+        else:
+            source = await self.sources.pin(profile.repository)
+            revision = source.revision.sha
+            checkout = await source.copy_for_build(checkout)
+            shell = ("/bin/zsh", "-fc") if Path("/bin/zsh").exists() else ("/bin/sh", "-c")
+            await self._build_command(
+                (*shell, environment.build_command),
+                label="Custom Android APK build",
+                cwd=checkout,
+            )
         app = await verify_apk(sdk, checkout)
         async with AsyncExitStack() as provision:
             device = await provision.enter_async_context(android_emulator(sdk, directory))
             await device.install(app)
             self.stack.push_async_exit(provision.pop_all())
         identity = (
-            f"{profile.repository}@{source.revision.sha} · {app.package} {app.version}"
+            f"{profile.repository}@{revision} · {app.package} {app.version}"
             f" · {sdk.image.parents[1].name}"
         )
         build = AndroidBuild(app, device, profile.name, environment, identity)
@@ -354,11 +374,15 @@ class TestRuntime:
         ):
             legacy = None
         xcode = None
-        if not (legacy or (environment and environment.build_command)) and isinstance(
-            choice, IosChoice
-        ):
+        if not (
+            legacy or (environment and (environment.build_command or environment.fetch_url))
+        ) and isinstance(choice, IosChoice):
             xcode = choice.model_copy(update={"target": None, "environment_name": None})
-        if environment is not None and not environment.build_command and legacy is None:
+        if (
+            environment is not None
+            and not (environment.build_command or environment.fetch_url)
+            and legacy is None
+        ):
             if xcode is None or ios_environment(xcode) != environment.kind:
                 raise PreflightError(
                     f"No verified iOS build for {environment.name}. Set its build command "
@@ -522,20 +546,34 @@ class TestRuntime:
         legacy: IosTarget | None,
         choice: IosChoice | None,
     ) -> tuple[IosBuild, str]:
-        custom = environment if environment and environment.build_command else None
+        custom = (
+            environment
+            if environment and (environment.build_command or environment.fetch_url)
+            else None
+        )
         if custom is None and legacy is None and choice is None:
             raise PreflightError("Select a shared Xcode scheme or set an iOS build command.")
-        source = await self.sources.pin(repository)
         self.directory.mkdir(parents=True, exist_ok=True)
         directory = Path(mkdtemp(prefix="ios-", dir=self.directory))
-        checkout = await source.copy_for_build(directory / "source")
-        if custom is not None:
+        checkout = directory / "source"
+        source = None
+        if custom and custom.fetch_url:
+            revision = await self._download(repository, "ios", custom, checkout)
+        else:
+            source = await self.sources.pin(repository)
+            revision = source.revision.sha
+            checkout = await source.copy_for_build(checkout)
+        if custom and custom.fetch_url:
+            product, info = _find_simulator_app(checkout)
+            app = _verify_app(product, info, custom.bundle_id)
+            device_type, runtime = await available_iphone()
+        elif custom is not None:
             app = await self._custom_ios(custom, checkout)
             device_type, runtime = await available_iphone()
         else:
             target = legacy
             if target is None:
-                assert choice is not None
+                assert choice is not None and source is not None
                 target = await ios_target(choice, source.path)
             device_type, runtime = target.device_type, target.runtime
             await self._build_steps("ios", target, checkout)
@@ -547,7 +585,7 @@ class TestRuntime:
             )
             await _install_ios(build, self.log)
             self.stack.push_async_exit(provision.pop_all())
-        identity = f"{repository}@{source.revision.sha} · {app.bundle_id} {app.version} · {runtime}"
+        identity = f"{repository}@{revision} · {app.bundle_id} {app.version} · {runtime}"
         return build, identity
 
     async def _custom_ios(self, environment: PlatformEnvironment, checkout: Path) -> _SimulatorApp:
@@ -830,6 +868,7 @@ async def _web_recording(
             redactor,
             _fill_selectors(build.setup),
             on_username=on_username,
+            mock_entry=mock.entry if mock else "",
         )
         if log is not None:
             log.append(f"Start Chromium session for {origin(build.start_url)}\n")

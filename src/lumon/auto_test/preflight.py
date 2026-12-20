@@ -48,6 +48,15 @@ async def inspect_preflight(
         checks.append(ios)
     if android is not None:
         checks.append(android)
+    if any(env.fetch_url for p in platform_profiles(settings) for env in p.environments):
+        checks.append(
+            _check(
+                "Fetch URL",
+                bool(shutil.which("curl")),
+                "curl available. Build checked at run time.",
+                "Install curl to download test builds.",
+            )
+        )
     if not settings.trigger_jql:
         checks.append(
             PreflightCheck(

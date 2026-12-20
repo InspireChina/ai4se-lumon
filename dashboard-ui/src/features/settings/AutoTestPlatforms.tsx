@@ -35,7 +35,7 @@ export function AutoTestPlatforms({ profiles, version, repositories, onSave, onD
     }));
   }
   async function save(next: Profile[]): Promise<void> {
-    if (next.some(profile => profile.platform === "android" && profile.environments.some(env => !env.build_command?.trim()))) {
+    if (next.some(profile => profile.platform === "android" && profile.environments.some(env => !env.build_command?.trim() && !env.fetch_url?.trim()))) {
       setSaveError(l.required);
       return;
     }

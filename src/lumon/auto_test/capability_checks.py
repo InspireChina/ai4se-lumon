@@ -1,15 +1,17 @@
-"""Compare observed UI behavior with read-only QA data."""
+"""Prepare scoped QA records and verify UI outcomes using enabled Capabilities."""
 
 from __future__ import annotations
 
 import json
-from collections.abc import Collection
+from collections.abc import AsyncGenerator, Collection
+from contextlib import asynccontextmanager
 
 from pydantic import Field, ValidationError
 
 from lumon.auto_test.codex_runner import AutoTestTool, CodexTestRunner, CommandEvidence
 from lumon.auto_test.config import Identifier, TestEnvironment
 from lumon.auto_test.diagnostics import Redact, redact_diagnostic
+from lumon.auto_test.fixtures import CleanupError
 from lumon.auto_test.model import CapabilityCheckOutcome, Case, LookupData, Observation, Record
 from lumon.auto_test.planning import read_enabled_capability
 from lumon.auto_test.platforms import platform_account_pool, platform_profiles
@@ -147,6 +149,94 @@ Return a verified ID or null with a brief reason. Never guess or expose private 
         ):
             raise PreflightError("No matching reference confirmed by the QA tool.")
         return reference
+
+
+class _ProvisionResult(Record):
+    reference: Identifier | None
+    write_attempted: bool
+
+
+class _Cleanup(Record):
+    clean: bool
+
+
+@asynccontextmanager
+async def provision_record(
+    runtime: TestRuntime,
+    codex: CodexTestRunner,
+    case: Case,
+    *,
+    environment: TestEnvironment,
+    selections: tuple[tuple[str, str], ...],
+    capability_id: str,
+    tag: str,
+    requirement: str,
+) -> AsyncGenerator[str]:
+    workspace = runtime.sources.workspace
+    catalog = CapabilityCatalog(workspace)
+    guidance = read_enabled_capability(
+        catalog, catalog.discover().enabled, capability_id, runtime.redactor
+    )
+    if not guidance or not codex.story:
+        raise PreflightError("No enabled QA setup Capability for this Story.")
+    accounts = _lookup_accounts(runtime, case, environment, selections)
+    context = json.dumps(
+        {
+            "environment": environment,
+            "targets": selections,
+            "tag": tag,
+            "capability": guidance,
+            "accounts": accounts,
+        },
+        ensure_ascii=False,
+    )
+    cleanup = True
+    try:
+        async with codex.session(workspace=workspace) as session:
+            reply = await session.turn(
+                context + "\nRequirement: " + requirement,
+                None,
+                _ProvisionResult.model_json_schema(),
+                instructions="""Auto Test provision. Use this CLI without asking for confirmation
+only where its guide preauthorizes noninteractive setup and cleanup for this QA scope.
+Otherwise skip this route. Verify target, account, role, unique tag and cleanup method
+before creating one tagged record. No production, external sends or existing data edits.
+Read back by exact tag and account. Print one tab-separated query row with tag and
+nonsecret ID. Never echo or guess. If unavailable return null reference. Report
+write_attempted=true even if a write timed out or its outcome is unknown. Never replay.""",
+                timeout=120,
+            )
+            receipt = _ProvisionResult.model_validate_json(reply)
+            if not receipt.reference:
+                cleanup = receipt.write_attempted
+                raise PreflightError("No reversible QA setup was available.")
+            if not receipt.write_attempted or not session.commands.contains(
+                f"{tag}\t{receipt.reference}"
+            ):
+                raise PreflightError("QA setup did not confirm the new record.")
+        yield receipt.reference
+    finally:
+        # A failed turn can still have committed a write. Reconcile by tag, never by guessed ID.
+        if cleanup:
+            try:
+                async with codex.session(workspace=workspace) as session:
+                    reply = await session.turn(
+                        context,
+                        None,
+                        _Cleanup.model_json_schema(),
+                        instructions="""Auto Test cleanup. Within the same preauthorized QA scope,
+proceed without asking for confirmation. Check exact tag, account and environment first.
+Remove only this attempt's verified record. Never guess, send externally or use production.
+If ownership is ambiguous, stop and return clean=false. Query the remaining count even
+when already absent. Print one tab-separated query row with tag and count. Never echo.
+Report clean only for confirmed zero remaining rows.""",
+                        timeout=90,
+                    )
+                    verified = _Cleanup.model_validate_json(reply)
+                    if not verified.clean or not session.commands.contains(f"{tag}\t0"):
+                        raise PreflightError("QA cleanup not verified.")
+            except (LumonError, ValueError, OSError, TimeoutError) as exc:
+                raise CleanupError(f"Verify QA cleanup for {tag}.") from exc
 
 
 async def compare_capabilities(

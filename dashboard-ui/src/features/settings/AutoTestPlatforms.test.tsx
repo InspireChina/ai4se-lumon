@@ -186,8 +186,8 @@ it.each([
     await act(async () => select(dialog.querySelector("select")!, platform));
     expect(dialog.querySelector(`.at-dialog-heading .lucide-${platform}`)).not.toBeNull();
     expect(Array.from(dialog.querySelectorAll("label > span"), span => span.textContent))
-      .toEqual(["Platform", "Workspace repository", "Build command"]);
-    expect(dialog.querySelector("input, .at-setup")).toBeNull();
+      .toEqual(["Platform", "Workspace repository", "Fetch URL", "Build command"]);
+    expect(dialog.querySelector("input:not([type=password]), .at-setup")).toBeNull();
     expect(dialog.querySelector("form")?.checkValidity()).toBe(false);
     await act(async () => select(dialog.querySelectorAll("select")[1], "mbpass-app"));
     if (platform === "android") {
@@ -245,15 +245,40 @@ it("edits only the selected iOS build command and keeps existing accounts, overr
     await act(async () => button(card, "Edit platform · MBPass App").click());
     const dialog = node.querySelector("dialog")!;
     expect(Array.from(dialog.querySelectorAll("label > span"), span => span.textContent))
-      .toEqual(["Environment", "Workspace repository", "Build command"]);
+      .toEqual(["Environment", "Workspace repository", "Fetch URL", "Build command"]);
     await act(async () => select(dialog.querySelector("select")!, "1"));
     expect(dialog.querySelector("textarea")?.value).toBe("yarn build:uat");
-    expect(dialog.querySelector("input, .at-setup")).toBeNull();
+    expect(dialog.querySelector("input:not([type=password]), .at-setup")).toBeNull();
     await act(async () => edit(dialog.querySelector("textarea")!, "yarn prepare\nyarn build:uat"));
     await act(async () => button(dialog, "Save").click());
     expect(onSave).toHaveBeenLastCalledWith([{ ...ios, environments: [
       dev, { ...uat, build_command: "yarn prepare\nyarn build:uat" },
     ] }], "v2");
+  } finally {
+    await act(async () => root.unmount());
+    node.remove();
+  }
+});
+
+it("saves an Android Fetch URL without a build command", async () => {
+  const node = document.createElement("div");
+  document.body.append(node);
+  const root = createRoot(node);
+  const onSave = vi.fn(async () => true);
+  try {
+    await act(async () => root.render(<I18nProvider><AutoTestPlatforms profiles={[]} version="v1"
+      repositories={["mobile"]} onSave={onSave} onDirtyChange={vi.fn()} /></I18nProvider>));
+    await act(async () => button(node, "Add platform").click());
+    const dialog = node.querySelector("dialog")!;
+    await act(async () => select(dialog.querySelector("select")!, "android"));
+    await act(async () => select(dialog.querySelectorAll("select")[1], "mobile"));
+    const url = "https://files.example.test/mobile.apk";
+    await act(async () => edit(dialog.querySelector('input[type="password"]')!, url));
+    expect(dialog.querySelector("textarea")?.required).toBe(false);
+    await act(async () => button(dialog, "Save").click());
+    expect(onSave).toHaveBeenCalledWith([expect.objectContaining({
+      environments: [expect.objectContaining({ fetch_url: url })],
+    })], "v1");
   } finally {
     await act(async () => root.unmount());
     node.remove();

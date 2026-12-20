@@ -213,6 +213,9 @@ def add_auto_test_routes(
         fingerprint = hashlib.sha256()
         for profile in profiles:
             fingerprint.update(profile.model_dump_json().encode())
+            for env in profile.environments:
+                if env.fetch_url:
+                    fingerprint.update(env.fetch_url.get_secret_value().encode())
         fingerprint.update(json.dumps(settings.qa_environments, sort_keys=True).encode())
         return PlatformControls(
             qa_environments=settings.qa_environments,

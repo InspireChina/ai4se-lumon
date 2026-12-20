@@ -51,6 +51,7 @@ class WebWindow(SetupTarget):
     redactor: TestRedactor
     secret_selectors: tuple[str, ...] = ()
     on_username: Callable[[str], None] | None = None
+    mock_entry: str = ""
 
     async def require_target(self) -> None:
         if self.page.is_closed():
@@ -167,6 +168,28 @@ class WebWindow(SetupTarget):
             None,
         )
 
+    def _entry_tool(self, recovery: ComputerUseRecovery) -> AutoTestTool:
+        async def navigate(arguments: object) -> dict[str, str]:
+            await self.require_target()
+            if arguments != {} or not self.mock_entry or origin(self.page.url) != self.endpoint:
+                raise PreflightError("Open the mock record only from the selected QA app.")
+            recovery.needs_screen = True
+            try:
+                await self.page.goto(
+                    self.endpoint + self.mock_entry, wait_until="domcontentloaded", timeout=25000
+                )
+            except PlaywrightError:
+                raise PreflightError("Could not open the mock detail page.") from None
+            return {"type": "inputText", "text": "Inspect the detail screen. Verify the record."}
+
+        return AutoTestTool(
+            "open_mock_record",
+            "After login, open the configured mock detail page once.",
+            Record.model_json_schema(),
+            navigate,
+            1,
+        )
+
     def _text_tool(
         self, login: PlatformLogin | None, recovery: ComputerUseRecovery
     ) -> AutoTestTool:
@@ -250,6 +273,9 @@ class WebWindow(SetupTarget):
         async with codex.session(computer_use=self.host, workspace=workspace) as session:
             session.recovery = recovery
             session.local_tools = (self._text_tool(login, recovery),)
+            if self.mock_entry:
+                session.local_tools += (self._entry_tool(recovery),)
+                instructions += " After login call open_mock_record, then inspect the new screen."
             reply = await session.turn(
                 prompt,
                 self._login_tool(login, recovery),

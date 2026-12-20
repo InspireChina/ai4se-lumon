@@ -6013,11 +6013,19 @@ def test_android_profile_roundtrip_and_account_selection(
         platform_login(config, "android", (profile.name, env), (), "QA-1-1-1")
 
 
+@pytest.mark.parametrize("prebuilt", [True, False])
 def test_android_build_reuses_one_pinned_apk_for_the_default_and_named_target(
-    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str], monkeypatch: pytest.MonkeyPatch
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+    prebuilt: bool,
 ) -> None:
     _, _, root, _, sha = workspace
-    dev = PlatformEnvironment(name="DEV", kind="development", build_command="make test-apk")
+    dev = PlatformEnvironment(
+        name="DEV",
+        kind="development",
+        build_command="make test-apk",
+        fetch_url=SecretStr("https://test.example/app.apk") if prebuilt else None,
+    )
     profile = PlatformProfile(
         name="Mobile", platform="android", repository="app", environments=(dev,)
     )
@@ -6054,6 +6062,15 @@ def test_android_build_reuses_one_pinned_apk_for_the_default_and_named_target(
         finally:
             stopped.append(device.serial)
 
+    async def fetch(
+        secret: SecretStr, repo: object, platform: str, destination: Path, cache: Path, pinned: str
+    ) -> str:
+        assert prebuilt and not pinned and platform == "android" and secret == dev.fetch_url
+        destination.mkdir()
+        (destination / "test.apk").write_bytes(b"fake")
+        return sha
+
+    monkeypatch.setattr("lumon.auto_test.runtime.fetch_build", fetch)
     monkeypatch.setattr("lumon.auto_test.runtime.command", build)
     monkeypatch.setattr("lumon.auto_test.runtime.android_sdk", Mock(return_value=sdk))
     monkeypatch.setattr("lumon.auto_test.runtime.android_emulator", emulator)
@@ -6067,6 +6084,7 @@ def test_android_build_reuses_one_pinned_apk_for_the_default_and_named_target(
             runtime = Runtime(settings, sources, root / "scratch", stack)
             identity = await runtime.build("android")
             assert identity == await runtime.build("android", target_name="Mobile")
+            assert bool(sources.pinned) is not prebuilt
             assert sha in identity and "test.example 1.2" in identity
             assert runtime.selected_environments((("android", "Mobile"),))[0].name == "DEV"
             assert len(installs) == 1 and not stopped
@@ -6685,3 +6703,44 @@ def test_auto_test_rejects_unsafe_or_stale_replies(
     if scenario == "unrelated":
         assert asyncio.run(service.poll(workspace_id)).status == "idle"
         assert assess.await_count == 1
+
+
+def test_fetch_url_dashboard_roundtrip(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+) -> None:
+    registry, uid, _, _, _ = workspace
+    client = TestClient(
+        create_app(DashboardService(registry=registry, state_root=registry.layout.root))
+    )
+    path = f"/api/workspaces/{uid}/auto-test/settings"
+    url = "https://bot:fixture-token@files.example.test/app.apk"
+    profile = {
+        "name": "Mobile",
+        "platform": "android",
+        "repository": "app",
+        "environments": [{"kind": "test", "name": "QA", "fetch_url": url}],
+    }
+    saved = client.put(path, json={"platforms": [profile]})
+    assert saved.status_code == 200 and "fixture-token" not in saved.text
+    response = client.get(path)
+    assert "fixture-token" not in response.text
+    masked = response.json()["platforms"]
+    assert masked[0]["environments"][0]["fetch_url"] == "**********"
+    assert client.put(path, json={"platforms": masked}).status_code == 200
+    store = WorkspaceSettingsStore(registry.layout.root)
+    platforms = store.load_test_platforms(uid).platforms
+    assert platforms
+    fetch = platforms[0].environments[0].fetch_url
+    assert fetch and fetch.get_secret_value() == url
+    context = planner_platform_context(AutoTestSettings(platforms=platforms))
+    assert "prebuilt" in str(context) and "fixture-token" not in str(context)
+    assert (
+        b"fixture-token"
+        not in store.path_for(uid).with_name("auto-test-platforms.json").read_bytes()
+    )
+    masked[0]["environments"][0]["kind"] = "uat"
+    assert client.put(path, json={"platforms": masked}).is_error
+    key = store.path_for(uid).with_name("auto-test-platforms.key")
+    assert key.stat().st_mode & 0o777 == 0o600
+    assert client.put(path, json={"platforms": []}).status_code == 200
+    assert not key.exists()

@@ -113,6 +113,7 @@ class WebMock:
     status: int
     body: str = field(repr=False)
     used: bool = False
+    entry: str = ""
 
     login_error: str = field(default="", init=False)
     _filled: str = field(default="", repr=False, init=False)
@@ -228,4 +229,13 @@ async def web_mock(option: MockData, sources: Sources, redact: Redact) -> WebMoc
         raise PreflightError("The mock API response is not valid JSON.") from None
     if redact(response) != response or "[REDACTED]" in response:
         raise PreflightError("The mock API response contains restricted values.")
-    return WebMock(option.target, path, option.status, response)
+    entry = option.entry_path.replace("{{fixture}}", option.reference)
+    if entry and (
+        not re.fullmatch(r"/[A-Za-z0-9_][A-Za-z0-9_./-]*", entry)
+        or "//" in entry
+        or {"..", "."}.intersection(entry.split("/"))
+        or option.reference not in entry.split("/")
+        or _SENSITIVE.search(entry)
+    ):
+        raise PreflightError("Use a same-site detail path with the mock record ID.")
+    return WebMock(option.target, path, option.status, response, entry=entry)

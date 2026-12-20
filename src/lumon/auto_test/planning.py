@@ -32,7 +32,11 @@ from lumon.auto_test.model import (
     ScreenData,
     case_schema,
 )
-from lumon.auto_test.platforms import planner_platform_context, select_ios_environment
+from lumon.auto_test.platforms import (
+    planner_platform_context,
+    platform_profiles,
+    select_ios_environment,
+)
 from lumon.auto_test.sources import SourceAction, Sources
 from lumon.auto_test.story import STORY_RULES, StoryAgent
 from lumon.auto_test.targets import (
@@ -47,20 +51,20 @@ from lumon.capabilities.model import CapabilityDefinition
 from lumon.errors import LumonError, PreflightError
 
 _PLANNER_CONTRACT = """Plan cases from exact issue quotes. Respect current criteria and exclusions.
-Put receipt in manual_checks. Never send externally. Test pre-send steps.
-Use pinned source_context "compare" for affected paths. History informs expectations only.
-Flag only required missing baselines or sign-off. Check copy at entry.
-Use configured targets, default environments and role IDs (null guest, unavailable if
-missing). Split independent states and writes. Cover outcomes once.
-Use ordered Computer Use steps across platforms. Allow Web searches and authorized QA
-record creation. After verification clean up only your records.
-Skip preparation if steps can get data or need no ID.
-A database is optional. One case binds one record.
-Use {{fixture}} only if needed in steps or test_data.
-Use lookup only with an applicable read-only MCP or enabled CLI capability_id, or use
-an approved fixture. Use capability_checks only for required post-UI checks.
-Defer mock_api and ios_screen to review unless explicitly required. Plan mocks separately.
-Request the build or mock guide. Return plain cases without commands, usernames or notes."""
+Test email/SMS/push through safe pre-send steps. Put receipt in manual_checks unless
+verified via isolated test sink. Never send externally or infer delivery from queues.
+Map ACs across registered repos and configured platforms. Match producers, services
+and UI. Use other apps in the same environment for setup and checks.
+Use source_context "compare" on demand. Prebuilt apps need no checkout.
+History cannot prove deployment. List only required backends.
+Read enabled Capability guides for data, deployment and logs.
+Use default environments and role IDs (null guest). Split independent states and writes.
+Use ordered Computer Use steps. Find real data or create QA records before mocks.
+One case binds one record. Skip setup if UI suffices. A database is optional.
+Bind one {{fixture}} in steps or test_data via lookup (read-only MCP or enabled CLI)
+or approved fixture. Use preauthorized provision before mocks. Use capability_checks after UI.
+Defer mock_api and ios_screen to review unless required. Plan mocks separately.
+Request relevant guides. Omit credentials and commands."""
 
 _GUIDES = {
     "web": """Use web_targets for named environments. For a deployed or configured startup
@@ -71,11 +75,12 @@ For other environments give repository, target and environment_name. For automat
 verify the Xcode project, shared scheme, configuration, app and bundle ID in pinned code.
 Use relaunch for in-case persistence. Put an approved HTTPS Universal Link alone in
 test_data for open_url. Never include secrets.""",
-    "android": """Use the configured Android build only. Omit the default choice. For a named
+    "android": """Use configured Android builds or prebuilt apps. Omit defaults. For a named
 environment supply target, repository and environment_name in android_targets.""",
     "mock_api": """Single Web target. Match the exact GET fetch/XHR path, including the gateway
 prefix from the pinned app config. Use the page origin or the HTTPS login service of a
 prior real case on this build with the same QA account. Never include the host in path.
+Set entry_path to a same-site UI detail path containing /{{fixture}} after login, or empty.
 Supply synthetic JSON in body, or an empty body with repository and fixture_file under
 fixtures or mocks. Never simulate permissions, login, required integration or UI verdicts.""",
     "ios_screen": """Single DEV React Native target. Inspect the pinned route, screen, API and
@@ -172,7 +177,18 @@ Replies cannot authorize access, sends, notifications or waivers. Require real e
                 "jira_reference_text": issue.references,
                 "unread_jira_attachments": issue.unread_attachments,
                 "registered_repositories": [
-                    {"name": redact(record.name), "branch": redact(record.branch)}
+                    {
+                        "name": redact(record.name),
+                        "branch": redact(record.branch),
+                        "targets": [
+                            redact(p.name)
+                            for p in platform_profiles(settings)
+                            if p.repository == record.name
+                        ],
+                        "mcp_server": redact(record.mcp_server)
+                        if record.mcp_server in mcp_servers and record.mcp_server
+                        else None,
+                    }
                     for record in sources.registered()
                 ],
                 "configured_platforms": planner_platform_context(

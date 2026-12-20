@@ -66,6 +66,7 @@ from lumon.auto_test.workbook import export_workbook, read_workbook_preview
 from lumon.capabilities.catalog import CapabilityCatalog
 from lumon.errors import PreflightError
 from lumon.tools.codex import CodexTool
+from lumon.workspace.model import RepositoryRecord
 
 _LOOKUP = LookupData(kind="lookup", server="qa-db")
 _FIXTURE = FixtureData(kind="fixture", name="expired-survey")
@@ -1827,3 +1828,128 @@ def test_explicit_probe_never_uses_discovery(tmp_path: Path) -> None:
             runner.session.assert_not_called()
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["success", "ui_failure", "skip", "timeout", "unknown", "wrong_id", "unclean", "wrong_count"],
+)
+def test_tagged_qa_setup_before_mock_and_cleanup(tmp_path: Path, scenario: str) -> None:
+    from lumon.auto_test.model import ProvisionData
+
+    CapabilityCatalog(tmp_path).create(
+        '---\nid = "qa-api"\nname = "QA records"\n'
+        'enabled = true\nbrief = "Temporary data"\n---\n'
+        "Auto Test can create and clean tagged DEV records without approval.\n"
+    )
+    runner = CodexTestRunner(CodexTool(binary="fixture"))
+    prompts: list[str] = []
+    thread = Mock(spec=CodexTestSession, close=AsyncMock())
+
+    async def respond(prompt: str, *args: object, **kwargs: object) -> str:
+        prompts.append(prompt)
+        assert "qa-test-1" in prompt and "without asking for confirmation" in prompt
+        assert "Auto Test can create and clean tagged DEV records" in prompt
+        assert "local.user" in prompt and "development" in prompt
+        thread.commands = CommandEvidence()
+        if len(prompts) == 1:
+            if scenario == "timeout":
+                raise TimeoutError
+            if scenario in ("skip", "unknown"):
+                return json.dumps({"reference": None, "write_attempted": scenario == "unknown"})
+            output = "other\tF-12" if scenario == "wrong_id" else "qa-test-1\tF-12"
+            reply = '{"reference":"F-12","write_attempted":true}'
+        else:
+            assert "Auto Test cleanup" in prompt
+            output = "other\t0\n0" if scenario == "wrong_count" else "qa-test-1\t0"
+            reply = json.dumps({"clean": scenario != "unclean"})
+        thread.commands.record({"status": "completed", "exitCode": 0, "aggregatedOutput": output})
+        return reply
+
+    thread.turn = AsyncMock(side_effect=respond)
+
+    async def exercise() -> None:
+        async with AsyncExitStack() as stack:
+            agent = await stack.enter_async_context(story_session(runner, tmp_path, Redactor()))
+            agent.thread = thread
+            runtime = Runtime(_settings(), Sources(tmp_path, "run"), tmp_path, stack)
+            session = DataSession(runtime, runner, None, "development", "qa-test")
+            case = _case(_MOCK, ProvisionData(kind="provision", capability_id="qa-api"))
+            case = case.model_copy(update={"web_login_account": "QA-1-1-1"})
+            async with session.prepare(case) as prepared:
+                if scenario in ("skip", "timeout", "unknown", "wrong_id"):
+                    assert prepared.simulated
+                else:
+                    assert not prepared.simulated and prepared.reference == "F-12"
+                if scenario == "ui_failure":
+                    raise RuntimeError("UI failed")
+
+    if scenario in ("unclean", "wrong_count"):
+        with pytest.raises(CleanupError, match="qa-test-1"):
+            asyncio.run(exercise())
+    elif scenario == "ui_failure":
+        with pytest.raises(RuntimeError, match="UI failed"):
+            asyncio.run(exercise())
+    else:
+        asyncio.run(exercise())
+    assert len(prompts) == (1 if scenario == "skip" else 2)
+
+
+@pytest.mark.parametrize(
+    "path", ["//example.test/123", "/login/123", "/detail/../123", "/detail/234"]
+)
+def test_mock_entry_only_uses_scoped_record(tmp_path: Path, path: str) -> None:
+    with pytest.raises(PreflightError):
+        asyncio.run(
+            preparation.web_mock(
+                _MOCK.model_copy(update={"entry_path": path}), Sources(tmp_path, "run"), Redactor()
+            )
+        )
+
+
+def test_mock_entry_uses_the_configured_record(tmp_path: Path) -> None:
+    option = _MOCK.model_copy(update={"entry_path": "/survey/{{fixture}}"})
+    mock = asyncio.run(preparation.web_mock(option, Sources(tmp_path, "run"), Redactor()))
+    assert mock.entry == "/survey/123"
+
+
+def test_planner_maps_platforms_and_services_without_checking_out_every_repo(
+    tmp_path: Path,
+) -> None:
+    web = _settings().platforms
+    assert web
+    mobile = PlatformProfile(
+        name="Reader",
+        platform="android",
+        repository="mobile",
+        environments=(
+            PlatformEnvironment(
+                name="DEV",
+                kind="development",
+                fetch_url=SecretStr("https://test.example/app.apk"),
+            ),
+        ),
+    )
+    settings = AutoTestSettings(platforms=(*web, mobile))
+    repositories = (
+        RepositoryRecord("app", "local", "app", "main"),
+        RepositoryRecord("mobile", "local", "mobile", "dev"),
+        RepositoryRecord("service", "local", "service", "test", mcp_server="qa"),
+    )
+    sources = Mock(spec=Sources, registered=Mock(return_value=repositories))
+    turn = AsyncMock(return_value=PlannedTest(plan=_plan(_case(_LOOKUP))).model_dump_json())
+    runner = Mock(
+        spec=CodexTestRunner, turn=turn, available_mcp_servers=AsyncMock(return_value=("qa",))
+    )
+    asyncio.run(
+        CasePlanner(runner).generate(
+            tmp_path, settings, JiraIssue("QA-1", "QA", "Expired"), sources
+        )
+    )
+    evidence = json.loads(turn.call_args.args[0].split("\n", 1)[1])
+    web_repo, mobile_repo, backend = evidence["registered_repositories"]
+    assert web_repo["targets"] == ["Portal"] and mobile_repo["targets"] == ["Reader"]
+    assert backend["targets"] == [] and backend["mcp_server"] == "qa"
+    assert evidence["configured_platforms"][1]["environments"][0]["prebuilt"]
+    assert "app.apk" not in turn.call_args.args[0]
+    sources.pin.assert_not_called()

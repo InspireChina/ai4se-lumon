@@ -122,7 +122,10 @@ def planner_platform_context(
                         "app_url": redact_diagnostic(env.app_url, clean),
                         "has_startup_command": bool(env.startup_command)
                         and profile.platform == "web",
-                        "has_custom_build": bool(env.build_command) and profile.platform != "web",
+                        "has_custom_build": bool(env.build_command)
+                        and profile.platform != "web"
+                        and not env.fetch_url,
+                        **({"prebuilt": True} if env.fetch_url else {}),
                         "login_accounts": [
                             {
                                 "id": reference,

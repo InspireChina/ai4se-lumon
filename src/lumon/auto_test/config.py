@@ -202,6 +202,7 @@ class PlatformEnvironment(SettingsModel):
     description: str = Field(default="", max_length=240)
     startup_command: str = Field(default="", max_length=1024, repr=False)
     app_url: str = Field(default="", max_length=2048)
+    fetch_url: SecretStr | None = Field(default=None, max_length=4096, repr=False)
     build_command: str = Field(default="", max_length=2048, repr=False)
     app_path: str = Field(default="", max_length=500)
     bundle_id: str = Field(default="", max_length=128)
@@ -221,6 +222,31 @@ class PlatformEnvironment(SettingsModel):
         if value:
             http_origin(value)
         return value
+
+    @field_validator("fetch_url")
+    @classmethod
+    def validate_fetch(cls, secret: SecretStr | None) -> SecretStr | None:
+        if not secret:
+            return None
+        url = secret.get_secret_value()
+        if url == "**********":
+            return secret
+        parsed = urlsplit(url)
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.fragment
+            or parsed.port == 0
+            or re.search(r'[\s\x00-\x1f\x7f"\\]', url)
+        ):
+            raise ValueError("Use an HTTPS artifact or workflow URL.")
+        return secret
+
+    @field_serializer("fetch_url")
+    def serialize_fetch(self, secret: SecretStr | None, info: FieldSerializationInfo) -> str | None:
+        if secret and info.context is PLATFORM_CREDENTIALS_STORAGE:
+            return secret.get_secret_value()
+        return str(secret) if secret else None
 
     @field_validator("build_command")
     @classmethod
@@ -261,10 +287,14 @@ class PlatformProfile(SettingsModel):
 
     @model_validator(mode="after")
     def validate_android_build(self) -> Self:
+        if self.platform == "web" and any(env.fetch_url for env in self.environments):
+            raise ValueError("Use App URL for Web.")
         if self.platform == "android":
             for environment in self.environments:
-                if not environment.build_command:
-                    raise ValueError("Set an Android build command that produces one APK.")
+                if not environment.build_command and not environment.fetch_url:
+                    raise ValueError(
+                        "Set a Fetch URL or Android build command that produces one APK."
+                    )
                 if environment.app_path or environment.bundle_id or environment.setup:
                     raise ValueError("Android uses APK metadata and test accounts for setup.")
         return self

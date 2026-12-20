@@ -107,12 +107,21 @@ export function BuildCommandField({ platform, environment, labels, disabled, onC
   platform: Profile["platform"]; environment: Environment; labels: PlatformLabels; disabled: boolean;
   onChange: (patch: Partial<Environment>) => void;
 }): React.JSX.Element {
-  return <label className="at-card-field">
+  const saved = environment.fetch_url === "**********";
+  return <>
+    <label className="at-card-field">
+      <span className="at-field-title">{labels.fetchUrl}</span>
+      <input className="text-input mono" type="password" autoComplete="new-password" spellCheck={false}
+        disabled={disabled} maxLength={4096} placeholder="https://…" value={environment.fetch_url ?? ""}
+        onFocus={event => { if (saved) event.currentTarget.select(); }}
+        onChange={event => onChange({ fetch_url: event.target.value || null })} />
+    </label>
+    <label className="at-card-field">
     <span className="at-field-title">{labels.buildCommand}</span>
     <textarea className="text-input text-area mono" rows={2} maxLength={2048} spellCheck={false}
-      disabled={disabled} required={platform === "android"} placeholder={platform === "android" ? "" : labels.xcodeBuild} value={environment.build_command ?? ""}
+      disabled={disabled || Boolean(environment.fetch_url)} required={platform === "android" && !environment.fetch_url?.trim()} placeholder={platform === "android" ? "" : labels.xcodeBuild} value={environment.build_command ?? ""}
       onChange={event => onChange({ build_command: event.target.value })} />
-  </label>;
+  </label></>;
 }
 
 function SetupFields({ steps, labels: l, onChange }: {
@@ -193,16 +202,16 @@ export function PlatformEditor({ initial, mode, labels: l, names, repositories, 
   }
 
   function save(): void {
-    // A new mobile profile uses only the build command, even if Web fields were edited first.
+    // A new mobile profile uses only the mobile source fields, even if Web fields were edited first.
     const next = isMobile && mode === "add" ? {
       ...profile,
       name: mobileProfileName(profile.repository, names, platformNames[profile.platform]),
-      environments: [{ ...newEnvironment("DEV", "development"), build_command: environment.build_command ?? "" }],
+      environments: [{ ...newEnvironment("DEV", "development"), build_command: environment.build_command ?? "", ...(environment.fetch_url ? { fetch_url: environment.fetch_url } : {}) }],
     } : profile;
     const environments = next.environments;
     const incompleteAccount = (account: TestLoginProfile) => account.username !== undefined && !account.username.trim();
     const incomplete = environments.findIndex(env => !env.name.trim() || env.accounts.some(incompleteAccount)
-      || (next.platform === "android" && !env.build_command?.trim()));
+      || (next.platform === "android" && !env.build_command?.trim() && !env.fetch_url?.trim()));
     if (!next.name.trim() || incomplete >= 0) {
       if (incomplete >= 0) setEnvironmentIndex(incomplete);
       setError(l.required);

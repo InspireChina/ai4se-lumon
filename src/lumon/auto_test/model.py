@@ -45,6 +45,15 @@ class LookupData(Record):
     capability_id: Identifier | None = None
 
 
+class ProvisionData(Record):
+    """After real lookup, provision a tagged test record via a write-enabled QA CLI.
+    Require reversible setup and independent readback. Never send notifications.
+    """
+
+    kind: Literal["provision"]
+    capability_id: Identifier
+
+
 class FixtureData(Record):
     kind: Literal["fixture"]
     name: Identifier
@@ -53,6 +62,7 @@ class FixtureData(Record):
 class MockData(Record):
     kind: Literal["mock_api"]
     target: ProfileName | None
+    entry_path: str = Field(default="", max_length=350)
     path: Annotated[str, Field(min_length=2, max_length=350)]
     status: int = Field(ge=200, le=599)
     reference: Identifier
@@ -79,7 +89,7 @@ class ScreenData(Record):
     overlay: Text | None = None
 
 
-DataOption = LookupData | FixtureData | MockData | ScreenData
+DataOption = LookupData | ProvisionData | FixtureData | MockData | ScreenData
 
 
 class DataPreparation(Record):
