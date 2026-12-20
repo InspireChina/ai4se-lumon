@@ -171,13 +171,31 @@ def test_story_workflow_sets_sprint_only_for_approved_new_stories(tmp_path: Path
     ensure_planning_workflows(tmp_path)
     catalog = FlowCatalog(tmp_path)
     story = catalog.read("lumon-story-planning").body
+    assert "No repository or issue tracker is required" in story
+    assert "ask for approval of the content only" in story
+    assert "skip Jira and TWG" in story
+    assert "Keep this choice across revisions" in story
+    assert "## Publish to Jira on request" in story
     assert "Wait for explicit approval" in story
     assert "approved sprint is still active" in story
     assert "Set the Sprint field when creating the Story" in story
     assert "Never fall back to the backlog" in story
     assert "active sprint ID" in story and "Keep its current sprint" in story
     assert "Never write to Jira" in story
+    assert "explicit approval to create without a" in story
+    assert "A missing sprint or failed query never authorizes the Kanban path" in story
     assert "Set the Sprint field" not in catalog.read("lumon-technical-planning").body
+
+
+def test_planning_workflows_share_criteria_and_no_jira_choice(tmp_path: Path) -> None:
+    ensure_planning_workflows(tmp_path)
+    catalog = FlowCatalog(tmp_path)
+    story = catalog.read("lumon-story-planning").body
+    plan = catalog.read("lumon-technical-planning").body
+    assert "`AC1`, `AC2`" in story and "`AC1`, `AC2`" in plan
+    assert "Given/When/Then" in story and "traceability table" in plan
+    assert "Preserve the Story's IDs" in plan
+    assert "Honor a no-Jira Story across revisions" in plan
 
 
 def test_upgrade_creates_editable_flows_once_without_replacing_user_edits(tmp_path: Path) -> None:

@@ -405,7 +405,14 @@ def test_planning_skills_are_interactive_and_respect_workspace_choices(
     assert not builder.resolve_workspace(automation="delivery").flow_briefs
     assert not builder.resolve_workspace().flow_briefs
     prompt = builder.build_prompt(context, (), "Create a story")
-    assert "No default Jira target" in prompt
+    for request in (
+        prompt,
+        builder.build_resume_prompt("Approve the story", flow_briefs=context.flow_briefs),
+    ):
+        assert "No default Jira target" in request
+        assert "确认后在会话中返回完整定稿" in request
+        assert "仅在用户要求发布时才确认写入目标" in request
+        assert "活跃 Sprint" not in request and "Backlog" not in request
     assert "SKILL.md" in prompt and "Repository Mapping" in prompt
     assert "最新完整 Markdown" in prompt and "重新等待用户明确批准" in prompt
     assert "## 基于 Code Base" not in prompt
@@ -420,17 +427,23 @@ def test_planning_skills_are_interactive_and_respect_workspace_choices(
         builder.build_resume_prompt("I approve the draft", flow_briefs=context.flow_briefs),
     ):
         assert "qa.atlassian.net / QA" in request
+        assert "不用 Jira 时优先于工作区默认设置" in request
+        assert "后续改稿沿用此选择" in request
         assert "多个活跃 Sprint 时请用户选择" in request
         assert "无法核实目标时不建单" in request
         assert "不得退回 Backlog" in request
         assert "用户明确批准后再查重并复核 Sprint" in request
         assert "回读核对活跃 Sprint ID" in request
         assert "更新已有 Story 时保留原 Sprint" in request
+        assert "无活跃 Sprint 或查询失败时停止" in request
+        assert "仅限已核实不使用 Sprint 的 Kanban 项目" in request
+        assert "用户明确批准无 Sprint 建单" in request
     skill = installer.skills_root / "lumon-story-planning" / "SKILL.md"
     WorkspaceSkillSettings(state_root).set_enabled(context.workspace_id, str(skill), False)
     context = builder.resolve_workspace(interactive=True)
     resumed = builder.build_resume_prompt("Revise the plan", flow_briefs=context.flow_briefs)
     assert "lumon-story-planning" not in resumed
+    assert "Story 默认只确认内容" not in resumed
     assert "活跃 Sprint" not in resumed
     assert "lumon-technical-planning" in resumed
     assert "qa.atlassian.net / QA" in resumed

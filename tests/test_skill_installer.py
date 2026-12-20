@@ -38,7 +38,18 @@ def test_catalog_contains_chinese_dual_mode_planning_skills() -> None:
         assert "AGENTS.md" in content
 
 
-def test_standalone_story_skill_targets_the_verified_active_sprint(skills_root: Path) -> None:
+def test_story_skill_can_finish_in_chat_without_a_tracker_or_repository(skills_root: Path) -> None:
+    SkillInstaller(skills_root=skills_root).install()
+    story = (skills_root / "lumon-story-planning" / "SKILL.md").read_text(encoding="utf-8")
+    assert "没有仓库或项目文件也可起草" in story
+    assert "不调用 TWG，不要求登录" in story
+    assert "省略 Jira 字段和占位符，只请求确认内容" in story
+    assert "在会话中交付完整定稿" in story
+    assert "确认内容不授权写文件、建单或开始开发" in story
+    assert "完整 Markdown 正文，保留未改章节" in story
+
+
+def test_story_skill_targets_the_verified_active_sprint_for_jira(skills_root: Path) -> None:
     SkillInstaller(skills_root=skills_root).install()
     story = (skills_root / "lumon-story-planning" / "SKILL.md").read_text(encoding="utf-8")
     assert "twg jira board sprints query" in story and "--state active" in story
@@ -47,6 +58,23 @@ def test_standalone_story_skill_targets_the_verified_active_sprint(skills_root: 
     assert "customfield_" not in story
     assert "核对项目、类型、Sprint ID 和 active 状态" in story
     assert "不重复创建" in story and "保留原 Sprint" in story
+    assert "仅限已核实不使用 Sprint 的 Kanban 项目" in story
+    assert "用户明确批准无 Sprint 建单" in story
+    assert "创建时省略 Sprint 字段" in story
+    assert "没有活跃 Sprint 或查询失败均不得改走 Kanban 路径" in story
+
+
+def test_installed_planning_skills_share_acceptance_ids(skills_root: Path) -> None:
+    SkillInstaller(skills_root=skills_root).install()
+    story = (skills_root / "lumon-story-planning" / "SKILL.md").read_text(encoding="utf-8")
+    plan = (skills_root / "lumon-technical-planning" / "SKILL.md").read_text(encoding="utf-8")
+    assert "唯一且连续的编号" in story
+    assert "沿用已确认 Story 的无 Jira 选择" in plan
+    assert "逐条沿用 Story 的验收编号" in plan
+    assert "| AC | Verification Method | Expected Observable Result |" in plan
+    for criterion in ("AC1", "AC2"):
+        assert f"**{criterion}**" in story
+        assert f"| `{criterion}` |" in plan
 
 
 def test_existing_skill_directory_is_skipped_without_overwrite(skills_root: Path) -> None:

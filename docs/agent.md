@@ -63,15 +63,17 @@ Lumon 会移除这个标记后再回复飞书，并把经过 Workspace 校验的
 Markdown 全文，包含未改动的章节。长稿会在同一会话中分条发送，无需下载附件。
 只需澄清问题或报告 Jira 写入结果时，Agent 会简短回复。
 
-- `lumon-story-planning` 用于起草、修订和确认 Story。新建时无需已有 Jira Key。
-  Agent 会随草稿列出目标项目和当前活跃的 Sprint。若有多个候选，请选择一个。
+- `lumon-story-planning` 可直接用业务需求起草 Story，无需仓库或 Jira。可以说
+  「这个项目不用 Jira，帮我写一条过期问卷的 Story」。后续改稿沿用这个选择。
+  确认内容后，Agent 在会话中返回完整定稿。可以直接用定稿请求技术规划。
+  验收标准按 `AC1`、`AC2` 顺序编号。若要求在 Scrum 项目新建 Jira Story，Agent 会随草稿列出目标项目和活跃 Sprint。若有多个候选，请选择一个。
   获批后，Agent 在该 Sprint 中创建 Story，回读核对并返回链接和 Sprint 名称。
-  找不到活跃 Sprint 或无法核实时保留草稿，不在 Backlog 建单。修订已有 Story 保留原 Sprint。
+  找不到活跃 Sprint 或无法核实时保留草稿，不在 Backlog 建单。仅在核实 Kanban 项目不用 Sprint 且用户明确批准后才可无 Sprint 建单。修订已有 Story 保留原 Sprint。
 - `lumon-technical-planning` 用于根据已确认的需求编写技术方案。可以说「为 QA-123
-  写技术方案，先给我看草稿」。方案含 Repository Mapping，批准后写入对应的
+  写技术方案，先给我看草稿」。方案含 Repository Mapping 和按验收编号列出的验证方式与预期结果。如要求发布到 Jira，批准后写入对应的
   `## Technical Plan` 评论，保留原有 Description。
 
-规划提示要求 Agent 在改稿后重新等待用户明确批准最新正文和写入目标，写入后回读检查。
+如需发布，改稿后须重新批准最新正文和写入目标，Agent 写入后回读检查。
 无 Jira 的项目可以只在会话内规划。规划不会自动启动 Auto Delivery。
 
 这两个流程分别保存在工作区的 `lumon/flows/lumon-story-planning.md` 和

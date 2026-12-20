@@ -9,7 +9,12 @@ from string import Template
 from typing import Literal
 
 from lumon.agents.agent.model import AgentChannelContext, Message, WorkspaceContext
-from lumon.agents.agent.planning import PLANNING_RULES, STORY_CREATION_RULES, PlanningBrief
+from lumon.agents.agent.planning import (
+    PLANNING_RULES,
+    STORY_CHAT_RULES,
+    STORY_CREATION_RULES,
+    PlanningBrief,
+)
 from lumon.capabilities.model import CapabilityBrief
 from lumon.errors import AgentConfigError
 from lumon.flows.model import FlowBrief, FlowDefinition
@@ -303,9 +308,12 @@ def _render_available_flows(
     for flow in workspace:
         lines.append(f"- id: {flow.flow_id}; brief: {flow.brief}; full detail: {flow.path}")
     if allow_selection and planning:
-        lines.extend([PLANNING_RULES, planning[0].jira_target])
+        target = planning[0].jira_target
+        lines.extend([PLANNING_RULES, target or "No default Jira target."])
         if any(flow.skill_name == "lumon-story-planning" for flow in planning):
-            lines.append(STORY_CREATION_RULES)
+            lines.append(STORY_CHAT_RULES)
+            if target:
+                lines.append(STORY_CREATION_RULES)
         for flow in planning:
             lines.append(
                 f"- id: {flow.flow_id}; brief: {flow.brief}; full detail: {flow.path}; "
