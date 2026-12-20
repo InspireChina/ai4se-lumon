@@ -122,7 +122,6 @@ from lumon.auto_test.targets import (
 )
 from lumon.auto_test.web_computer import WebReply, WebWindow
 from lumon.auto_test.web_startup import prepare_startup, wait_for_web
-from lumon.auto_test.workbook import export_workbook, read_workbook_preview
 from lumon.capabilities.catalog import CapabilityCatalog
 from lumon.dashboard.routes import create_app
 from lumon.dashboard.service import DashboardService
@@ -1669,7 +1668,7 @@ def test_missing_required_probe_blocks_before_build_and_preserves_the_requiremen
     assert run.plan and run.plan.cases[0].backend_repositories == ("backend",)
 
 
-def test_local_auto_test_workbook_does_not_create_a_jira_link(tmp_path: Path) -> None:
+def test_local_auto_test_report_does_not_create_a_jira_link() -> None:
     run = RunReceipt(
         run_id=uuid4(),
         workspace_id=uuid4(),
@@ -1679,10 +1678,9 @@ def test_local_auto_test_workbook_does_not_create_a_jira_link(tmp_path: Path) ->
         plan=_plan(_case("Local check")),
         results=(CaseResult(case_id="TC-001", status="review", detail="Local"),),
     )
-    book = export_workbook(run, tmp_path)
-    with ZipFile(tmp_path / book.filename) as workbook:
-        assert _KEY.encode() in workbook.read("xl/sharedStrings.xml")
-        assert not any(b"/browse/" in workbook.read(name) for name in workbook.namelist())
+    text = report(run, "marker").markdown()
+    assert "Local check" in text and "TC-001" in text
+    assert "/browse/" not in text and "Excel" not in text
 
 
 def test_required_probes_cannot_borrow_another_environments_revision() -> None:
@@ -1849,10 +1847,8 @@ def test_mesh_dispatches_steps_and_checks_with_scoped_recordings_and_probes(
         (kind, name) for kind in ("video", "screenshot") for name in (admin, user)
     }
     assert f"[{admin}]" in jira.posts["100"] and f"[{user}]" in jira.posts["100"]
-    assert run.workbook is not None
-    sheets = read_workbook_preview(store.artifact(run.run_id, run.workbook.filename)[1])
-    assert f"[{admin}] Publish" in sheets[0].rows[1][8]
-    assert any(row[5] == f"web [{user}]" for row in sheets[1].rows if len(row) > 5)
+    assert run.workbook is None
+    assert not any(name.endswith(".xlsx") for name in jira.uploads)
 
     dashboard = DashboardService(registry=registry, state_root=registry.layout.root)
     with TestClient(create_app(dashboard)) as client:
@@ -2056,6 +2052,90 @@ def test_manual_receipt_is_informational_in_jira(
     assert "Waiting for your reply" not in comment and "Review required" not in comment
 
 
+def test_text_report_prioritizes_mismatches_and_uses_only_current_safe_evidence() -> None:
+    wrong = Observation(
+        platform="web",
+        expected="已儲存",
+        actual="草稿",
+        matched=False,
+        visible=True,
+        video_seconds=None,
+        attempt=2,
+        recording=None,
+    )
+    run = RunReceipt(
+        run_id=uuid4(),
+        workspace_id=uuid4(),
+        jira_site=_JIRA,
+        issue_key=_KEY,
+        issue_title="測試草稿",
+        status="completed",
+        plan=_plan(_case("儲存草稿"), _case("送出審批"), _case("開啟信箱")),
+        results=(
+            CaseResult(case_id="TC-001", status="passed", simulated=False, detail="internal"),
+            CaseResult(
+                case_id="TC-002",
+                status="failed",
+                simulated=False,
+                detail="internal",
+                observations=(wrong.model_copy(update={"actual": "old splash"}), wrong),
+            ),
+            CaseResult(case_id="TC-003", status="review", simulated=True, detail="internal"),
+        ),
+        summary=StorySummary(language="zh-Hant", finding="送出後仍顯示草稿。", mock="僅驗證畫面。"),
+    )
+    rendered = report(run, "marker")
+    text = rendered.markdown()
+    assert "測試失敗" in text and "通過 1 項 · 失敗 1 項 · Mock 1 項" in text
+    assert text.index("TC-002") < text.index("TC-001") < text.index("TC-003")
+    rich = json.dumps(jira_media.document(rendered, {}, blocker_root=False), ensure_ascii=False)
+    for view in (text, rich):
+        assert "預期 已儲存 → 實際 草稿" in view and "模擬畫面（Mock）" in view
+        assert "old splash" not in view and "internal" not in view and "Excel" not in view
+
+
+def test_long_comment_keeps_each_case_and_questions_without_test_inputs() -> None:
+    case = _case("存檔" * 590).model_copy(update={"test_data": "private account"})
+    plan = _plan(*([case] * 80)).model_copy(
+        update={"gaps": tuple(f"缺口{i}" + "x" * 1100 for i in range(180))}
+    )
+    observation = Observation(
+        platform="web",
+        expected="x" * 1200,
+        actual="y" * 1200,
+        matched=False,
+        visible=True,
+        video_seconds=None,
+        attempt=1,
+        recording=None,
+    )
+    run = RunReceipt(
+        run_id=uuid4(),
+        workspace_id=uuid4(),
+        jira_site=_JIRA,
+        issue_key=_KEY,
+        issue_title="測試草稿",
+        status="blocked",
+        plan=plan,
+        results=tuple(
+            CaseResult(
+                case_id=f"TC-{i:03d}",
+                status="failed",
+                simulated=False,
+                detail="internal",
+                observations=(observation,),
+            )
+            for i in range(1, 81)
+        ),
+        inquiry=JiraInquiry(questions=("哪個角色可以審批？",)),
+    )
+    text = report(run, "marker").markdown()
+    assert len(text) < 30000 and text.endswith("marker")
+    assert "哪個角色可以審批？" in text and "其餘內容請見 Lumon" in text
+    assert all(text.count(item.case_id) == 1 for item in run.results)
+    assert "private account" not in text
+
+
 def test_manual_checks_require_traceability_and_cannot_waive_automation() -> None:
     issue = JiraIssue(_KEY, "Save draft", _REQUIREMENT)
     draft = _plan(_case("Save draft"))
@@ -2159,7 +2239,7 @@ def test_business_gap_does_not_stop_a_supported_case_or_publish_a_question(
         assert jira.status == "IN QA" and jira.transitions == ["qa"]
         assert result.plan is not None and not result.plan.questions
         assert result.plan.gaps == (f"AC-2 · {gap}",)
-        assert result.workbook is not None
+        assert result.workbook is None
         assert result.jira.status == "published" and not result.jira.block_confirmed
         comment = next(iter(jira.posts.values()))
         assert "**Coverage gaps**" in comment and gap in comment
@@ -2832,6 +2912,7 @@ def test_done_waits_for_publication_and_does_not_repeat(
         saved = asyncio.run(service.retry_publication(workspace_id, receipt.run_id))
         assert saved.jira.done_confirmed and saved.jira.status == "published", saved.jira.detail
     assert jira.transitions == ["done"]
+    assert not jira.uploads and "Excel" not in jira.posts["100"]
 
 
 def test_preview_only_blocks_real_acceptance_and_incomplete_evidence_cannot_close() -> None:
@@ -3047,17 +3128,11 @@ def test_poll_pins_latest_branch_and_tests_once_until_an_eligible_retest(
         assert jira.comment_writes == ["create"]
         assert "Repeatable Web issue" in jira.posts["100"] and "Saved" in jira.posts["100"]
         assert result.plan is not None
-        assert result.workbook is not None
-        _, path = service.store(workspace_id).artifact(result.run_id, result.workbook.filename)
-        with ZipFile(path) as book:
-            assert b"A1:O5" in book.read("xl/worksheets/sheet1.xml")
-            assert b"<f>" not in book.read("xl/worksheets/sheet1.xml")
-            assert b"=1+1" in book.read("xl/sharedStrings.xml")
-            assert b"Evidence" in book.read("xl/workbook.xml")
-            assert head.encode() in book.read("xl/sharedStrings.xml")
-        sheets = read_workbook_preview(path)
-        assert sheets[0].rows[0][7] == "Test Data"
-        assert sheets[0].rows[1][7] == "Synthetic account"
+        assert result.workbook is None
+        assert not tuple(service.store(workspace_id).directory(result.run_id).rglob("*.xlsx"))
+        assert not any(name.endswith(".xlsx") for name in jira.uploads)
+        assert "Synthetic account" not in jira.posts["100"]
+        assert all(item.case_id in jira.posts["100"] for item in result.results)
         dashboard = DashboardService(registry=registry, state_root=registry.layout.root)
         prefix = f"/api/workspaces/{workspace_id}/auto-test/runs/{result.run_id}/artifacts"
         with TestClient(create_app(dashboard)) as client:
@@ -3071,17 +3146,6 @@ def test_poll_pins_latest_branch_and_tests_once_until_an_eligible_retest(
             assert detail.json()["cases"][0]["title"] == "=1+1"
             assert detail.json()["cases"][0]["status"] == "passed"
             assert detail.json()["cases"][0]["artifacts"]
-            workbook = client.get(f"{prefix}/{result.workbook.filename}/preview")
-            assert workbook.status_code == 200
-            cases, evidence = workbook.json()
-            assert cases["name"] == "Test Cases" and evidence["name"] == "Evidence"
-            assert cases["rows"][1][5:8] == [
-                "=1+1",
-                result.plan.cases[0].preconditions,
-                "Synthetic account",
-            ]
-            assert head in evidence["rows"][1][4]
-
             video, screenshot = result.results[0].artifacts
             png = client.get(f"{prefix}/{screenshot.filename}?inline=true")
             assert png.status_code == 200 and png.content == _PNG
@@ -3139,8 +3203,8 @@ def test_retry_jira_publication_reuses_the_comment_and_reconciles_uploads(
         assert retried.jira.status == "published"
         assert retried.jira.comment_id == "100"
         assert jira.comment_writes == ["create", "100"]
-        assert len(jira.files) == 2
-        assert len(jira.uploads) == (3 if failure == "rejected" else 2)
+        assert len(jira.files) == 1
+        assert len(jira.uploads) == (2 if failure == "rejected" else 1)
         assert "/attachment/content/" in jira.posts["100"]
         await service.retry_publication(workspace_id, first.run_id)
         assert jira.comment_writes == ["create", "100"]
@@ -3216,7 +3280,7 @@ def test_stop_finalizes_the_current_recording_and_cleans_owned_processes(
         await asyncio.wait_for(pending, 10)
         completed = store.load(active.run_id)
         assert completed.status == "stopped" and completed.results[0].status == "not_run"
-        assert {item.kind for item in completed.artifacts} == {"workbook", "video", "screenshot"}
+        assert {item.kind for item in completed.artifacts} == {"video", "screenshot"}
         assert builds == [("web", "latest registered branch")]
         assert not jira.posts
         assert not tuple(store.directory(active.run_id).glob("build-*"))
@@ -4181,9 +4245,8 @@ def test_capability_checks_follow_ui_and_export_redacted_evidence(
     assert capability.platform == "capability" and capability.expected == expected
     assert capability.target == ("qa-db" if mode in {"matched", "mismatch"} else None)
     assert capability.matched == (mode == "matched") and capability.recording is None
-    assert run.workbook is not None
-    sheets = read_workbook_preview(store.artifact(run.run_id, run.workbook.filename)[1])
-    assert any(expected in " ".join(row) for row in sheets[1].rows)
+    assert run.workbook is None
+    assert "TC-001" in report(run, "marker").markdown()
     log = store.log(run.run_id, Redactor()).read()
     assert "TC-001 capability" in log and secret not in log and secret not in run.model_dump_json()
     if mode in {"matched", "mismatch"}:
@@ -6418,7 +6481,7 @@ def test_jira_inline_preview_retries_on_the_same_reply(
         path = request.url.path
         if "attachment/content/" in path:
             host = "untrusted.invalid" if unavailable else "api.media.atlassian.com"
-            media = ids[int(path[-1]) - 2]
+            media = ids[int(path[-1]) - 1]
             return httpx.Response(
                 303, headers={"location": f"https://{host}/file/{media}/binary?private=1"}
             )
@@ -6440,17 +6503,20 @@ def test_jira_inline_preview_retries_on_the_same_reply(
         saved = asyncio.run(service.retry_publication(workspace_id, run_id))
         assert saved.jira.status == "published" and saved.jira.blocker_comment_id == "101"
     assert jira.comment_writes == ["reply:101"] and len(writes) == 1
-    assert jira.uploads == ["results.xlsx", "preview.mp4", "preview.png"] and not jira.transitions
+    assert jira.uploads == ["preview.mp4", "preview.png"] and not jira.transitions
     body = json.dumps(jira.rich_bodies["102"], ensure_ascii=False)
     assert body.count("mediaSingle") == 2 and all(identifier in body for identifier in ids)
-    assert "驗收受阻" in body and "1 待複核" in body and "Mock" in body
+    assert "驗收受阻" in body and "阻塞 1 項" in body and "Mock 1 項" in body
     assert "private" not in body and "tableCell" not in body
-    assert body.count("/attachment/content/") == 3
-    assert "顯示過期提示" in body and "開啟問卷" not in body
-    assert all(f"https://{_JIRA}/rest/api/3/attachment/content/{i}" in body for i in (1, 2, 3))
+    assert body.count("/attachment/content/") == 2
+    assert "顯示過期提示" in body and "開啟問卷" in body
+    assert "bulletList" in body and "Excel" not in body and "internal log" not in body
+    assert all(f"https://{_JIRA}/rest/api/3/attachment/content/{i}" in body for i in (1, 2))
 
 
+@pytest.mark.parametrize("legacy_file", [True, False])
 def test_historical_published_result_keeps_its_reviewed_comment(
+    legacy_file: bool,
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
 ) -> None:
     registry, workspace_id, _, _, _ = workspace
@@ -6466,12 +6532,19 @@ def test_historical_published_result_keeps_its_reviewed_comment(
             issue_key=_KEY,
             issue_title="Save draft",
             status="blocked",
-            jira=JiraReceipt(status="published", comment_id="101"),
+            workbook=Artifact(filename="old.xlsx", kind="workbook", size=10)
+            if legacy_file
+            else None,
+            jira=JiraReceipt(
+                status="published",
+                comment_id="101",
+                comment_revision="Auto Test revision abc" if legacy_file else None,
+            ),
         )
     )
     for _ in range(2):
         result = asyncio.run(service.retry_publication(workspace_id, run_id))
-        assert result.jira.status == "published" and not jira.comment_writes
+        assert result.jira.status == "published" and not jira.comment_writes and not jira.uploads
 
 
 def test_worker_lock_excludes_only_same_workspace(tmp_path: Path) -> None:

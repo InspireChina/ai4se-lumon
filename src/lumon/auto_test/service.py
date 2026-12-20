@@ -114,7 +114,6 @@ from lumon.auto_test.store import RunStore, test_worker_lock
 from lumon.auto_test.story import CoverageReview, StoryAgent, story_session
 from lumon.auto_test.targets import MobileEnvironmentChoice, WebChoice
 from lumon.auto_test.web_mock import WebMock
-from lumon.auto_test.workbook import export_workbook
 from lumon.errors import LumonError, PreflightError, WorkspaceNotFoundError
 from lumon.tools.safety import sanitize_output
 from lumon.usage import record_usage
@@ -523,14 +522,6 @@ class AutoTestService:
         run = run.model_copy(update={"revisions": sources.revisions})
         if run.status in {"completed", "blocked"} and (not run.pilot or run.has_blockers):
             run = await prepare_recording(run, evidence)
-        if run.plan is not None:
-            try:
-                workbook = await asyncio.to_thread(export_workbook, run, evidence)
-                run = run.model_copy(update={"workbook": workbook})
-            except (OSError, ValueError, PreflightError):
-                run = run.model_copy(
-                    update={"detail": f"{run.detail} Excel export failed.".strip()}
-                )
         return _update(
             store,
             run,

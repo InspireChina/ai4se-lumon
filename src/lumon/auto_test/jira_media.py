@@ -26,7 +26,7 @@ type Node = dict[str, object]
 
 
 async def prepare_recording(run: TestRun, evidence: Path) -> TestRun:
-    """Finalize only the selected WebM before the workbook and upload receipts are created."""
+    """Finalize only the selected WebM before publication."""
     video = next((file for file in previews(run) if file.kind == "video"), None)
     if not video or not video.filename.endswith(".webm"):
         return run
@@ -179,9 +179,21 @@ def document(report: Report, media: dict[str, Media], *, blocker_root: bool) -> 
     content: list[Node] = [
         {"type": "heading", "attrs": {"level": 3}, "content": [_text(report.title)]}
     ]
+    if report.counts:
+        content.append(_paragraph(_text(report.counts)))
+    if report.finding:
+        content.append(_paragraph(_text(report.finding)))
     for label, text in report.lines:
         content.append(_paragraph(_text(label, {"type": "strong"}), _text("  " + text)))
-    stats = [_text(report.counts)] if report.counts else []
+    for section in report.sections:
+        content.append(_paragraph(_text(section.heading, {"type": "strong"})))
+        if section.note:
+            content.append(_paragraph(_text(section.note)))
+        items = [
+            {"type": "listItem", "content": [_paragraph(_text(item))]} for item in section.items
+        ]
+        content.append({"type": "bulletList", "content": items})
+    links: list[Node] = []
     evidence: list[Node] = []
     for caption, url in report.links:
         link = _text(caption, {"type": "link", "attrs": {"href": url}})
@@ -190,11 +202,11 @@ def document(report: Report, media: dict[str, Media], *, blocker_root: bool) -> 
             # Keep the stable attachment URL accessible even when Jira cannot play the file.
             evidence.extend((_paragraph(link), preview.block(caption)))
         else:
-            if stats:
-                stats.append(_text("  ·  "))
-            stats.append(link)
-    if stats:
-        content.append(_paragraph(*stats))
+            if links:
+                links.append(_text("  ·  "))
+            links.append(link)
+    if links:
+        content.append(_paragraph(*links))
     if evidence and report.preview_title:
         content.append(_paragraph(_text(report.preview_title, {"type": "strong"})))
     content.extend(evidence)

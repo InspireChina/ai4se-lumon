@@ -212,7 +212,7 @@ Lumon logs. Existing Workspace directories are not discovered by scanning;
 add them explicitly from the onboarding page or with `lumon ui --workspace`.
 
 Use [Auto Test](docs/auto-test.md) to run Jira acceptance cases against approved
-QA builds and download Excel reports and recordings from the Dashboard.
+QA builds. Read the results in Jira comments and inspect recordings in the Dashboard.
 
 ## Agent
 

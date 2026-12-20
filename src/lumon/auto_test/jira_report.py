@@ -6,8 +6,8 @@ import re
 from dataclasses import dataclass
 from hashlib import sha256
 
-from lumon.auto_test.diagnostics import report_text
-from lumon.auto_test.model import Artifact, TestRun
+from lumon.auto_test.diagnostics import redact_diagnostic, report_text
+from lumon.auto_test.model import Artifact, Case, CaseResult, TestRun
 from lumon.tools.safety import sanitize_output
 
 
@@ -15,11 +15,13 @@ from lumon.tools.safety import sanitize_output
 class _Labels:
     verdicts: tuple[str, ...]
     counts: tuple[str, ...]
-    finding: str
     simulated: str
     action: str
     gaps: str
-    workbook: str
+    sections: tuple[str, ...]
+    expected: str
+    actual: str
+    more: str
     screenshot: str
     video: str
     missing: str
@@ -32,50 +34,56 @@ class _Labels:
 _EN = _Labels(
     ("Acceptance blocked", "Test failed", "Review required", "Tests passed"),
     ("passed", "failed", "need review", "blocked", "not run"),
-    "Result",
     "Mock UI only",
     "Next step",
     "Coverage gaps",
-    "Full results (Excel)",
+    ("Passed", "Failed", "Needs review", "Blocked", "Not run"),
+    "Expected",
+    "Observed",
+    "More details in Lumon",
     "Screenshot",
     "Recording",
     "available in Lumon",
     "Manual checks",
     "Auto Test did not run or count these steps. No reply or status update is needed for them.",
     "Automated tests passed",
-    "No automated cases",
+    "Manual checks only",
 )
 _HANT = _Labels(
     ("驗收受阻", "測試失敗", "待複核", "測試通過"),
     ("通過", "失敗", "待複核", "阻塞", "未執行"),
-    "實際結果",
     "模擬畫面（Mock）",
     "下一步",
     "待確認",
-    "完整結果（Excel）",
+    ("通過", "失敗", "待複核", "阻塞", "未執行"),
+    "預期",
+    "實際",
+    "其餘內容請見 Lumon",
     "截圖",
     "錄影",
     "可在 Lumon 查看",
     "手動驗收",
-    "以下項目未執行，不計入自動測試結果，無需回覆或更新這些項目的狀態。",
+    "以下項目由人工核對，不計入自動測試結果，無需回覆或更新狀態。",
     "自動測試通過",
-    "無自動測試用例",
+    "僅需手動驗收",
 )
 _HANS = _Labels(
     ("验收受阻", "测试失败", "待复核", "测试通过"),
     ("通过", "失败", "待复核", "阻塞", "未执行"),
-    "实际结果",
     "模拟画面（Mock）",
     "下一步",
     "待确认",
-    "完整结果（Excel）",
+    ("通过", "失败", "待复核", "阻塞", "未执行"),
+    "预期",
+    "实际",
+    "其余内容请见 Lumon",
     "截图",
     "录屏",
     "可在 Lumon 查看",
     "手动验收",
-    "以下项目未执行，不计入自动测试结果，无需回复或更新这些项目的状态。",
+    "以下项目由人工核对，不计入自动测试结果，无需回复或更新状态。",
     "自动测试通过",
-    "无自动测试用例",
+    "仅需手动验收",
 )
 
 
@@ -88,7 +96,7 @@ def _labels(run: TestRun) -> _Labels:
 
 
 def _plain(text: str) -> str:
-    line = " ".join(report_text(sanitize_output(text)).split())
+    line = " ".join(report_text(redact_diagnostic(text, sanitize_output)).split())
     return re.sub(r"[*\x60<>\[\]~\\]", "", line)
 
 
@@ -121,42 +129,98 @@ def _verdict(run: TestRun, labels: _Labels) -> str:
     return labels.automatic_pass if run.plan and run.plan.manual_checks else labels.verdicts[3]
 
 
-def _lines(run: TestRun, labels: _Labels) -> list[tuple[str, str]]:
-    summary = run.summary
-    if summary:
-        lines = [(labels.finding, summary.finding)]
-        if summary.mock and any(r.simulated for r in run.primary_results):
-            lines.append((labels.simulated, summary.mock))
-        if summary.next_step:
-            lines.append((labels.action, summary.next_step))
-        return lines
-    lines: list[tuple[str, str]] = []
-    if run.detail:
-        lines.append((labels.finding, run.detail.splitlines()[0][:220]))
-    if run.plan:
-        for case, result in zip(run.plan.cases, run.results, strict=True):
-            if result.status == "failed":
-                lines.append((case.title[:100], f"{case.expected[:100]} → {result.detail[:100]}"))
-                break
-        if run.plan.gaps:
-            lines.append((labels.gaps, run.plan.gaps[0][:160]))
-    return lines
+def _short(text: str, limit: int) -> str:
+    text = _plain(text)
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+@dataclass(frozen=True)
+class Section:
+    heading: str
+    items: tuple[str, ...]
+    note: str = ""
+
+
+_STATUSES = ("passed", "failed", "review", "blocked", "not_run")
+_PLATFORMS = {"web": "Web", "ios": "iOS", "android": "Android"}
+
+
+def _case_line(case: Case, result: CaseResult, labels: _Labels, limit: int) -> str:
+    platforms = " + ".join(_PLATFORMS[p] for p in case.platforms)
+    line = f"{result.case_id} · {platforms} · {_short(case.title, limit)}"
+    if result.status not in {"failed", "review"} or result.simulated:
+        return line
+    # Only include an actual observation. Detail can contain internal diagnostics.
+    observation = next((item for item in reversed(result.observations) if not item.matched), None)
+    if not observation:
+        return line
+    expected = _short(observation.expected or case.expected, limit)
+    actual = _short(observation.actual, limit)
+    return f"{line} — {labels.expected} {expected} → {labels.actual} {actual}"
+
+
+def _sections(run: TestRun, labels: _Labels) -> list[Section]:
+    plan = run.plan
+    if not plan:
+        return []
+    groups: dict[str, list[str]] = {}
+    # Leave space for the summary, questions, manual checks and evidence in a single comment.
+    limit = min(180, 4200 // max(1, len(run.primary_results)))
+    for case, outcome in zip(plan.cases, run.results, strict=False):
+        if outcome.superseded_by:
+            continue
+        key = "mock" if outcome.simulated else outcome.status
+        line = _case_line(case, outcome, labels, limit)
+        if outcome.simulated:
+            line += " · " + labels.sections[_STATUSES.index(outcome.status)]
+        groups.setdefault(key, []).append(line)
+
+    sections: list[Section] = []
+    for status in ("failed", "blocked", "review", "not_run", "passed"):
+        if status in groups:
+            heading = labels.sections[_STATUSES.index(status)]
+            sections.append(Section(heading, tuple(groups[status])))
+    if "mock" in groups:
+        note = _plain(run.summary.mock) if run.summary and run.summary.mock else ""
+        sections.append(Section(labels.simulated, tuple(groups["mock"]), note))
+    gaps = [_short(gap, 220) for gap in dict.fromkeys(plan.gaps) if gap.strip()]
+    if gaps:
+        if len(gaps) > 5:
+            gaps[5:] = [f"+{len(gaps) - 5} · {labels.more}"]
+        sections.append(Section(labels.gaps, tuple(gaps)))
+    if plan.manual_checks:
+        size = min(300, 2300 // len(plan.manual_checks))
+        items = tuple(
+            _short(item.action, size) + " → " + _short(item.expected, size)
+            for item in plan.manual_checks
+        )
+        sections.append(Section(labels.manual, items, labels.manual_note))
+    return sections
 
 
 @dataclass(frozen=True)
 class Report:
     title: str
+    finding: str
     lines: list[tuple[str, str]]
     counts: str
+    sections: list[Section]
     links: list[tuple[str, str]]
     marker: str
     preview_title: str = ""
 
     def markdown(self) -> str:
         parts = [f"## {self.title}"]
-        parts.extend(f"**{label}**  {text}" for label, text in self.lines)
         if self.counts:
             parts.append(self.counts)
+        if self.finding:
+            parts.append(self.finding)
+        parts.extend(f"**{label}**  {text}" for label, text in self.lines)
+        for section in self.sections:
+            parts.append(f"**{section.heading}**")
+            if section.note:
+                parts.append(section.note)
+            parts.append("\n".join(f"- {item}" for item in section.items))
         parts.extend(f"[{caption}]({url})" for caption, url in self.links)
         parts.append(self.marker)
         return "\n\n".join(parts)
@@ -168,7 +232,7 @@ class Report:
 
 def _files(run: TestRun, labels: _Labels) -> list[tuple[str, Artifact]]:
     selected = previews(run)
-    files = [(labels.workbook, run.workbook)] if run.workbook else []
+    files: list[tuple[str, Artifact]] = []
     if run.summary and not selected:
         return files
     for case in run.primary_results:
@@ -179,7 +243,7 @@ def _files(run: TestRun, labels: _Labels) -> list[tuple[str, Artifact]]:
             scope = " · Mock" if case.simulated else ""
             target = f" · [{_plain(file.target)}]" if file.target else ""
             files.append((f"{name} · {case.case_id}{scope}{target}", file))
-    return files[: 4 if run.workbook else 3]
+    return files[:3]
 
 
 def questions_match(run: TestRun, body: str) -> bool:
@@ -210,22 +274,28 @@ def _questions(run: TestRun, labels: _Labels) -> list[tuple[str, str]]:
 
 def report(run: TestRun, marker: str) -> Report:
     labels = _labels(run)
-    lines = [(_plain(label), _plain(text)) for label, text in _lines(run, labels)]
-    if run.plan and run.plan.manual_checks:
-        lines.append((labels.manual, labels.manual_note))
-        for number, check in enumerate(run.plan.manual_checks, 1):
-            lines.append((f"{number}.", f"{_plain(check.action)} → {_plain(check.expected)}"))
+    lines: list[tuple[str, str]] = []
+    finding = _short(run.detail.splitlines()[0], 220) if run.detail else ""
+    if run.summary:
+        finding = _plain(run.summary.finding)
+        if run.summary.next_step:
+            lines.append((labels.action, _plain(run.summary.next_step)))
     lines.extend(_questions(run, labels))
-    statuses = ("passed", "failed", "review", "blocked", "not_run")
-    counts = (
-        " · ".join(
-            f"{sum(r.status == status for r in run.primary_results)} {name}"
-            for status, name in zip(statuses, labels.counts, strict=True)
-            if status != "not_run" or any(r.status == status for r in run.primary_results)
-        )
-        if run.primary_results
-        else ""
-    )
+    results = run.primary_results
+
+    def count_label(count: int, name: str) -> str:
+        if labels is _EN:
+            return f"{count} {name}"
+        unit = "項" if labels is _HANT else "项"
+        return f"{name} {count} {unit}"
+
+    counts = [
+        count_label(count, name)
+        for status, name in zip(_STATUSES, labels.counts, strict=True)
+        if (count := sum(item.status == status and not item.simulated for item in results))
+    ]
+    if simulated := sum(item.simulated is True for item in results):
+        counts.append(count_label(simulated, "Mock"))
     links: list[tuple[str, str]] = []
     for caption, file in _files(run, labels):
         identifier = run.jira.attachments.get(file.filename, "")
@@ -236,7 +306,14 @@ def report(run: TestRun, marker: str) -> Report:
         else:
             lines.append((caption, labels.missing))
     return Report(
-        f"Auto Test · {_verdict(run, labels)}", lines, counts, links, marker, _preview_title(run)
+        f"Auto Test · {_verdict(run, labels)}",
+        finding,
+        lines,
+        " · ".join(counts),
+        _sections(run, labels),
+        links,
+        marker,
+        _preview_title(run),
     )
 
 

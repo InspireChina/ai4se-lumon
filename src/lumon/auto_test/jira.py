@@ -404,10 +404,11 @@ class JiraPublisher:
         if run.awaiting_legacy_clarification:
             raise PreflightError("Retest this issue to publish a current Auto Test result.")
         errors: list[str] = []
-        if run.plan is not None and run.workbook is None:
-            errors.append("The Excel workbook is unavailable.")
         selected = previews(run)
         for artifact in run.artifacts:
+            # Older local receipts may still include an Excel file.
+            if artifact.kind == "workbook":
+                continue
             if artifact.kind == "screenshot" and artifact not in selected:
                 continue
             try:
@@ -630,8 +631,8 @@ class JiraPublisher:
         if (
             run.jira.status == "published"
             and run.jira.comment_id == comment_id
-            and run.jira.comment_revision is None
-            and "Auto Test revision " in saved
+            and (run.jira.comment_revision is None or run.workbook is not None)
+            and (run.jira.comment_revision or "Auto Test revision ") in saved
         ):
             return comment_id, True
         return comment_id, revision in saved

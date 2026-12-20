@@ -10,7 +10,6 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
-from zipfile import ZipFile
 
 import pytest
 from playwright.async_api import Browser, Page
@@ -62,7 +61,6 @@ from lumon.auto_test.sources import Sources
 from lumon.auto_test.store import RunStore
 from lumon.auto_test.story import story_session
 from lumon.auto_test.web_computer import WebReply, WebWindow
-from lumon.auto_test.workbook import export_workbook, read_workbook_preview
 from lumon.capabilities.catalog import CapabilityCatalog
 from lumon.errors import PreflightError
 from lumon.tools.codex import CodexTool
@@ -245,14 +243,10 @@ def test_unbound_record_stays_out_of_receipts_and_publication(tmp_path: Path) ->
     assert "{{fixture" not in RunStore(tmp_path).log(run.run_id).path.read_text()
     assert case.steps[0].action == "Open survey/{{fixture}}"
 
-    # Direct exports of a historic receipt must be clean even when its stored text is not.
+    # Comments from a historic receipt must be clean even when its stored text is not.
     legacy = run.model_copy(update={"plan": plan, "detail": "No record for {{fixture}}"})
     assert "{{fixture" not in comment_body(legacy, "Acceptance")
-    workbook = export_workbook(legacy, tmp_path)
-    with ZipFile(tmp_path / workbook.filename) as book:
-        cells = book.read("xl/sharedStrings.xml").decode()
-    assert "{{fixture" not in cells
-    assert "expired" in cells and "狀態證據" in cells
+    assert "狀態證據" in comment_body(legacy, "Acceptance")
 
 
 @pytest.mark.parametrize("confirmed", [True, False])
@@ -547,10 +541,10 @@ def test_browser_mock_is_per_case_and_cannot_pass_as_integration(
     assert [r.observations[0].actual for r in run.results] == ["Expired", "Active"]
     assert events == ["live API"]
     assert "mock-body-only" not in run.model_dump_json()
-    book = export_workbook(run, tmp_path)
-    evidence = read_workbook_preview(tmp_path / book.filename)[1]
-    assert any("UI only" in row[3] for row in evidence.rows)
-    assert any("requested read-only QA tool is unavailable" in row[3] for row in evidence.rows)
+    body = comment_body(run, "marker")
+    assert "Mock UI only" in body and "1 Mock" in body
+    assert "UI only" in run.results[0].detail
+    assert "requested read-only QA tool is unavailable" in run.results[0].detail
 
 
 def test_planner_requires_a_binding_for_external_state() -> None:
@@ -848,11 +842,8 @@ def test_real_follow_up_resolves_only_the_matching_blocker(
     assert not run.has_blockers and not run.needs_block_transition and run.acceptance_passed
     assert not run.detail and "TC-001" not in replies.await_args_list[-1].args[0]
     body = comment_body(run, "marker")
-    assert "Tests passed" in body and "0 blocked" in body and old.detail not in body
-    book = export_workbook(run, tmp_path)
-    cases, evidence = read_workbook_preview(tmp_path / book.filename)
-    assert len(cases.rows) == 2 and "TC-002" in cases.rows[1]
-    assert "superseded by TC-002" in evidence.rows[1]
+    assert "Tests passed" in body and old.detail not in body
+    assert "TC-002" in body and "TC-001" not in body
 
 
 def test_story_mcp_grants_expire_and_evidence_is_per_turn(tmp_path: Path) -> None:
@@ -1156,7 +1147,7 @@ def test_story_planning_uses_only_active_platform_and_reuses_evidence(
     }
 
 
-def test_final_review_reconciles_execution_notes_in_excel(
+def test_final_review_reconciles_execution_notes_in_comment(
     tmp_path: Path, portal: tuple[str, list[str]]
 ) -> None:
     runner = CodexTestRunner(CodexTool(binary="fixture"))
@@ -1215,15 +1206,12 @@ def test_final_review_reconciles_execution_notes_in_excel(
     assert run.plan and stale not in run.plan.gaps
     body = comment_body(run, "Acceptance")
     assert "請確認測試資格" in body and "模擬畫面（Mock）" in body
-    assert "5 待複核" in body and "DEV CLI" not in body and stale not in body
+    assert "Mock 5 項" in body and "DEV CLI" not in body and stale not in body
     assert all(result.status == "review" for result in run.results)
     assert "local.user" not in run.model_dump_json()
-    workbook = export_workbook(run, tmp_path)
-    evidence = read_workbook_preview(tmp_path / workbook.filename)[1]
-    rows = str(evidence.rows)
-    assert stale not in rows and pending in rows and real in rows
-    assert "Source reference only" in rows and "重試未驗證" in rows
-    assert "DEV CLI found no eligible record" in rows and "local.user" not in rows
+    assert pending in body and real in body and "重試未驗證" in body
+    assert "DEV CLI found no eligible record" in run.model_dump_json()
+    assert "local.user" not in body
 
 
 @pytest.mark.parametrize("source", [_MOCK, _FIXTURE])
@@ -1297,9 +1285,7 @@ def test_review_extends_same_story_without_replaying_initial_cases(
     assert any("app (TC-002)" in gap for gap in run.plan.gaps)
     assert "AC-1 integration remains unverified." in run.plan.gaps
     assert len({a.filename for r in run.results for a in r.artifacts if a.kind == "video"}) == 2
-    assert "Existing entry" in str(
-        read_workbook_preview(tmp_path / export_workbook(run, tmp_path).filename)[0].rows
-    )
+    assert "Existing entry" in comment_body(run, "marker")
 
 
 def _ios_cases() -> tuple[Case, Case]:
