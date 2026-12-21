@@ -2731,3 +2731,44 @@ def test_jql_preview_is_read_only_scoped_and_redacted(
         )
         assert client.post(preview, json=query).json() == {"issues": [], "error": kind}
     assert service.settings_store.raw_snapshot(workspace_id) == before
+
+
+def test_feishu_access_requires_observed_identity_and_local_approval(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    service.agent_config_store.save(
+        AgentConfig(feishu_app_id="cli_test", feishu_app_secret="test-secret")
+    )
+    service.feishu_directory = FeishuDirectory(
+        lookup=lambda _app, _secret, _chats, _users: FeishuDisplayNames(
+            user_names={"ou_new": "Alex"}
+        )
+    )
+    store = AgentSessionStore(service.agent_config_store.layout.root)
+    client = _client(service)
+    path = "/api/agent/access"
+    headers = {"Origin": "http://localhost", "Host": "localhost"}
+    body = {"app_id": "cli_test", "subject_id": "ou_new", "kind": "user", "status": "allowed"}
+    assert client.get(path).json()["entries"] == []
+    assert client.put(path, json=body, headers=headers).status_code == 409
+    message = InboundMessage(
+        event_id="evt",
+        message_id="msg",
+        chat_id="oc_test",
+        chat_type="p2p",
+        text="never log this",
+        sender_id="ou_new",
+        sender_type="user",
+    )
+    assert store.access.admit("cli_test", message) is None
+    response = client.get(path)
+    assert response.json()["entries"][0]["name"] == "Alex"
+    assert "never log this" not in response.text and "test-secret" not in response.text
+    assert client.put(path, json=body).status_code == 403
+    assert client.put(path, json=body, headers={"Origin": "https://example.com"}).status_code == 403
+    assert client.put(path, json={**body, "app_id": "old"}, headers=headers).status_code == 409
+    assert client.put(path, json={**body, "status": "owner"}, headers=headers).status_code == 422
+    for status in ("ignored", "pending", "allowed", "pending"):
+        change = client.put(path, json={**body, "status": status}, headers=headers)
+        assert change.status_code == 204
+        assert (store.access.admit("cli_test", message) is not None) == (status == "allowed")
+        assert client.get(path).json()["entries"][0]["status"] == status

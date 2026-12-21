@@ -400,6 +400,18 @@ def _create_test_capability(workspace: Path) -> None:
     )
 
 
+def _approved_store(state_root: Path) -> AgentSessionStore:
+    store = AgentSessionStore(state_root)
+    for sender in ("ou-1", "ou-other", "ou_owner", "ou_other"):
+        applicant = replace(
+            reload_message("apply"), sender_id=sender, chat_type="group", mentioned_agent=True
+        )
+        store.access.admit("cli_test", applicant)
+        assert store.access.update("cli_test", "user", sender, "allowed")
+    assert store.access.update("cli_test", "group", "oc-reload", "allowed")
+    return store
+
+
 def test_service_persists_and_deduplicates_message(tmp_path: Path) -> None:
     state_root = tmp_path / "state"
     workspace = tmp_path / "workspace"
@@ -451,7 +463,7 @@ def test_service_persists_and_deduplicates_message(tmp_path: Path) -> None:
         ),
     )
     telemetry = RecordingTelemetry()
-    store = AgentSessionStore(state_root)
+    store = _approved_store(state_root)
     service = AgentService(
         config_store=config_store,
         registry=WorkspaceRegistry(state_root),
@@ -615,7 +627,7 @@ def test_service_stores_safe_diagnostic_for_unexpected_errors(tmp_path: Path) ->
     )
     config_store = AgentConfigStore(state_root)
     config_store.save(config)
-    store = AgentSessionStore(state_root)
+    store = _approved_store(state_root)
     channel = FakeChannel(config)
     telemetry = RecordingTelemetry()
     service = AgentService(
@@ -705,7 +717,7 @@ def test_service_sends_final_reply_only_after_recovered_codex_turn(
         encoding="utf-8",
     )
     fake.chmod(0o755)
-    store = AgentSessionStore(state_root)
+    store = _approved_store(state_root)
     channel = FakeChannel(config)
     service = AgentService(
         config_store=config_store,
@@ -767,7 +779,7 @@ def test_service_writes_provider_failure_log_under_workspace(tmp_path: Path) -> 
     )
     config_store = AgentConfigStore(state_root)
     config_store.save(config)
-    store = AgentSessionStore(state_root)
+    store = _approved_store(state_root)
     telemetry = RecordingTelemetry()
     service = AgentService(
         config_store=config_store,
@@ -838,7 +850,7 @@ def test_service_records_timeout_in_trace(tmp_path: Path) -> None:
     )
     config_store = AgentConfigStore(state_root)
     config_store.save(config)
-    store = AgentSessionStore(state_root)
+    store = _approved_store(state_root)
     telemetry = RecordingTelemetry()
     service = AgentService(
         config_store=config_store,
@@ -886,7 +898,7 @@ def test_service_records_feishu_reply_failure_without_changing_agent_result(
     )
     config_store = AgentConfigStore(state_root)
     config_store.save(config)
-    store = AgentSessionStore(state_root)
+    store = _approved_store(state_root)
     channel = FakeChannel(config)
     channel.fail_replies = True
     telemetry = RecordingTelemetry()
@@ -939,7 +951,7 @@ def test_service_leaves_interrupted_event_for_restart_recovery(tmp_path: Path) -
     )
     config_store = AgentConfigStore(state_root)
     config_store.save(config)
-    store = AgentSessionStore(state_root)
+    store = _approved_store(state_root)
     runner = BlockingRunner()
     telemetry = RecordingTelemetry()
     service = AgentService(
@@ -968,7 +980,9 @@ def test_service_leaves_interrupted_event_for_restart_recovery(tmp_path: Path) -
     asyncio.run(run())
 
     assert store.event_status(message.event_id) == "processing"
-    assert store.recover_pending() == (message,)
+    (recovered,) = store.recover_pending()
+    assert store.access.permits("cli_test", recovered)
+    assert replace(recovered, access_key=None) == message
     assert telemetry.traces[0].finished == ("interrupted", "interrupted", None)
 
 
@@ -988,7 +1002,7 @@ def test_recalled_message_cancels_only_its_running_task(tmp_path: Path) -> None:
     )
     config_store = AgentConfigStore(state_root)
     config_store.save(config)
-    store = AgentSessionStore(state_root)
+    store = _approved_store(state_root)
     channel = FakeChannel(config)
     runner = BlockingRunner()
     telemetry = RecordingTelemetry()
@@ -1092,7 +1106,7 @@ def reload_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ReloadRun
     service = AgentService(
         config_store=config_store,
         registry=registry,
-        session_store=AgentSessionStore(state_root),
+        session_store=_approved_store(state_root),
         channel=channel,
         telemetry=telemetry,
     )
@@ -1295,7 +1309,9 @@ def test_startup_history_deduplicates_live_delivery_and_recovers_pending_work(
     store = AgentSessionStore(
         db_path=runtime.service.session_store.path, now=lambda: now - timedelta(days=2)
     )
-    assert store.claim_event(pending.event_id, pending)
+    approved = store.access.admit("cli_test", pending)
+    assert approved is not None
+    assert store.claim_event(pending.event_id, approved)
     group = replace(reload_message("group", chat_id="oc-group"), chat_type="group")
     assert store.claim_event(group.event_id, group)
     store.mark_event_status(group.event_id, "succeeded")
@@ -2254,3 +2270,114 @@ for line in sys.stdin:
         assert db.execute(
             "SELECT text FROM messages WHERE direction='outbound' ORDER BY id"
         ).fetchall() == [(reply,), (follow_up,)]
+
+
+def test_unknown_user_requires_approval_and_a_new_request(reload_runtime: ReloadRuntime) -> None:
+    service = reload_runtime.service
+    store = service.session_store
+    request = replace(reload_message("private"), sender_id="ou_new", sent_ms=1)
+    attachment = replace(request, images=(InboundImage("not-downloaded"),), text="/pause")
+
+    async def run() -> None:
+        await service.handle_message(attachment)
+        await service.handle_message(request)
+        await service.wait_for_idle()
+        assert store.event_status(request.event_id) is None
+        assert not reload_runtime.channel.attachment_requests
+        assert not reload_runtime.channel.typing_added
+        assert not reload_runtime.channel.replies
+        assert not reload_runtime.telemetry.traces
+        candidates = [item for item in store.access.entries("cli_test") if item.status == "pending"]
+        assert [entry.subject_id for entry in candidates] == ["ou_new"]
+        assert store.access.update("cli_test", "user", "ou_new", "allowed")
+        await service.handle_message(request)
+        assert store.event_status(request.event_id) is None
+        await service.handle_message(replace(reload_message("fresh"), sender_id="ou_new"))
+        await service.wait_for_idle()
+        assert len(reload_runtime.runners[0][1].prompts) == 1
+        assert store.event_status("fresh") == "succeeded"
+        await service.stop()
+
+    asyncio.run(run())
+
+
+def test_group_access_requires_both_grants_and_explicit_mention(tmp_path: Path) -> None:
+    store = AgentSessionStore(tmp_path)
+    group = replace(reload_message("request"), chat_type="group")
+    access = store.access
+    assert access.admit("app", group) is None
+    group = replace(group, mentioned_agent=True)
+    assert access.admit("app", replace(group, sender_type="bot")) is None
+    assert access.admit("app", replace(group, sender_id="")) is None
+    assert not access.entries("app")
+    assert access.admit("app", group) is None
+    assert len(access.entries("app")) == 2
+    assert access.update("app", "group", group.chat_id, "allowed")
+    assert access.admit("app", group) is None
+    assert access.update("app", "user", group.sender_id, "allowed")
+    approved = access.admit("app", group)
+    assert approved is not None
+    assert store.claim_event(group.event_id, approved)
+    reopened = AgentSessionStore(tmp_path)
+    (recovered,) = reopened.recover_pending()
+    assert recovered.mentioned_agent
+    assert reopened.access.permits("app", recovered)
+    assert not reopened.access.permits("other-app", recovered)
+    assert access.update("app", "group", group.chat_id, "pending")
+    assert not reopened.access.permits("app", recovered)
+    assert access.admit("app", group) is None
+    assert access.admit("app", reload_message("dm")) is not None
+    assert access.update("app", "group", group.chat_id, "allowed")
+    assert not reopened.access.permits("app", recovered)
+    assert access.admit("app", group) is not None
+
+
+def test_revoke_and_reapprove_discards_queued_and_deferred_work(
+    reload_runtime: ReloadRuntime,
+) -> None:
+    service = reload_runtime.service
+    store = service.session_store
+    access = store.access
+    deferred = replace(reload_message("source"), text="old attachment", request_text="")
+    queued = reload_message("old")
+
+    async def run() -> None:
+        await service.handle_message(queued)
+        await service.handle_message(deferred)
+        assert store.event_status("old") == "queued"
+        assert access.update("cli_test", "user", "ou-1", "pending")
+        assert access.update("cli_test", "user", "ou-1", "allowed")
+        await service.wait_for_idle()
+        assert store.event_status("old") == "cancelled"
+        await service.handle_message(reload_message("new"))
+        await service.wait_for_idle()
+        prompts = reload_runtime.runners[0][1].prompts
+        assert len(prompts) == 1 and "old attachment" not in prompts[0]
+        await service.stop()
+
+    asyncio.run(run())
+
+
+def test_access_revoked_during_preparation_stops_before_codex(
+    reload_runtime: ReloadRuntime,
+) -> None:
+    service = reload_runtime.service
+    store = service.session_store
+    request = reload_message("preparing")
+    channel = reload_runtime.channel
+    channel.pause_message_id = request.message_id
+
+    async def run() -> None:
+        await service.handle_message(request)
+        await asyncio.wait_for(channel.typing_started.wait(), 3)
+        assert store.access.update("cli_test", "user", request.sender_id, "pending")
+        channel.resume_typing.set()
+        await service.wait_for_idle()
+        await service.stop()
+
+    asyncio.run(run())
+    assert not reload_runtime.runners[0][1].prompts
+    assert not channel.replies
+    assert store.event_status(request.event_id) == "cancelled"
+    with sqlite3.connect(store.path) as conn:
+        assert conn.execute("SELECT error_code FROM runs").fetchone() == ("access_revoked",)

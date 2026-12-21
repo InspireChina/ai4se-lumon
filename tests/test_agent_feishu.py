@@ -17,6 +17,7 @@ from lumon.agents.agent.feishu import (
     normalize_recalled_message,
 )
 from lumon.agents.agent.model import InboundFile, InboundImage, InboundMessage, RecalledMessage
+from lumon.agents.agent.session_store import AgentSessionStore
 from lumon.errors import AgentRuntimeError
 
 
@@ -658,6 +659,7 @@ def test_channel_enriches_a_reply_with_quoted_text_and_images(
             ),
             sender_id="ou_1",
             sender_type="user",
+            sent_ms=0,
             thread_id="thread-1",
             request_text="请评估这个问题",
             images=(
@@ -840,6 +842,7 @@ def test_channel_enriches_first_group_thread_reply_from_raw_parent(
             ),
             sender_id="ou_1",
             sender_type="user",
+            sent_ms=0,
             mentioned_agent=True,
             thread_id=None,
             root_id="om-parent",
@@ -944,5 +947,47 @@ def test_channel_dispatches_sdk_thread_callbacks_on_the_agent_loop(
         await asyncio.to_thread(asyncio.run, sdk_events())
         await channel.disconnect()
         assert received == recalled == ["om_1"]
+
+    asyncio.run(run())
+
+
+def test_access_checked_before_loading_quotes_and_when_recovering_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        feishu_module,
+        "_sdk_module",
+        SimpleNamespace(
+            FeishuChannel=_FakeSdkChannel, PolicyConfig=_FakePolicy, InboundConfig=_FakeInbound
+        ),
+    )
+    channel = AgentFeishuChannel(AgentConfig(feishu_app_id="app", feishu_app_secret="fake"))
+    access = AgentSessionStore(tmp_path).access
+    channel.admit = lambda message: access.admit("app", message)
+    received: list[InboundMessage] = []
+    fetched: list[str] = []
+    raw = {**_raw("p2p", "question"), "reply": {"message_id": "parent"}, "create_time": 1}
+
+    async def fetch(message_id: str) -> object:
+        fetched.append(message_id)
+        return raw
+
+    async def handler(message: InboundMessage) -> None:
+        received.append(message)
+
+    async def run() -> None:
+        await channel.connect(handler)
+        sdk = _FakeSdkChannel.instance
+        assert sdk is not None
+        monkeypatch.setattr(sdk, "fetch_inbound_message", fetch)
+        await sdk.handlers["message"](raw)
+        assert not received and not fetched
+        assert access.update("app", "user", "ou_1", "allowed")
+        assert await channel.fetch_direct_history_message("oc_1", "om_1") is None
+        assert fetched == ["om_1"]
+        await sdk.handlers["message"]({**raw, "create_time": 4102444800000})
+        assert fetched == ["om_1", "parent"]
+        assert len(received) == 1 and access.permits("app", received[0])
+        await channel.disconnect()
 
     asyncio.run(run())

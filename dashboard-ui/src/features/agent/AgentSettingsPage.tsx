@@ -11,6 +11,7 @@ import type {
   WorkspaceListItem,
 } from "../../shared/types";
 import { buildAgentSectionUpdate, type AgentSettingsDraft, type AgentSettingsSection } from "./agentSettingsForm";
+import { AgentAccessPanel } from "./AgentAccessPanel";
 import { AgentModelPicker } from "./AgentModelPicker";
 import { sameOverrides } from "./scenarioModels";
 import { CodexCliNotice } from "./CodexCliNotice";
@@ -245,6 +246,8 @@ export function AgentSettingsPage({
           </div>
         </div>
       </section>
+
+      {settings.feishu_app_id && <AgentAccessPanel key={settings.feishu_app_id} appId={settings.feishu_app_id} />}
 
       {workspaceId && <McpPanel workspaceId={workspaceId} />}
 

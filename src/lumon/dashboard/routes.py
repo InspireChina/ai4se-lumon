@@ -26,6 +26,9 @@ from pydantic import ValidationError
 from lumon import __version__
 from lumon.dashboard.chat_history import ChatInteractionDetail, ChatInteractionPage, ChatKind
 from lumon.dashboard.schemas import (
+    AgentAccessEntry,
+    AgentAccessResponse,
+    AgentAccessUpdate,
     AgentModelResponse,
     AgentObservabilityResponse,
     AgentSettingsResponse,
@@ -199,6 +202,29 @@ def create_app(service: DashboardService | None = None) -> FastAPI:
                 **({"organization": payload.organization} if payload.organization else {}),
             )
         ]
+
+    @router.get("/agent/access", response_model=AgentAccessResponse)
+    def agent_access(request: Request, response: Response) -> AgentAccessResponse:
+        _require_local_origin(request)
+        response.headers["Cache-Control"] = "no-store"
+        app_id, entries = _service(request).agent_access()
+        return AgentAccessResponse(
+            app_id=app_id,
+            entries=[
+                AgentAccessEntry.model_validate(entry, from_attributes=True) for entry in entries
+            ],
+        )
+
+    @router.put("/agent/access", status_code=204)
+    def set_agent_access(request: Request, payload: AgentAccessUpdate) -> Response:
+        if not request.headers.get("origin"):
+            raise HTTPException(status_code=403, detail="Local dashboard origin required")
+        _require_local_origin(request)
+        if not _service(request).set_agent_access(
+            payload.app_id, payload.kind, payload.subject_id, payload.status
+        ):
+            raise HTTPException(status_code=409, detail="Refresh the access list")
+        return Response(status_code=204)
 
     @router.get("/agent/settings", response_model=AgentSettingsResponse)
     def agent_settings(request: Request, response: Response) -> AgentSettingsResponse:

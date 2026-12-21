@@ -1,0 +1,26 @@
+.agent-access h2, .access-actions, .access-tabs, .agent-access li { display: flex; align-items: center; gap: 10px; }
+.agent-access h2 svg { color: var(--accent-ink); }
+.agent-access .button { min-height: 32px; padding: 6px 12px; }
+.access-body { padding: 0 22px 16px; color: var(--muted); font-size: 13px; }
+.access-tabs { gap: 22px; border-bottom: 1px solid var(--line-soft); }
+.access-tabs button { padding: 15px 0 13px; border: 0; border-bottom: 2px solid transparent; background: none; color: inherit; font: inherit; font-weight: 600; cursor: pointer; }
+.access-tabs span { border-radius: 6px; padding: 2px 6px; background: #f1f4f8; font-size: 12px; }
+.access-tabs button[aria-pressed="true"] { color: var(--accent-ink); border-color: var(--accent); }
+.access-tabs button[aria-pressed="true"] span, .access-icon { background: var(--accent-soft); color: var(--accent-ink); }
+.agent-access ul { list-style: none; margin: 0; padding: 0; max-height: 350px; overflow-y: auto; }
+.agent-access li { flex-wrap: wrap; padding: 14px 0; }
+.agent-access li + li { border-top: 1px solid var(--line-soft); }
+.access-icon { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 9px; }
+.access-identity { display: grid; gap: 4px; flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
+.access-identity strong { color: var(--ink); font-size: 14px; }
+.access-identity small { font-size: 12px; }
+.access-actions { margin-left: auto; }
+.agent-access summary { cursor: pointer; padding: 10px 0; }
+.agent-access p { margin: 0; padding-block: 22px; line-height: 1.55; }
+.agent-access [role="alert"] { color: #af3425; }
+.agent-access .access-policy { border-top: 1px solid var(--line-soft); padding: 14px 0 0; font-size: 12px; }
+@media (max-width: 560px) {
+  .agent-access .panel-heading { padding: 14px; flex-wrap: wrap; gap: 8px; }
+  .access-body { padding-inline: 14px; }
+  .access-tabs { gap: 14px; flex-wrap: wrap; }
+}

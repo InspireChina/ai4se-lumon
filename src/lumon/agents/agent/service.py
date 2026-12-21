@@ -75,6 +75,10 @@ _STARTUP_HISTORY_WINDOW = timedelta(hours=24)
 _STARTUP_HISTORY_TIMEOUT_SECONDS = 15
 
 
+class _AccessRevoked(asyncio.CancelledError):
+    """The grant changed while this turn was preparing its context."""
+
+
 @dataclass(slots=True)
 class _ActiveExecution:
     control: SteeringControl
@@ -138,7 +142,7 @@ class AgentService:
                 raise AgentRuntimeError("Agent Workspace context is not ready.")
             self._context_builder.resolve_workspace()
             stop_event = self._stop_event = asyncio.Event()
-            known_chats = self.session_store.known_direct_chats()
+            known_chats = self.session_store.known_direct_chats(self._access_app_id())
             recovery_complete = asyncio.Event()
             recalled_during_startup: set[str] = set()
 
@@ -157,6 +161,8 @@ class AgentService:
             if self._stopping:
                 return
             for message in self.session_store.recover_pending():
+                if not self._can_execute(message):
+                    continue
                 session = self.session_store.get_or_create_session(message)
                 self._schedule(message, session.session_id)
             recovery_task = asyncio.create_task(
@@ -224,12 +230,41 @@ class AgentService:
         finally:
             self._shutdown_telemetry()
 
+    def _access_app_id(self) -> str:
+        # A daemon with old credentials must not accept commands for a new bot.
+        if self._config is None:
+            return ""
+        try:
+            saved = self.config_store.load()
+        except AgentConfigError:
+            # Only existing members of the connected app can receive configuration diagnostics.
+            return self._config.feishu_app_id
+        if not saved.enabled or saved.feishu_app_id != self._config.feishu_app_id:
+            return ""
+        return saved.feishu_app_id
+
+    def _admit(self, message: InboundMessage) -> InboundMessage | None:
+        return self.session_store.access.admit(self._access_app_id(), message)
+
+    def _can_execute(self, message: InboundMessage) -> bool:
+        if self.session_store.access.permits(self._access_app_id(), message):
+            return True
+        self.session_store.mark_event_cancelled(message.event_id)
+        return False
+
     async def handle_message(self, message: InboundMessage) -> None:
         """Admit one normalized message and enqueue it without duplicate work."""
 
         if not message.admitted or not (message.text.strip() or message.images or message.files):
             return
         self._ensure_runtime()
+        if message.access_key is None:
+            approved = self._admit(message)
+            if approved is None:
+                return
+            message = approved
+        elif not self.session_store.access.permits(self._access_app_id(), message):
+            return
         policy = steering_policy(message.user_text)
         accepted = self.session_store.accept_message(message, use_shared_context=policy is None)
         if accepted is None or message.should_defer:
@@ -289,6 +324,7 @@ class AgentService:
             self.agent_runner = create_agent_runner(config, codex_home=self._codex_home)
         if self._channel is None:
             self._channel = AgentFeishuChannel(config)
+        self._channel.admit = self._admit
 
     @staticmethod
     def _new_telemetry(config: AgentConfig) -> AgentTelemetry:
@@ -369,6 +405,8 @@ class AgentService:
                 return
             if self.session_store.is_cancellation_requested(message.event_id):
                 self.session_store.mark_event_cancelled(message.event_id)
+                return
+            if not self._can_execute(message):
                 return
             self.session_store.mark_event_status(message.event_id, "processing")
             self.session_store.bind_event_session(message.event_id, session_id)
@@ -696,14 +734,16 @@ class AgentService:
                             trace_error_code = "feishu_reply_failed"
                 trace_status = "failed" if reply_failed else status
                 completed = True
-            except asyncio.CancelledError:
-                if self.session_store.is_cancellation_requested(message.event_id):
+            except asyncio.CancelledError as exc:
+                revoked = isinstance(exc, _AccessRevoked)
+                if revoked or self.session_store.is_cancellation_requested(message.event_id):
                     trace_status = "cancelled"
-                    error_code = "message_recalled"
+                    error_code = "access_revoked" if revoked else "message_recalled"
                     if run_started:
                         self.session_store.mark_run_cancelled(
                             run_id,
                             _timestamp(self._now()),
+                            reason=error_code,
                         )
                     self.session_store.mark_event_cancelled(message.event_id)
                 elif run_started:
@@ -837,6 +877,8 @@ class AgentService:
             self._waiting_messages.pop(waiting.event_id, None)
             self._schedule(waiting, session_id)
         try:
+            if not self.session_store.access.permits(self._access_app_id(), message):
+                raise _AccessRevoked
             result = await runner.run(
                 context.path,
                 prompt,
@@ -864,6 +906,8 @@ class AgentService:
             if self.session_store.is_cancellation_requested(message.event_id):
                 self.session_store.mark_event_cancelled(message.event_id)
                 return
+            if not self._can_execute(message):
+                return
             builder = active.builder
             policy = steering_policy(message.user_text)
             if policy == "resume" and not self.session_store.is_current_write_control(
@@ -888,6 +932,8 @@ class AgentService:
                     user_message=message.text,
                 )
                 images = references.images
+            if not self._can_execute(message):
+                return
             receipt = active.control.submit(SteeringInput(prompt, images, policy))
             if receipt is None and policy is not None:
                 # Never let a saturated ordinary-input queue delay a stop request.

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Literal, cast
 from uuid import UUID, uuid4
 
+from lumon.agents.agent.access import AgentAccess
 from lumon.agents.agent.model import (
     AgentRunResult,
     AgentSession,
@@ -61,6 +62,7 @@ class AgentSessionStore:
         self._now = now or (lambda: datetime.now(UTC))
         self._lock = threading.RLock()
         self._prepare_database()
+        self.access = AgentAccess(self._connect, self._now)
 
     def get_or_create_session(self, message: InboundMessage) -> AgentSession:
         """Return the stable Session for a direct chat or group Thread."""
@@ -205,8 +207,8 @@ class AgentSessionStore:
                 INSERT OR IGNORE INTO events (
                     event_id, message_id, session_id, conversation_key, chat_id,
                     chat_type, thread_id, root_id, text, sender_id, sender_type, sender_union_id,
-                    received_at, status, request_text, attachments
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    received_at, status, request_text, attachments, access_key, mentioned_agent
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     message.event_id,
@@ -225,6 +227,8 @@ class AgentSessionStore:
                     status,
                     _sanitized_request(message),
                     _stored_attachments(message),
+                    message.access_key,
+                    message.mentioned_agent,
                 ),
             )
             if cursor.rowcount != 1:
@@ -439,17 +443,23 @@ class AgentSessionStore:
                 (event_id,),
             )
 
-    def mark_run_cancelled(self, run_id: str, ended_at: str) -> None:
-        """Close an in-flight run because its inbound message was recalled."""
+    def mark_run_cancelled(
+        self,
+        run_id: str,
+        ended_at: str,
+        *,
+        reason: Literal["message_recalled", "access_revoked"] = "message_recalled",
+    ) -> None:
+        """Close an in-flight run with its cancellation reason."""
 
         with self._lock, self._connect() as connection:
             connection.execute(
                 """
                 UPDATE runs
-                SET status = 'cancelled', error_code = 'message_recalled', ended_at = ?
+                SET status = 'cancelled', error_code = ?, ended_at = ?
                 WHERE run_id = ? AND status = 'running'
                 """,
-                (ended_at, run_id),
+                (reason, ended_at, run_id),
             )
 
     def attach_workspace(self, event_id: str, workspace_id: UUID) -> None:
@@ -654,7 +664,8 @@ class AgentSessionStore:
             rows = connection.execute(
                 """
                 SELECT event_id, message_id, chat_id, chat_type, text, sender_id,
-                       sender_type, sender_union_id, thread_id, root_id, request_text, attachments
+                       sender_type, sender_union_id, thread_id, root_id, request_text,
+                       attachments, access_key, mentioned_agent
                 FROM events
                 WHERE status = 'queued'
                 ORDER BY received_at ASC
@@ -662,19 +673,21 @@ class AgentSessionStore:
             ).fetchall()
         return tuple(_inbound_from_row(row) for row in rows)
 
-    def known_direct_chats(self) -> dict[str, datetime]:
+    def known_direct_chats(self, app_id: str) -> dict[str, datetime]:
         """Return direct chats and the time Lumon first received a message in each."""
 
         with self._lock, self._connect() as connection:
             rows = connection.execute(
                 """
                 SELECT chat_id, MIN(received_at) AS first_received_at
-                FROM events
-                WHERE lower(chat_type) IN ('p2p', 'private', 'dm')
+                FROM events JOIN agent_access ON grant_id = access_key
+                WHERE app_id = ? AND kind = 'user' AND subject_id = sender_id
+                  AND lower(chat_type) IN ('p2p', 'private', 'dm')
                   AND lower(sender_type) = 'user'
                 GROUP BY chat_id
                 ORDER BY MAX(received_at) DESC
-                """
+                """,
+                (app_id,),
             ).fetchall()
         return {
             str(row["chat_id"]): datetime.fromisoformat(row["first_received_at"]) for row in rows
@@ -698,6 +711,19 @@ class AgentSessionStore:
             with self._connect() as connection:
                 connection.executescript(
                     """
+                    CREATE TABLE IF NOT EXISTS agent_access (
+                        app_id TEXT NOT NULL,
+                        kind TEXT NOT NULL CHECK(kind IN ('user', 'group')),
+                        subject_id TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'pending'
+                            CHECK(status IN ('pending', 'allowed', 'ignored')),
+                        last_seen TEXT NOT NULL,
+                        grant_id TEXT,
+                        granted_ms INTEGER,
+                        PRIMARY KEY(app_id, kind, subject_id),
+                        CHECK((status = 'allowed') =
+                              (grant_id IS NOT NULL AND granted_ms IS NOT NULL))
+                    );
                     CREATE TABLE IF NOT EXISTS sessions (
                         session_id TEXT PRIMARY KEY,
                         session_key TEXT NOT NULL UNIQUE,
@@ -767,6 +793,10 @@ class AgentSessionStore:
                 _ensure_column(connection, "events", "sender_union_id", "TEXT")
                 _ensure_column(connection, "events", "request_text", "TEXT")
                 _ensure_column(connection, "events", "attachments", "TEXT")
+                _ensure_column(connection, "events", "access_key", "TEXT")
+                _ensure_column(
+                    connection, "events", "mentioned_agent", "INTEGER NOT NULL DEFAULT 0"
+                )
                 _ensure_column(
                     connection, "sessions", "writes_paused", "INTEGER NOT NULL DEFAULT 0"
                 )
@@ -884,13 +914,14 @@ def _message_from_row(row: sqlite3.Row) -> Message:
 def _consume_shared_context(
     connection: sqlite3.Connection, message: InboundMessage
 ) -> InboundMessage:
-    scope = (message.conversation_key, message.sender_id)
+    scope = (message.conversation_key, message.sender_id, message.access_key)
     rows = connection.execute(
         """
         SELECT event_id, message_id, chat_id, chat_type, text, sender_id,
-               sender_type, sender_union_id, thread_id, root_id, request_text, attachments
+               sender_type, sender_union_id, thread_id, root_id, request_text,
+               attachments, access_key, mentioned_agent
         FROM events
-        WHERE conversation_key = ? AND sender_id = ? AND status = 'deferred'
+        WHERE conversation_key = ? AND sender_id = ? AND access_key IS ? AND status = 'deferred'
         ORDER BY received_at, rowid
         """,
         scope,
@@ -912,7 +943,7 @@ def _consume_shared_context(
     connection.execute(
         """
         UPDATE events SET status = 'merged'
-        WHERE conversation_key = ? AND sender_id = ? AND status = 'deferred'
+        WHERE conversation_key = ? AND sender_id = ? AND access_key IS ? AND status = 'deferred'
         """,
         scope,
     )
@@ -1005,6 +1036,8 @@ def _inbound_from_row(row: sqlite3.Row) -> InboundMessage:
         text=str(row["text"]),
         sender_id=str(row["sender_id"]),
         sender_type=str(row["sender_type"]),
+        access_key=row["access_key"],
+        mentioned_agent=bool(row["mentioned_agent"]),
         thread_id=str(row["thread_id"]) if row["thread_id"] else None,
         root_id=str(row["root_id"]) if row["root_id"] else None,
         sender_union_id=str(row["sender_union_id"]) if row["sender_union_id"] else None,

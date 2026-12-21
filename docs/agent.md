@@ -8,8 +8,8 @@ Agent 是 Lumon 的本地 Workspace Agent。它通过飞书 WebSocket 长连接�
 
 ## 当前能力
 
-- 私聊消息直接处理。
-- 群聊消息只有在明确提及该 Agent 时处理。
+- 私聊只接受已授权成员的请求。
+- 群聊需要成员和群组都已授权，并且成员直接 @机器人。
 - 使用配置的默认 Workspace；只有一个已注册 Workspace 时可以自动选择。
 - 读取 Workspace 根目录的 `AGENTS.md`、`lumon/manifest.json`、
   `lumon/workspace.toml` 和 Repository metadata。
@@ -19,6 +19,21 @@ Agent 是 Lumon 的本地 Workspace Agent。它通过飞书 WebSocket 长连接�
 - 使用本地 SQLite 做 Session、消息去重、历史记录、运行结果和中断恢复。
 - 首次调用保存完整 bootstrap Prompt；后续调用复用 Codex 原生 Session，只发送新的用户消息，减少重复上下文。
 - 根据当前 Workspace 的 Flow ID 和 brief 语义选择最多一个适用流程，并在执行前读取流程文件的完整说明。
+
+## 飞书访问权限
+
+首次使用或从旧版本升级后，授权名单默认为空。所有人都走相同流程。
+
+1. 配置飞书 App ID 和 App Secret，启动 Agent。
+2. 给机器人发一条私信，或在群里直接 @机器人。未授权的消息不会启动 Codex。
+3. 在本机 Dashboard 的「配置 → Agent → 飞书访问权限 → 待批准」中刷新名单。
+   核对成员或群组的 ID 后点击「允许」。群聊需要分别批准成员和群组。
+4. 重新发送请求。授权之前的消息不会补执行。
+
+授权成员可使用 Agent 的完整能力，授权适用于该飞书应用连接的所有 Workspace。
+群组内的其他人也能看到回复。更换 App ID 后使用独立名单，需重启 Agent 连接新应用。
+忽略后可从「已忽略」恢复到待批准。撤销后，新的请求和未开始的任务不能执行。
+正在运行的任务可继续完成。历史记录保留，但升级前未完成的请求须重新发送。
 
 ## Workspace Flow
 
@@ -324,6 +339,7 @@ metadata 以及客户端脱敏后的输入、rendered Prompt 和最终回复。�
 
 | 表 | 用途 |
 | --- | --- |
+| `agent_access` | 按飞书 App ID、成员或群组 ID 保存授权状态和最近联系时间 |
 | `sessions` | 保存私聊或群组 Thread 的稳定 Session 身份、Workspace 绑定、Codex 原生 Session ID 和最近活动时间 |
 | `events` | 保存飞书事件去重、入队和恢复状态，并关联 Session |
 | `messages` | 保存用于上下文连续性的入站与出站消息 |
@@ -389,7 +405,7 @@ lumon agent status
 lumon agent stop
 ```
 
-启动时，Lumon 会尝试补收已知飞书私聊在最近 24 小时内漏掉的消息，再处理该私聊的实时消息。
+启动时，Lumon 会尝试补收当前授权期间已知的飞书私聊在最近 24 小时内漏掉的消息，再处理该私聊的实时消息。
 已入库的消息和已撤回的消息会跳过。首次私聊和群聊依赖飞书的实时事件投递。
 补收需要机器人有[获取会话历史消息](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/list)的权限。
 如果读取失败或超过 15 秒，Agent 会记录警告并继续接收实时消息。下次启动会在时间窗口内重试。

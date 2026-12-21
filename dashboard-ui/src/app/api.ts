@@ -1,5 +1,7 @@
 import type { UsagePage } from "../features/usage/metrics";
 import type {
+  AgentAccess,
+  AgentAccessEntry,
   AgentModel,
   AgentSettings,
   AgentSettingsUpdate,
@@ -231,6 +233,17 @@ export const dashboardApi = {
   },
   getBootstrap(): Promise<BootstrapState> {
     return request<BootstrapState>("/api/bootstrap");
+  },
+
+  getAgentAccess(): Promise<AgentAccess> {
+    return request("/api/agent/access", { cache: "no-store" });
+  },
+
+  setAgentAccess(appId: string, entry: AgentAccessEntry, status: AgentAccessEntry["status"]): Promise<void> {
+    return request("/api/agent/access", {
+      method: "PUT",
+      body: JSON.stringify({ app_id: appId, kind: entry.kind, subject_id: entry.subject_id, status }),
+    });
   },
 
   getAgentSettings(): Promise<AgentSettings> {

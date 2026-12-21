@@ -9,6 +9,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from lumon.agents.agent.access import AccessKind, AccessStatus
 from lumon.delivery.model import DeliveryPollState, DeliveryState
 from lumon.flows.store import FlowRun
 from lumon.scan.model import IssueStatus, ScanJiraResult
@@ -67,6 +68,26 @@ class AgentObservabilityResponse(StrictModel):
     secret_key_configured: bool
     public_key_masked: str | None
     secret_key_masked: str | None
+
+
+class AgentAccessUpdate(StrictModel):
+    app_id: str = Field(min_length=1)
+    subject_id: str = Field(min_length=1)
+    kind: AccessKind
+    status: AccessStatus
+
+
+class AgentAccessEntry(StrictModel):
+    subject_id: str
+    kind: AccessKind
+    status: AccessStatus
+    last_seen: datetime
+    name: str | None
+
+
+class AgentAccessResponse(StrictModel):
+    app_id: str
+    entries: list[AgentAccessEntry]
 
 
 class AgentSettingsResponse(StrictModel):

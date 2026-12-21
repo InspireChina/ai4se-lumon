@@ -1,3 +1,13 @@
+export type AgentAccessEntry = {
+  subject_id: string;
+  kind: "user" | "group";
+  name: string | null;
+  status: "pending" | "allowed" | "ignored";
+  last_seen: string;
+};
+
+export type AgentAccess = { app_id: string; entries: AgentAccessEntry[] };
+
 export type WorkspaceHealth = "ready" | "missing" | "invalid";
 
 export type View = "overview" | "settings" | "repositories" | "agent" | "auto-delivery" | "auto-scan" | "auto-test" | "flows" | "capabilities" | "skills";

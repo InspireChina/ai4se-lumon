@@ -47,6 +47,7 @@ class AgentFeishuChannel:
 
     def __init__(self, config: AgentConfig) -> None:
         self.config = config
+        self.admit: Callable[[InboundMessage], InboundMessage | None] | None = None
         self._channel: Any = None
         self._handler: MessageHandler | None = None
         self._recall_handler: RecallHandler | None = None
@@ -75,6 +76,8 @@ class AgentFeishuChannel:
             self._channel = channel_type(
                 app_id=self.config.feishu_app_id,
                 app_secret=self.config.feishu_app_secret,
+                # Deliver candidates to the local gate. An SDK allowlist would hide
+                # new applicants, and rejects do not prove a direct group mention.
                 policy=policy_type(
                     dm_policy="open",
                     group_policy="open",
@@ -180,6 +183,11 @@ class AgentFeishuChannel:
             return None
         # The history endpoints omit chat_type. The caller lists only known DMs.
         direct_message = replace(message, chat_type="p2p")
+        if self.admit is not None:
+            approved = self.admit(direct_message)
+            if approved is None:
+                return None
+            direct_message = approved
         return await self._attach_quoted_message(direct_message, raw)
 
     async def add_typing(self, message_id: str) -> str | None:
@@ -309,6 +317,11 @@ class AgentFeishuChannel:
         if handler is None or loop is None:
             return
         for message, source in _inbound_sources(raw_message):
+            if self.admit is not None:
+                approved = self.admit(message)
+                if approved is None:
+                    continue
+                message = approved
             message = await self._attach_quoted_message(message, source)
             await _dispatch_to_agent(loop, handler(message))
 
@@ -401,17 +414,29 @@ async def _dispatch_to_agent(
 def _inbound_sources(raw: object) -> tuple[tuple[InboundMessage, object], ...]:
     batch = _value(raw, "batched_sources", None)
     if isinstance(batch, list):
+        batch_items = cast(list[object], batch)
         sources = [
             (message, source)
-            for source in cast(list[object], batch)
+            for source in batch_items
             if (message := normalize_message(source)) is not None
         ]
-        conversations = {(message.conversation_key, message.sender_id) for message, _ in sources}
-        if len(conversations) > 1 or any(
-            message.should_defer or message.images or message.files for message, _ in sources
+        conversations = {
+            (message.conversation_key, message.sender_id, message.admitted)
+            for message, _ in sources
+        }
+        if (
+            len(sources) != len(batch_items)
+            or len(conversations) > 1
+            or any(
+                message.should_defer or message.images or message.files for message, _ in sources
+            )
         ):
             # The SDK's merged message carries only the last source's message ID.
             return tuple(sorted(sources, key=_source_batch_order))
+        if sources and (merged := normalize_message(raw)) is not None:
+            # A batch can span the instant an administrator approved the sender.
+            earliest = min(message.sent_ms or 0 for message, _ in sources)
+            return ((replace(merged, sent_ms=earliest), raw),)
     message = normalize_message(raw)
     return ((message, raw),) if message is not None else ()
 
@@ -437,17 +462,24 @@ def normalize_message(raw: object) -> InboundMessage | None:
     images, files = _attachment_references(_value(raw, "resources", ()))
     text, card_only, request_text = _normalize_content(raw, images, files)
     reply_message_id = _reply_message_id(raw)
-    sender_id = _text(_value(raw, "sender_id", _value(sender, "open_id", "")))
+    sender_id = _text(_value(sender, "open_id", _value(raw, "sender_id", ""))).strip()
     sender_type = _text(_value(raw, "sender_type", _value(sender, "sender_type", "unknown")))
     if not sender_type:
         sender_type = "unknown"
-    if not message_id or not chat_id or not (text or images or files or reply_message_id):
+    mentioned_bot = _value(raw, "mentioned_bot", False) is True
+    # An @mention by itself can register a group, but cannot start a turn.
+    if (
+        not message_id
+        or not chat_id
+        or not (text or images or files or reply_message_id or mentioned_bot)
+    ):
         return None
 
-    mentioned_bot = bool(_value(raw, "mentioned_bot", False))
     sender_is_bot = bool(_value(raw, "sender_is_bot", _value(sender, "is_bot", False)))
-    if sender_is_bot and sender_type == "unknown":
+    if sender_is_bot:
         sender_type = "bot"
+    created = _value(raw, "create_time", 0)
+    sent_ms = int(created) if isinstance(created, (int, str)) and str(created).isdecimal() else 0
     raw_message = _value(raw, "raw", {})
     thread_id = _optional_text(
         _value(
@@ -480,6 +512,7 @@ def normalize_message(raw: object) -> InboundMessage | None:
         sender_id=sender_id,
         sender_type=sender_type,
         mentioned_agent=mentioned_bot,
+        sent_ms=sent_ms,
         thread_id=thread_id,
         root_id=root_id,
         images=images,

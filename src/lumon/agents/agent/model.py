@@ -133,6 +133,8 @@ class InboundMessage:
     sender_id: str
     sender_type: str
     mentioned_agent: bool = False
+    sent_ms: int | None = None
+    access_key: str | None = None
     thread_id: str | None = None
     root_id: str | None = None
     images: tuple[InboundImage, ...] = ()
@@ -202,9 +204,11 @@ class InboundMessage:
     def admitted(self) -> bool:
         """Return whether the message is eligible for Agent processing."""
 
-        if self.sender_type.casefold() in {"bot", "app", "application"}:
+        if self.sender_type.casefold() != "user":
             return False
-        return not self.is_group or self.mentioned_agent
+        return not self.is_group or (
+            self.chat_type.casefold() in {"group", "topic"} and self.mentioned_agent
+        )
 
 
 @dataclass(frozen=True, slots=True)

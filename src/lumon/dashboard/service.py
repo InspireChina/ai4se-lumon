@@ -14,6 +14,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
+from lumon.agents.agent.access import AccessEntry, AccessKind, AccessStatus
 from lumon.agents.agent.config import (
     AgentConfig,
     AgentConfigStore,
@@ -22,6 +23,7 @@ from lumon.agents.agent.config import (
 )
 from lumon.agents.agent.daemon import live_pid
 from lumon.agents.agent.runner import agent_codex_environment
+from lumon.agents.agent.session_store import AgentSessionStore
 from lumon.auto_test.jira_columns import jira_columns
 from lumon.capabilities.catalog import CapabilityCatalog, CapabilityValidationError
 from lumon.capabilities.model import CapabilityDefinition
@@ -1126,6 +1128,35 @@ class DashboardService:
 
         registration = self._require(workspace_id)
         CapabilityCatalog(registration.path).delete(capability_id)
+
+    def agent_access(self) -> tuple[str, tuple[AccessEntry, ...]]:
+        config = self.agent_config_store.load_or_default()
+        app_id = config.feishu_app_id
+        if not app_id:
+            return "", ()
+        entries = AgentSessionStore(self.agent_config_store.layout.root).access.entries(app_id)
+        names = self.feishu_directory.resolve(
+            config,
+            tuple(entry.subject_id for entry in entries if entry.kind == "group"),
+            tuple(entry.subject_id for entry in entries if entry.kind == "user"),
+        )
+        return app_id, tuple(
+            replace(
+                entry,
+                name=(names.user_names if entry.kind == "user" else names.chat_names).get(
+                    entry.subject_id
+                ),
+            )
+            for entry in entries
+        )
+
+    def set_agent_access(
+        self, app_id: str, kind: AccessKind, subject_id: str, status: AccessStatus
+    ) -> bool:
+        if not app_id or app_id != self.agent_config_store.load().feishu_app_id:
+            return False
+        access = AgentSessionStore(self.agent_config_store.layout.root).access
+        return access.update(app_id, kind, subject_id, status)
 
     def agent_settings(self) -> AgentSettingsView:
         """Read display-safe global Agent settings."""
