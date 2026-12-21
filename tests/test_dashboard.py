@@ -21,7 +21,14 @@ from lumon.agents.agent.model import AgentRunResult, InboundMessage, Message
 from lumon.agents.agent.planning import planning_briefs
 from lumon.agents.agent.session_store import AgentSessionStore
 from lumon.auto_test.config import PlatformEnvironment, PlatformProfile
-from lumon.auto_test.model import Case, CasePlan, CaseResult, PreflightCheck, PreflightReport, Step
+from lumon.auto_test.model import (
+    AcceptanceReport,
+    Case,
+    CaseResult,
+    PreflightCheck,
+    PreflightReport,
+    Step,
+)
 from lumon.auto_test.model import TestRun as AutoTestReceipt
 from lumon.auto_test.service import AutoTestService
 from lumon.dashboard.routes import create_app
@@ -2405,13 +2412,11 @@ def test_auto_test_preflight_and_pilot_launch_use_the_workspace_scope(
         return PreflightReport(
             ready=False,
             checks=(
+                PreflightCheck(name="Codex CLI", status="ready", detail="Codex CLI is signed in."),
                 PreflightCheck(
-                    name="Playwright Chromium", status="ready", detail="Chromium started."
-                ),
-                PreflightCheck(
-                    name="iOS",
+                    name="Repositories",
                     status="blocked",
-                    detail="Set up Codex Computer Use on the Auto Test worker.",
+                    detail="Select registered Workspace repositories.",
                 ),
             ),
             qa_variables={"LUMON_QA_USER": True},
@@ -2432,11 +2437,11 @@ def test_auto_test_preflight_and_pilot_launch_use_the_workspace_scope(
     report = client.get(prefix + "/preflight")
     assert report.status_code == 200 and report.headers["cache-control"] == "no-store"
     assert report.json()["qa_variables"] == {"LUMON_QA_USER": True}
-    assert [check["name"] for check in report.json()["checks"]] == ["Playwright Chromium", "iOS"]
+    assert [check["name"] for check in report.json()["checks"]] == ["Codex CLI", "Repositories"]
     assert report.json()["checks"][1] == {
-        "name": "iOS",
+        "name": "Repositories",
         "status": "blocked",
-        "detail": "Set up Codex Computer Use on the Auto Test worker.",
+        "detail": "Select registered Workspace repositories.",
     }
     assert requests == [UUID(workspace_id)]
     assert client.post(prefix + "/runs", json={"issue_key": "QA-1 --unexpected"}).status_code == 422
@@ -2461,7 +2466,7 @@ def test_auto_test_preflight_and_pilot_launch_use_the_workspace_scope(
     assert launched[0][1:] == (
         "-m",
         "lumon",
-        "test",
+        "auto-test",
         "poll",
         "--workspace-id",
         workspace_id,
@@ -2514,13 +2519,14 @@ def test_auto_test_detail_and_log_support_old_receipts_and_block_unsafe_paths(
         test_data="{{fixture}}",
         steps=(Step(platform="ios", action="打开 {{fixture} 的入口"),),
         expected="Open {{fixture}}",
-        backend_repositories=(),
     )
     reason = "Test data unavailable for {{fixture}}. Lookup failed."
     original = run.model_copy(
         update={
             "detail": reason,
-            "plan": CasePlan(criteria=(), cases=(case, case), gaps=("Missing {{fixture}}",)),
+            "report": AcceptanceReport(
+                criteria=(), cases=(case, case), gaps=("Missing {{fixture}}",)
+            ),
             "results": (
                 CaseResult(case_id="TC-001", status="blocked", detail=reason),
                 CaseResult(
@@ -2531,7 +2537,12 @@ def test_auto_test_detail_and_log_support_old_receipts_and_block_unsafe_paths(
             ),
         }
     )
-    store.save(original)
+    legacy_receipt = original.model_dump(mode="json", exclude={"pending_evidence"})
+    legacy_plan = legacy_receipt.pop("report")
+    legacy_plan.pop("legacy_questions")
+    legacy_plan["cases"][0]["preparation"] = {"options": [{"kind": "lookup"}]}
+    legacy_receipt["plan"] = legacy_plan
+    receipt.write_text(json.dumps(legacy_receipt))
     log = store.directory(run.run_id) / "run.log"
     log.write_text(reason)
     detail = client.get(path)
@@ -2540,6 +2551,7 @@ def test_auto_test_detail_and_log_support_old_receipts_and_block_unsafe_paths(
     assert [item["simulated"] for item in detail.json()["cases"]] == [False, True]
     assert "{{fixture" not in client.get(path + "/log").text
     assert store.load(run.run_id) == original and log.read_text() == reason
+    assert json.loads(receipt.read_text()) == legacy_receipt
     recovered = original.model_copy(
         update={
             "status": "completed",

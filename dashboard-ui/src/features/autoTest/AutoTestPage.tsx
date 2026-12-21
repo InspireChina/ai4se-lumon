@@ -327,6 +327,7 @@ function RunProgress({ run, pending, copy, date, now, onOpen, onStop }: {
             state={stageState(run, index, stageIndex)} />
         ))}
       </ol>
+      {live && run.phase === "testing" && run.detail && <p role="status">{run.detail}</p>}
     </div>
   </section>;
 }

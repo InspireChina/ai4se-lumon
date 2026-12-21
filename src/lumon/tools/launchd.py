@@ -92,7 +92,7 @@ def _weekday_values(value: str, label: str) -> list[int | None]:
 def install_job(
     path: Path,
     *,
-    command: Literal["flow", "delivery", "test", "scan"],
+    command: Literal["flow", "delivery", "auto-test", "scan"],
     workspace: Path,
     workspace_id: UUID,
     state_root: Path,
@@ -106,7 +106,7 @@ def install_job(
     logs = state_root / "logs"
     name = f"{command}-{workspace_id}"
     arguments = [sys.executable, "-m", "lumon", command, "poll"]
-    if command != "test":
+    if command != "auto-test":
         arguments.extend(["--workspace", str(workspace)])
     arguments.extend(["--workspace-id", str(workspace_id)])
     if flow_id is not None:

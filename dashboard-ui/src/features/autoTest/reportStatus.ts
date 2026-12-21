@@ -1,7 +1,7 @@
 import type { AutoTestCaseDetail, AutoTestRun } from "../../shared/types";
 import { outcomes, type Copy } from "./autoTestLabels";
 
-export const stages = ["preflight", "claiming", "planning", "preparing", "building", "testing"] as const;
+export const stages = ["preflight", "claiming", "preparing", "testing"] as const;
 export const caseStates = ["activeData", "active", "queued", ...outcomes] as const;
 export type CaseState = (typeof caseStates)[number];
 

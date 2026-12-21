@@ -4,12 +4,11 @@ hide footbox
 participant Lumon
 participant "測試 Agent" as Agent
 participant "測試環境" as QA
-
-Lumon -> Agent: 提供需求、原始碼與 Capabilities
+Lumon -> Jira: 認領並確認狀態
+Lumon -> Agent: 提供需求、固定版本、平台、流程與 Capabilities
 Agent -> Agent: 依驗收條件規劃情境
 loop 每個情境
-  Agent -> QA: 確認入口、角色與資料
-  Lumon -> Agent: 建置失敗時診斷並只重試該步驟，最多兩次
+  Agent -> QA: 確認版本、角色與資料
   alt 真實測試
     Agent -> QA: 操作應用，按需核對後端
   else 獨立 Mock
@@ -17,16 +16,13 @@ loop 每個情境
   else 無法安全執行
     Agent --> Lumon: 回報阻塞，繼續其他情境
   end
-  Lumon -> Lumon: 保存證據，優先清理臨時資料
+  Agent -> Lumon: 掛載證據
+  Agent -> QA: 清理本輪建立的資料與資源
 end
-Agent -> Agent: 複核驗收條件
-loop 有新途徑可補足驗收證據
-  Agent -> Lumon: 提出補測，格式可修正一次
-  Lumon -> Agent: 校驗後補測並複核
-end
-Agent --> Lumon: 回報結果與缺口
+Agent -> Agent: 複核驗收條件，按需補測
+Agent --> Lumon: 提交報告、缺口與問題
+Lumon -> Jira: 校驗並回寫結果
 opt 缺少驗收規則或測試資料
-  Lumon -> Jira: 在阻塞留言提問
   Jira --> Lumon: 排程讀取回覆
   Lumon -> Agent: 確認回答完整且卡片仍符合條件後重測
 end

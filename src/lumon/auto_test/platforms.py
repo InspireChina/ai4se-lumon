@@ -1,12 +1,9 @@
 """Resolve Auto Test environments and login accounts for each platform."""
 
 import re
-from dataclasses import dataclass, field
 from pathlib import PurePath
 
 from lumon.auto_test.config import (
-    QA_PASSWORD_VARIABLE,
-    QA_USERNAME_VARIABLE,
     AutoTestSettings,
     IosTarget,
     LoginProfile,
@@ -14,18 +11,10 @@ from lumon.auto_test.config import (
     PlatformEnvironment,
     PlatformProfile,
     SavedLoginProfile,
-    TargetSetup,
     TestEnvironment,
     WebTarget,
 )
 from lumon.auto_test.diagnostics import Redact, TestRedactor, redact_diagnostic
-from lumon.auto_test.targets import (
-    IosChoice,
-    IosEnvironmentChoice,
-    MobileEnvironmentChoice,
-    WebChoice,
-    web_environment,
-)
 from lumon.errors import PreflightError
 
 _IOS_CONFIG = re.compile(r".+\.(dev|development|test|qa|local|uat|staging)\.[^.]+", re.IGNORECASE)
@@ -40,12 +29,9 @@ _KINDS: dict[str, TestEnvironment] = {
 }
 
 
-def ios_environment(target: IosTarget | IosChoice) -> TestEnvironment | None:
+def ios_environment(target: IosTarget) -> TestEnvironment | None:
     """Resolve a known test variant from the configured iOS build or scheme."""
-    if isinstance(target, IosChoice):
-        steps = ((target.qa_config_file,),) if target.qa_config_file else ()
-    else:
-        steps = target.build
+    steps = target.build
     variants: set[TestEnvironment] = {
         _KINDS[match[1].lower()]
         for step in steps
@@ -158,226 +144,45 @@ def platform_account_pool(
     }
 
 
-def _platform_accounts(
-    settings: AutoTestSettings,
-    platform: Platform,
-    repository: str,
-    environment: TestEnvironment | None,
-) -> dict[str, LoginProfile]:
-    pool: dict[str, LoginProfile] = {}
-    for profile_number, profile in enumerate(platform_profiles(settings), 1):
-        if profile.platform != platform or profile.repository != repository:
-            continue
-        for environment_number, item in enumerate(profile.environments, 1):
-            if environment is None or item.kind == environment:
-                pool.update(platform_account_pool(profile_number, environment_number, item))
-    return pool
+_BUILD_SCRIPT = re.compile(r"build(?:[:.-][A-Za-z0-9_-]+)*")
+_TEST_VARIANTS: dict[str, TestEnvironment] = {
+    "test": "test",
+    "qa": "test",
+    "staging": "staging",
+    "dev": "development",
+    "development": "development",
+    "uat": "uat",
+}
 
 
-def web_login_setup(
-    settings: AutoTestSettings, target: WebTarget, reference: str | None
-) -> tuple[tuple[TargetSetup, ...], dict[str, str]]:
-    """Resolve the case's account before the browser starts recording."""
-    pool = _platform_accounts(settings, "web", target.repository, web_environment(target))
-    return _login_setup(target.setup, pool, reference, "Web")
+def web_environment(target: WebTarget) -> TestEnvironment:
+    """Confirm the environment of a local Web build."""
 
-
-def ios_login_setup(
-    settings: AutoTestSettings, target: IosTarget, reference: str | None
-) -> tuple[tuple[TargetSetup, ...], dict[str, str]]:
-    """Resolve the case's account before the iOS simulator starts recording."""
-    environment = ios_environment(target)
-    if environment is None and reference is not None:
-        raise PreflightError(
-            "Could not confirm the iOS environment for the selected login account."
+    detected = _build_environment(
+        tuple(
+            argument
+            for step in target.build
+            for argument in step
+            if _BUILD_SCRIPT.fullmatch(argument)
         )
-    pool = _platform_accounts(settings, "ios", target.repository, environment)
-    return _login_setup(target.setup, pool, reference, "iOS")
+    )
+    if detected is not None and target.environment not in {None, detected}:
+        raise PreflightError("The Web build conflicts with its configured test environment.")
+    environment = target.environment or detected
+    if environment is None:
+        if not target.build:
+            return "development"
+        raise PreflightError("Could not confirm a test environment for the Web build.")
+    return environment
 
 
-def _login_setup(
-    setup: tuple[TargetSetup, ...],
-    pool: dict[str, LoginProfile],
-    reference: str | None,
-    platform: str,
-) -> tuple[tuple[TargetSetup, ...], dict[str, str]]:
-    has_login_steps = any(step.action == "fill" for step in setup)
-    if reference is None:
-        # A guest case must skip login. Legacy targets without a pool keep their setup.
-        return ((), {}) if pool and has_login_steps else (setup, {})
-
-    account = pool.get(reference)
-    if account is None:
-        raise PreflightError(
-            f"The case's login account is unavailable for this {platform} environment."
-        )
-    if not has_login_steps:
-        if isinstance(account, SavedLoginProfile):
-            return setup, {}
-        raise PreflightError(
-            f"The {platform} test target needs login steps to use a saved account."
-        )
-    steps = _bind_login_steps(setup, account, tuple(pool.values()), platform)
-    if not isinstance(account, SavedLoginProfile):
-        return steps, {}
-    # An empty value prevents falling back to an environment password for this account.
-    password = account.password.get_secret_value() if account.password is not None else ""
-    return steps, {
-        account.username_variable: account.username,
-        account.password_variable: password,
+def _build_environment(scripts: tuple[str, ...]) -> TestEnvironment | None:
+    variants: set[TestEnvironment] = {
+        _TEST_VARIANTS[token]
+        for script in scripts
+        for token in re.split(r"[:._-]", script.lower())
+        if token in _TEST_VARIANTS
     }
-
-
-@dataclass(frozen=True, slots=True)
-class PlatformLogin:
-    setup: tuple[TargetSetup, ...]
-    credentials: dict[str, str] = field(repr=False)
-    accounts: tuple[tuple[str, SavedLoginProfile], ...] = field(repr=False)
-    reference: str | None
-
-    def account_value(self, reference: str | None, *, password: bool) -> str:
-        account = dict(self.accounts).get(reference or "")
-        if account is None:
-            raise PreflightError("The selected QA account is unavailable for this environment.")
-        if not password:
-            return account.username
-        if account.password is None:
-            raise PreflightError("The selected QA account has no saved password.")
-        return account.password.get_secret_value()
-
-    @property
-    def has_password(self) -> bool:
-        return any(account.password is not None for _, account in self.accounts)
-
-
-def platform_login(
-    settings: AutoTestSettings,
-    platform: Platform,
-    selection: tuple[str, PlatformEnvironment] | None,
-    setup: tuple[TargetSetup, ...],
-    reference: str | None,
-) -> PlatformLogin:
-    pool: dict[str, LoginProfile] = {}
-    for profile_number, profile in enumerate(platform_profiles(settings), 1):
-        if profile.platform != platform:
-            continue
-        for environment_number, environment in enumerate(profile.environments, 1):
-            if selection == (profile.name, environment):
-                pool = platform_account_pool(profile_number, environment_number, environment)
-    label = {"web": "Web", "ios": "iOS", "android": "Android"}[platform]
-    steps, credentials = _login_setup(setup, pool, reference, label)
-    if reference is None:
-        return PlatformLogin(steps, credentials, (), None)
-    accounts = tuple(
-        (key, account)
-        for key, account in pool.items()
-        if isinstance(account, SavedLoginProfile) and (platform != "android" or key == reference)
-    )
-    return PlatformLogin(steps, credentials, accounts, reference)
-
-
-def _bind_login_steps(
-    steps: tuple[TargetSetup, ...],
-    account: LoginProfile,
-    pool: tuple[LoginProfile, ...],
-    platform: str,
-) -> tuple[TargetSetup, ...]:
-    usernames = {QA_USERNAME_VARIABLE, *(item.username_variable for item in pool)}
-    passwords = {QA_PASSWORD_VARIABLE, *(item.password_variable for item in pool)}
-    bound: list[TargetSetup] = []
-    for step in steps:
-        if step.action != "fill":
-            bound.append(step)
-            continue
-        username = step.environment_variable in usernames
-        password = step.environment_variable in passwords
-        if username == password:
-            raise PreflightError(
-                f"Use an unambiguous username or password variable in {platform} login."
-            )
-        variable = account.username_variable if username else account.password_variable
-        bound.append(step.model_copy(update={"environment_variable": variable}))
-    return tuple(bound)
-
-
-def select_web_environment(
-    settings: AutoTestSettings, choice: WebChoice | None, *, target_name: str | None = None
-) -> tuple[PlatformProfile, PlatformEnvironment] | None:
-    profiles = [profile for profile in platform_profiles(settings) if profile.platform == "web"]
-    if choice is not None and choice.target is not None:
-        if target_name is not None and target_name != choice.target:
-            raise PreflightError("The selected Web build does not match the named platform.")
-        target_name = choice.target
-    if target_name is not None:
-        profiles = [profile for profile in profiles if profile.name == target_name]
-        if not profiles:
-            raise PreflightError(f"No configured Web platform is named {target_name!r}.")
-    if not profiles:
-        return None
-    if choice is None:
-        return profiles[0], profiles[0].environments[0]
-    profiles = [profile for profile in profiles if profile.repository == choice.repository]
-    if not profiles:
-        raise PreflightError("The selected web repository is not configured for this platform.")
-    candidates = (
-        (profile, env)
-        for profile in profiles
-        for env in profile.environments
-        if env.kind == choice.environment
-        and (choice.environment_name is None or env.name == choice.environment_name)
-    )
-    selected = next(candidates, None)
-    if selected is None:
-        raise PreflightError("The selected Web environment is not configured for this repository.")
-    return selected
-
-
-def select_ios_environment(
-    settings: AutoTestSettings,
-    choice: IosEnvironmentChoice | None,
-    *,
-    target_name: str | None = None,
-) -> tuple[PlatformProfile, PlatformEnvironment] | None:
-    return _select_mobile_environment(settings, choice, "ios", target_name)
-
-
-def select_android_environment(
-    settings: AutoTestSettings,
-    choice: MobileEnvironmentChoice | None,
-    *,
-    target_name: str | None = None,
-) -> tuple[PlatformProfile, PlatformEnvironment] | None:
-    return _select_mobile_environment(settings, choice, "android", target_name)
-
-
-def _select_mobile_environment(
-    settings: AutoTestSettings,
-    choice: MobileEnvironmentChoice | None,
-    platform: Platform,
-    target_name: str | None,
-) -> tuple[PlatformProfile, PlatformEnvironment] | None:
-    label = "Android" if platform == "android" else "iOS"
-    profiles = [profile for profile in platform_profiles(settings) if profile.platform == platform]
-    if choice is not None and choice.target is not None:
-        if target_name is not None and target_name != choice.target:
-            raise PreflightError(f"The selected {label} build does not match the named platform.")
-        target_name = choice.target
-    if target_name is not None:
-        profiles = [profile for profile in profiles if profile.name == target_name]
-        if not profiles:
-            raise PreflightError(f"No configured {label} platform is named {target_name!r}.")
-    if not profiles:
-        if choice is not None and choice.environment_name is not None:
-            raise PreflightError(f"Select a configured {label} environment.")
-        return None
-    if choice is None:
-        return profiles[0], profiles[0].environments[0]
-    for profile in profiles:
-        if profile.repository != choice.repository:
-            continue
-        if choice.environment_name is None:
-            return profile, profile.environments[0]
-        for env in profile.environments:
-            if env.name == choice.environment_name:
-                return profile, env
-    raise PreflightError(f"The selected {label} repository or environment is not configured.")
+    if len(variants) > 1:
+        raise PreflightError("The Web build specifies more than one test environment.")
+    return next(iter(variants), None)

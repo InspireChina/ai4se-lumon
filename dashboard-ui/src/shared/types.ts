@@ -99,6 +99,9 @@ export interface AutoTestRun {
     platform: TestPlatform | null;
     target?: string | null;
     attempt: number | null;
+    ac_refs?: string[];
+    simulated?: boolean | null;
+    sha256?: string | null;
   }[];
   jira: { status: "pending" | "published" | "partial" | "failed"; detail: string; comment_id: string | null };
 }

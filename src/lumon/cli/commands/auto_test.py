@@ -3,18 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import signal
+import sys
 from typing import Annotated
 from uuid import UUID
 
 import typer
+from pydantic import JsonValue, TypeAdapter, ValidationError
 
+from lumon.auto_test.control import LIMIT, Progress, Submit, send
+from lumon.auto_test.evidence import Attachment
 from lumon.auto_test.model import PollResult
+from lumon.auto_test.report import Submission
 from lumon.auto_test.service import AutoTestService
-from lumon.errors import LumonError
+from lumon.errors import LumonError, PreflightError
 
 test_app = typer.Typer(
-    name="test", help="Run Jira acceptance tests.", no_args_is_help=True, add_completion=False
+    name="auto-test", help="Run Jira acceptance tests.", no_args_is_help=True, add_completion=False
 )
 WorkspaceId = Annotated[UUID, typer.Option("--workspace-id")]
 
@@ -106,3 +112,73 @@ def publish(workspace_id: WorkspaceId, run_id: UUID) -> None:
     typer.echo(run.jira.model_dump_json())
     if run.jira.status != "published":
         raise typer.Exit(code=1)
+
+
+RunId = Annotated[UUID, typer.Option("--run-id")]
+
+
+def _send(run_id: UUID, request: Progress | Attachment | Submit) -> None:
+    try:
+        send(run_id, request)
+    except PreflightError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from None
+    typer.echo("Accepted.")
+
+
+@test_app.command("progress")
+def progress(
+    run_id: RunId,
+    detail: Annotated[str, typer.Option("--detail")],
+    case_id: Annotated[str | None, typer.Option("--case-id")] = None,
+) -> None:
+    """Record a brief, credential-free progress update."""
+    try:
+        _send(run_id, Progress(detail=detail, case_id=case_id))
+    except ValidationError:
+        typer.echo("Invalid case ID or progress detail.", err=True)
+        raise typer.Exit(1) from None
+
+
+@test_app.command("attach")
+def attach(
+    run_id: RunId,
+    file: Annotated[str, typer.Option("--file")],
+    case_id: Annotated[str, typer.Option("--case-id")],
+    ac: Annotated[list[str], typer.Option("--ac")],
+    platform: Annotated[str, typer.Option("--platform")],
+    mode: Annotated[str, typer.Option("--mode")],
+) -> None:
+    """Archive an inbox PNG, MP4 or WebM. Repeat --ac for multiple criteria."""
+    try:
+        _send(
+            run_id,
+            Attachment.model_validate(
+                dict(file=file, case_id=case_id, ac=ac, platform=platform, mode=mode)
+            ),
+        )
+    except ValidationError:
+        typer.echo(
+            "Invalid evidence. Check the basename, case, AC, platform and real/mock mode.", err=True
+        )
+        raise typer.Exit(1) from None
+
+
+@test_app.command("submit")
+def submit(run_id: RunId) -> None:
+    """Read a final acceptance report as JSON on stdin."""
+    try:
+        payload = sys.stdin.buffer.read(LIMIT + 1)
+        if len(payload) > LIMIT:
+            raise ValueError
+        report = TypeAdapter[JsonValue](JsonValue).validate_json(payload)
+        _send(run_id, Submit(report=report))
+    except (ValueError, OSError):
+        typer.echo("Invalid JSON report on stdin.", err=True)
+        raise typer.Exit(1) from None
+
+
+@test_app.command("schema")
+def schema() -> None:
+    """Show the JSON schema accepted by submit."""
+    typer.echo(json.dumps(Submission.model_json_schema(), ensure_ascii=False))

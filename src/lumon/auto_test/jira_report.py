@@ -105,6 +105,13 @@ def previews(run: TestRun) -> tuple[Artifact, ...]:
     case = next((r for r in run.primary_results if r.case_id == case_id), None)
     if not case or not case.artifacts:
         return ()
+    if case.artifacts[-1].sha256:
+        # Independently attached screenshots and clips have distinct generated names.
+        return tuple(
+            next(file for file in reversed(case.artifacts) if file.kind == kind)
+            for kind in ("screenshot", "video")
+            if any(file.kind == kind for file in case.artifacts)
+        )
     last = case.artifacts[-1]
     return tuple(
         a
@@ -122,11 +129,11 @@ def _verdict(run: TestRun, labels: _Labels) -> str:
         return labels.verdicts[1]
     if run.needs_block_transition:
         return labels.verdicts[0]
-    if run.plan and run.plan.manual_only:
+    if run.report and run.report.manual_only:
         return labels.no_automation
     if not run.acceptance_passed:
         return labels.verdicts[2]
-    return labels.automatic_pass if run.plan and run.plan.manual_checks else labels.verdicts[3]
+    return labels.automatic_pass if run.report and run.report.manual_checks else labels.verdicts[3]
 
 
 def _short(text: str, limit: int) -> str:
@@ -160,13 +167,13 @@ def _case_line(case: Case, result: CaseResult, labels: _Labels, limit: int) -> s
 
 
 def _sections(run: TestRun, labels: _Labels) -> list[Section]:
-    plan = run.plan
-    if not plan:
+    acceptance = run.report
+    if not acceptance:
         return []
     groups: dict[str, list[str]] = {}
     # Leave space for the summary, questions, manual checks and evidence in a single comment.
     limit = min(180, 4200 // max(1, len(run.primary_results)))
-    for case, outcome in zip(plan.cases, run.results, strict=False):
+    for case, outcome in zip(acceptance.cases, run.results, strict=False):
         if outcome.superseded_by:
             continue
         key = "mock" if outcome.simulated else outcome.status
@@ -183,16 +190,16 @@ def _sections(run: TestRun, labels: _Labels) -> list[Section]:
     if "mock" in groups:
         note = _plain(run.summary.mock) if run.summary and run.summary.mock else ""
         sections.append(Section(labels.simulated, tuple(groups["mock"]), note))
-    gaps = [_short(gap, 220) for gap in dict.fromkeys(plan.gaps) if gap.strip()]
+    gaps = [_short(gap, 220) for gap in dict.fromkeys(acceptance.gaps) if gap.strip()]
     if gaps:
         if len(gaps) > 5:
             gaps[5:] = [f"+{len(gaps) - 5} · {labels.more}"]
         sections.append(Section(labels.gaps, tuple(gaps)))
-    if plan.manual_checks:
-        size = min(300, 2300 // len(plan.manual_checks))
+    if acceptance.manual_checks:
+        size = min(300, 2300 // len(acceptance.manual_checks))
         items = tuple(
             _short(item.action, size) + " → " + _short(item.expected, size)
-            for item in plan.manual_checks
+            for item in acceptance.manual_checks
         )
         sections.append(Section(labels.manual, items, labels.manual_note))
     return sections
@@ -257,15 +264,13 @@ def _questions(run: TestRun, labels: _Labels) -> list[tuple[str, str]]:
     if not run.inquiry:
         return []
     title = "Waiting for your reply"
-    help_text = (
-        "Reply in this thread. Auto Test will rerun on the next poll if all questions are answered."
-    )
+    help_text = "Reply here with one answer per line (Q1: answer). Answer all questions to rerun."
     if labels is _HANT:
         title = "等待回答"
-        help_text = "請直接回覆此留言。Auto Test 會在下次排程檢查回答，資訊齊全後自動重測。"
+        help_text = "請回覆此留言，每行一題（Q1：答案）。答完後自動重測。"
     elif labels is _HANS:
         title = "等待回答"
-        help_text = "请直接回复此留言。Auto Test 会在下次调度检查回答，信息齐全后自动重测。"
+        help_text = "请回复此留言，每行一题（Q1：答案）。答完后自动重测。"
     return [
         (title, help_text),
         *((f"Q{i}", _plain(q)) for i, q in enumerate(run.inquiry.questions, 1)),
@@ -318,9 +323,9 @@ def report(run: TestRun, marker: str) -> Report:
 
 
 def _preview_title(run: TestRun) -> str:
-    if not run.plan or not run.summary or not run.summary.preview_case:
+    if not run.report or not run.summary or not run.summary.preview_case:
         return ""
-    for case, outcome in zip(run.plan.cases, run.results, strict=False):
+    for case, outcome in zip(run.report.cases, run.results, strict=False):
         if outcome.case_id == run.summary.preview_case and not outcome.superseded_by:
             return _plain(case.title)[:160]
     return ""

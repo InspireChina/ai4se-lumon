@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import re
 import shutil
@@ -96,7 +97,9 @@ async def _encode_webm(video: Artifact, evidence: Path) -> Artifact | None:
     except (OSError, PreflightError):
         # A preview is optional. A failed conversion must never invalidate a test.
         return None
-    return video.model_copy(update={"filename": destination.name, "size": size})
+    with destination.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    return video.model_copy(update={"filename": destination.name, "size": size, "sha256": digest})
 
 
 class PreviewError(PreflightError):

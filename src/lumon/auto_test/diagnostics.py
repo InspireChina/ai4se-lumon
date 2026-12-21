@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import mmap
 import os
 import re
 import stat
+from base64 import b64encode
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -78,8 +80,20 @@ class TestRedactor:
             if value
             for ascii_only in (True, False)
         )
+        restricted.update(b64encode(value.encode()).decode() for value in self.qa_values if value)
         patterns = [re.escape(value) for value in sorted(restricted, key=len, reverse=True)]
         self._restricted = re.compile("|".join(patterns)) if patterns else None
+
+    def contains_secret(self, path: Path) -> bool:
+        with (
+            path.open("rb") as stream,
+            mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as media,
+        ):
+            return any(
+                media.find(raw) >= 0 or media.find(b64encode(raw)) >= 0
+                for secret in self.passwords
+                if (raw := secret.encode())
+            )
 
     def __call__(self, text: str) -> str:
         text = _TERMINAL_CONTROL.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
@@ -109,12 +123,6 @@ class TestRedactor:
             if isinstance(account, SavedLoginProfile)
         )
         usernames = tuple(account.username for account in accounts) if include_usernames else ()
-        password_variables = {
-            account.password_variable
-            for profile in settings.platforms or ()
-            for env in profile.environments
-            for account in env.accounts
-        }
         downloads = tuple(
             env.fetch_url.get_secret_value()
             for p in settings.platforms or ()
@@ -123,9 +131,9 @@ class TestRedactor:
         )
         passwords = (
             *downloads,
+            *qa_values,
             *(unquote(token) for url in downloads if (token := urlsplit(url).password)),
             *(account.password.get_secret_value() for account in accounts if account.password),
-            *(environment[name] for name in password_variables if environment.get(name)),
         )
         commands = tuple(
             command
@@ -134,18 +142,11 @@ class TestRedactor:
             for command in (env.startup_command, env.build_command)
             if command
         )
-        return cls(qa_values=(*qa_values, *usernames), passwords=passwords, commands=commands)
+        return cls(qa_values=usernames, passwords=passwords, commands=commands)
 
 
 def redact_diagnostic(text: str, redact: Redact) -> str:
     return _URL_QUERY.sub(r"\1?[REDACTED]", redact(text))
-
-
-def diagnostic_detail(label: str, error: BaseException, redact: Redact) -> str:
-    detail = redact_diagnostic(str(error), redact).strip()
-    if not detail:
-        detail = "Time limit reached." if isinstance(error, TimeoutError) else type(error).__name__
-    return f"{label}: {detail}"[:3000]
 
 
 class RunLog:

@@ -130,10 +130,11 @@ Optional checks do not block initialization. In JSON, `ok` (doctor) and
 | GitHub picker | GitHub CLI with an active login |
 | Auto Delivery, Auto Test and Auto Scan Jira bug creation | TWG sign-in and a Jira site and project in Settings → General |
 | Auto Scan PDF | An executable Chrome, Chromium or compatible browser |
-| Web Auto Test | Playwright Chromium for the installed Lumon Python environment |
+| Auto Delivery email preview | Playwright Chromium |
+| Web Auto Test | Codex CLI with Computer Use or a browser automation tool |
 
 Follow the commands in Environment checks and select **Check again**. Browser
-checks locate executables. The Auto Test preflight also checks browser startup.
+checks locate executables. Auto Test checks the Agent login and registered repositories.
 Use **Preview JQL** in Auto Delivery or Auto Test to query the saved Workspace
 project with the current draft. It shows up to five keys and redacted summaries.
 Preview does not save settings, filter out previously claimed issues or start a run.

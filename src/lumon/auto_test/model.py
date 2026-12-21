@@ -1,35 +1,31 @@
-"""Validated test plans, observed results, and durable run receipts."""
+"""Acceptance reports, observed results, and durable run receipts."""
 
 from __future__ import annotations
 
-from collections.abc import Collection
 from datetime import UTC, datetime
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
-from pydantic.json_schema import SkipJsonSchema
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
-from lumon.auto_test.config import Identifier, Platform, ProfileName
-from lumon.auto_test.prompts import render_prompt
+from lumon.auto_test.config import Platform, ProfileName
 
 ISSUE_PATTERN = r"^[A-Z][A-Z0-9_]*-[1-9][0-9]*$"
 CaseStatus = Literal["passed", "failed", "review", "blocked", "not_run"]
 VisualStatus = Literal["passed", "failed", "review"]
 RunStatus = Literal["running", "completed", "blocked", "stopped", "interrupted"]
 Text = Annotated[str, Field(min_length=1, max_length=1200)]
-LoginAccountRef = Annotated[str, Field(pattern=r"^QA-[1-9][0-9]?-[1-9][0-9]?-[1-9][0-9]?$")]
 PlatformTarget = tuple[Platform, str | None]
 
 
 class Record(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
 
 class AcceptanceCriterion(Record):
     id: Annotated[str, Field(pattern=r"^AC-[1-9][0-9]*$")]
     quote: Text
-    gap: str | None
+    gap: str | None = None
 
 
 class Step(Record):
@@ -38,78 +34,16 @@ class Step(Record):
     target: ProfileName | None = None
 
 
-class LookupData(Record):
-    __doc__ = render_prompt("schema.lookup")
-
-    kind: Literal["lookup"]
-    server: Identifier | None
-    capability_id: Identifier | None = None
-
-
-class ProvisionData(Record):
-    __doc__ = render_prompt("schema.provision")
-
-    kind: Literal["provision"]
-    capability_id: Identifier
-
-
-class FixtureData(Record):
-    kind: Literal["fixture"]
-    name: Identifier
-
-
-class MockData(Record):
-    __doc__ = render_prompt("schema.simulation")
-
-    kind: Literal["mock"]
-    reference: Identifier
-    method: Text
-
-
-DataOption = LookupData | ProvisionData | FixtureData | MockData
-
-
-class DataPreparation(Record):
-    __doc__ = render_prompt("schema.preparation")
-
-    requirement: Text = Field(description=render_prompt("schema.requirement"))
-    options: tuple[DataOption, ...] = Field(max_length=6)
-    fallback_reason: Text | None = Field(
-        default=None, description=render_prompt("schema.fallback_reason")
-    )
-
-
 class Case(Record):
     title: Text
     ac_refs: tuple[str, ...] = Field(min_length=1, max_length=12)
     primary_platform: Platform
     path: Literal["Happy", "Alternative", "Sad", "Sad(Edge)"]
-    preconditions: Text
+    preconditions: Text = "—"
     test_data: str = Field(default="", max_length=1200)
-    preparation: DataPreparation | None = None
-    web_login_account: LoginAccountRef | Literal["unavailable"] | None = None
-    android_login_account: LoginAccountRef | Literal["unavailable"] | None = None
-    ios_preserve_data: bool = Field(
-        default=False,
-        description=render_prompt("schema.preserve_data"),
-    )
-    ios_login_account: LoginAccountRef | Literal["unavailable"] | None = None
     steps: tuple[Step, ...] = Field(min_length=1, max_length=12)
     expected: Text
-    backend_repositories: tuple[str, ...] = Field(
-        max_length=12,
-        description=render_prompt("schema.backend"),
-    )
-    reference_repositories: tuple[str, ...] = Field(default=(), max_length=12)
-    capability_checks: tuple[Text, ...] = Field(
-        default=(),
-        max_length=8,
-        description=render_prompt("schema.checks"),
-    )
-
-    @property
-    def requires_backend(self) -> bool:
-        return bool(self.backend_repositories or self.capability_checks)
+    capability_checks: tuple[Text, ...] = Field(default=(), max_length=8)
 
     @property
     def platforms(self) -> tuple[Platform, ...]:
@@ -117,58 +51,6 @@ class Case(Record):
 
     def targets(self) -> tuple[PlatformTarget, ...]:
         return tuple(dict.fromkeys((item.platform, item.target) for item in self.steps))
-
-
-def case_schema(
-    output: type[Record],
-    platforms: Collection[Platform],
-) -> dict[str, object]:
-    """Limit model choices without changing stored plans or legacy validation."""
-    schema = output.model_json_schema()
-    if not platforms:
-        return schema
-    definitions = schema["$defs"]
-    case = definitions.get("Case", {}).get("properties", {})
-    # Only the enabled build choices and their corresponding account fields can be selected.
-    for platform, choices in (
-        ("web", ("WebChoice",)),
-        ("ios", ("IosChoice", "IosEnvironmentChoice")),
-        ("android", ("MobileEnvironmentChoice",)),
-    ):
-        if platform in platforms:
-            continue
-        schema["properties"].pop(platform, None)
-        schema["properties"].pop(f"{platform}_targets", None)
-        case.pop(f"{platform}_login_account", None)
-        if platform == "ios":
-            case.pop("ios_preserve_data", None)
-        for choice in choices:
-            definitions.pop(choice, None)
-    if case:
-        case["primary_platform"]["enum"] = sorted(platforms)
-        definitions["Step"]["properties"]["platform"]["enum"] = sorted(platforms)
-    else:
-        # Prerequisite recovery proposes alternatives without rerunning fixture scripts.
-        definitions.pop("FixtureData")
-    preparation = definitions.get("DataPreparation", schema)
-    options = preparation["properties"]["options"]["items"]
-    options["anyOf"] = [
-        choice for choice in options["anyOf"] if choice["$ref"].split("/")[-1] in definitions
-    ]
-    return schema
-
-
-class ClarificationQuestion(Record):
-    criterion: Text
-    question: Text
-
-
-class ClarificationAnswer(Record):
-    number: int = Field(ge=1, le=5)
-    quote: Text
-
-
-MAX_REPLY_RUNS = 3
 
 
 class JiraInquiry(Record):
@@ -187,25 +69,17 @@ MAX_CASES = 80
 
 
 class ManualCheck(Record):
-    __doc__ = render_prompt("schema.manual")
-
     ac_refs: tuple[str, ...] = Field(min_length=1, max_length=100)
     action: Annotated[str, Field(min_length=1, max_length=300)]
     expected: Annotated[str, Field(min_length=1, max_length=300)]
 
 
-class CasePlan(Record):
+class AcceptanceReport(Record):
     criteria: tuple[AcceptanceCriterion, ...] = Field(max_length=100)
     cases: tuple[Case, ...] = Field(max_length=MAX_CASES)
     gaps: tuple[Text, ...] = Field(max_length=180)
-    manual_checks: tuple[ManualCheck, ...] = Field(
-        default=(),
-        max_length=20,
-        description=render_prompt("schema.manual_checks"),
-    )
-    # Load older receipts without asking the planner for these fields.
-    questions: SkipJsonSchema[tuple[ClarificationQuestion, ...]] = Field(default=(), max_length=5)
-    answers: SkipJsonSchema[tuple[ClarificationAnswer, ...]] = Field(default=(), max_length=5)
+    manual_checks: tuple[ManualCheck, ...] = Field(default=(), max_length=20)
+    legacy_questions: bool = False
 
     @property
     def manual_only(self) -> bool:
@@ -239,6 +113,9 @@ class Artifact(Record):
     platform: Platform | None = None
     attempt: int | None = None
     target: str | None = None
+    ac_refs: tuple[str, ...] = ()
+    simulated: bool | None = None
+    sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
 
 
 class Observation(Record):
@@ -253,17 +130,6 @@ class Observation(Record):
     target: str | None = None
     status: VisualStatus | None = None
     startup_stalled: bool = Field(default=False, exclude=True)
-
-
-class CapabilityCheckOutcome(Record):
-    number: int = Field(ge=1, le=8)
-    server: Identifier | None
-    status: Literal["matched", "mismatch", "unverified"]
-    actual: Annotated[str, Field(min_length=1, max_length=500)]
-
-
-def platform_label(platform: str | None, target: str | None) -> str:
-    return f"{platform} [{target}]" if platform and target else (platform or "")
 
 
 class CaseResult(Record):
@@ -299,23 +165,6 @@ class StorySummary(Record):
     preview_case: Annotated[str, Field(pattern=r"^TC-[0-9]{3}$")] | None = None
 
 
-def _legacy_case(case: JsonValue) -> JsonValue:
-    if not isinstance(case, dict):
-        return case
-    fields = {k: v for k, v in case.items() if k not in {"read_only", "checks"}}
-    prep = fields.get("preparation")
-    if isinstance(prep, dict) and isinstance(options := prep.get("options"), list):
-        fields["preparation"] = {
-            **prep,
-            "options": [
-                option
-                for option in options
-                if not isinstance(option, dict) or option.get("kind") != "portal"
-            ],
-        }
-    return fields
-
-
 class TestRun(Record):
     run_id: UUID
     workspace_id: UUID
@@ -326,13 +175,13 @@ class TestRun(Record):
     started_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     finished_at: datetime | None = None
     status: RunStatus = "running"
-    phase: str = "planning"
+    phase: str = "preflight"
     pilot: bool = False
     clarification_run_id: UUID | None = None
     inquiry: JiraInquiry | None = None
     answered_run_id: UUID | None = None
-    answers: tuple[JiraAnswer, ...] = Field(default=(), max_length=3 * MAX_REPLY_RUNS)
-    reply_round: int = Field(default=0, ge=0, le=MAX_REPLY_RUNS)
+    answers: tuple[JiraAnswer, ...] = ()
+    reply_round: int = Field(default=0, ge=0)
     detail: str = ""
     current_case_id: str | None = None
     current_step: int | None = None
@@ -342,19 +191,38 @@ class TestRun(Record):
     evidence_expired: bool = Field(default=False, exclude=True)
     revisions: tuple[Revision, ...] = ()
     builds: dict[str, str] = Field(default_factory=dict)
-    plan: CasePlan | None = None
+    report: AcceptanceReport | None = None
+    pending_evidence: tuple[Artifact, ...] = ()
     results: tuple[CaseResult, ...] = ()
     workbook: Artifact | None = None
     summary: StorySummary | None = None
     jira: JiraReceipt = JiraReceipt()
 
-    @field_validator("plan", mode="before")
+    @model_validator(mode="before")
     @classmethod
-    def _load_legacy_plan(cls, plan: JsonValue | CasePlan) -> object:
-        # Discard obsolete case fields in saved JSON. New plans remain strict.
-        if not isinstance(plan, dict) or not isinstance(cases := plan.get("cases"), list):
-            return plan
-        return {**plan, "cases": [_legacy_case(case) for case in cases]}
+    def _read_old_receipt(cls, fields: object) -> object:
+        if not isinstance(fields, dict):
+            return fields
+        if "plan" not in fields:
+            return cast(dict[str, object], fields)
+        receipt = dict(cast(dict[str, JsonValue], fields))
+        legacy = receipt.pop("plan")
+        if isinstance(legacy, dict):
+            cases = legacy.get("cases")
+            receipt["report"] = {
+                "criteria": legacy.get("criteria", []),
+                "cases": [
+                    {k: v for k, v in case.items() if k in Case.model_fields}
+                    for case in cases
+                    if isinstance(case, dict)
+                ]
+                if isinstance(cases, list)
+                else [],
+                "gaps": legacy.get("gaps", []),
+                "manual_checks": legacy.get("manual_checks", []),
+                "legacy_questions": bool(legacy.get("questions")),
+            }
+        return receipt
 
     @property
     def primary_results(self) -> tuple[CaseResult, ...]:
@@ -371,7 +239,6 @@ class TestRun(Record):
             and self.jira.comment_id
             and self.jira.comment_revision
             and not self.jira.uncertain_writes
-            and self.reply_round < MAX_REPLY_RUNS
         )
 
     @property
@@ -395,13 +262,18 @@ class TestRun(Record):
 
     @property
     def acceptance_passed(self) -> bool:
-        plan = self.plan
-        if self.status != "completed" or not plan or not plan.criteria or not plan.cases:
+        report = self.report
+        if self.status != "completed" or not report or not report.criteria or not report.cases:
             return False
-        if self.inquiry or plan.gaps or plan.questions or len(plan.cases) != len(self.results):
+        if (
+            self.inquiry
+            or report.gaps
+            or report.legacy_questions
+            or len(report.cases) != len(self.results)
+        ):
             return False
         covered: set[str] = set()
-        for number, (case, outcome) in enumerate(zip(plan.cases, self.results, strict=True), 1):
+        for number, (case, outcome) in enumerate(zip(report.cases, self.results, strict=True), 1):
             if outcome.case_id != f"TC-{number:03d}" or outcome.question:
                 return False
             if outcome.superseded_by:
@@ -409,19 +281,23 @@ class TestRun(Record):
             if outcome.status != "passed" or outcome.simulated is not False:
                 return False
             covered.update(case.ac_refs)
-        criteria = plan.automatic_criteria
+        criteria = report.automatic_criteria
         return bool(criteria) and all(not ac.gap and ac.id in covered for ac in criteria)
 
     @property
     def awaiting_legacy_clarification(self) -> bool:
-        if self.plan is None:
+        if self.report is None:
             return self.clarification_run_id is not None
-        return bool(self.plan.questions)
+        return bool(self.report.legacy_questions)
 
     @property
     def artifacts(self) -> tuple[Artifact, ...]:
         workbook = (self.workbook,) if self.workbook else ()
-        return (*workbook, *(file for case in self.results for file in case.artifacts))
+        return (
+            *workbook,
+            *self.pending_evidence,
+            *(file for case in self.results for file in case.artifacts),
+        )
 
 
 class PollResult(Record):

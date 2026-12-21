@@ -229,7 +229,7 @@ it("distinguishes data setup, queued and unexecuted cases and keeps the original
     await render(live);
     const current = mount.querySelector<HTMLButtonElement>("#auto-test-current-case")!;
     expect(current.textContent).toContain("Expired survey");
-    expect(mount.querySelector(".auto-test-now")?.textContent).toContain("準備測試資料");
+    expect(mount.querySelector(".auto-test-now")?.textContent).toContain("準備測試環境");
     expect(mount.querySelector(".auto-test-cases")?.textContent).toContain("異常流程");
     expect(mount.querySelector(".auto-test-outcomes")?.textContent).toContain("準備中1等待執行1");
     expect(mount.querySelector(".auto-test-outcomes")?.textContent).not.toContain("未執行");
@@ -348,7 +348,7 @@ it("opens the running issue and switches between its saved attempts", async () =
     await act(async () => root.render(<I18nProvider><AutoTestPage workspaceId="ws" onSettings={vi.fn()} onError={vi.fn()} /></I18nProvider>));
     const runningCard = mount.querySelector(".auto-test-progress")!;
     expect(runningCard.querySelector('[aria-current="step"]')?.textContent).toBe("Claiming Jira card");
-    expect(runningCard.querySelector(".auto-test-stages")?.textContent).toContain("Preparing data");
+    expect(runningCard.querySelector(".auto-test-stages")?.textContent).toContain("Preparing context");
     expect(mount.querySelectorAll(".auto-test-history tbody tr")).toHaveLength(2);
     expect(mount.querySelector(".auto-test-history tbody td")?.textContent).toBe("Running");
     expect(mount.querySelector('.auto-test-runs input:not([type="search"])')).toBeNull();
@@ -425,7 +425,7 @@ it("keeps the workflow in place when a run finishes and opens the latest report"
   const run: AutoTestRun = {
     run_id: "latest", issue_key: "QA-2", issue_title: "Submit survey", jira_site: "qa.atlassian.net",
     started_at: "2026-01-01T00:00:00Z", finished_at: null, status: "running", phase: "testing",
-    detail: "", attempt_count: 1, stopping: false, publishable: false,
+    detail: "Checking draft visibility", attempt_count: 1, stopping: false, publishable: false,
     counts: { not_run: 1 }, artifacts: [], jira: { status: "pending", detail: "", comment_id: null },
   };
   const done: AutoTestRun = {
@@ -448,9 +448,10 @@ it("keeps the workflow in place when a run finishes and opens the latest report"
     await act(async () => root.render(<I18nProvider><AutoTestPage workspaceId="ws" onSettings={vi.fn()} onError={vi.fn()} /></I18nProvider>));
     const flow = mount.querySelector(".auto-test-progress")!;
     expect(flow.querySelector('[aria-current="step"]')?.textContent).toBe("Testing");
+    expect(flow.textContent).toContain("Checking draft visibility");
     await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
     expect(mount.querySelector(".auto-test-progress")).toBe(flow);
-    expect(flow.querySelectorAll(".is-complete")).toHaveLength(6);
+    expect(flow.querySelectorAll(".is-complete")).toHaveLength(4);
     expect(flow.querySelector('[aria-current="step"]')).toBeNull();
     expect(flow.querySelector(".panel-heading button")).toBeNull();
     expect(flow.querySelector(".status-pill")?.textContent).toBe("Completed");
@@ -491,8 +492,8 @@ it("shows only Settings and the missing setup step when the query is empty", asy
   vi.spyOn(dashboardApi, "autoTestHistory").mockResolvedValue({ runs: [], active_run: null, attempts: [], poll: null, starting: false });
   const check = vi.spyOn(dashboardApi, "autoTestPreflight").mockResolvedValue({
     ready: false, checks: [
-      { name: "Playwright Chromium", status: "ready", detail: "Local Chromium started." },
-      { name: "iOS", status: "blocked", detail: "Set up Codex Computer Use on the Auto Test worker." },
+      { name: "Codex CLI", status: "ready", detail: "Codex CLI is signed in." },
+      { name: "Repositories", status: "blocked", detail: "Select registered Workspace repositories." },
     ],
     qa_variables: { LUMON_QA_USER: true, LUMON_QA_PASSWORD: false },
   });
@@ -502,7 +503,7 @@ it("shows only Settings and the missing setup step when the query is empty", asy
   const button = (label: string) => Array.from(mount.querySelectorAll("button")).find(item => item.textContent === label)!;
   try {
     await act(async () => root.render(<I18nProvider><AutoTestPage workspaceId="ws" onSettings={vi.fn()} onError={vi.fn()} /></I18nProvider>));
-    expect(mount.querySelectorAll(".auto-test-stages li.is-pending")).toHaveLength(6);
+    expect(mount.querySelectorAll(".auto-test-stages li.is-pending")).toHaveLength(4);
     expect(mount.querySelector(".auto-test-progress button")).toBeNull();
     expect(mount.querySelector(".auto-test-schedule")).toBeNull();
     expect(button("Run now")).toBeUndefined();

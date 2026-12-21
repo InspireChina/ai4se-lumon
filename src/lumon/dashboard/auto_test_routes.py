@@ -46,7 +46,6 @@ from lumon.auto_test.model import (
     Step,
     TestRun,
 )
-from lumon.auto_test.planning import redact_plan
 from lumon.auto_test.platforms import platform_profiles
 from lumon.auto_test.scheduler import AutoTestScheduler
 from lumon.auto_test.service import AutoTestService
@@ -405,11 +404,11 @@ def add_auto_test_routes(
         if run.workspace_id != workspace_id:
             raise PreflightError("This Auto Test run belongs to a different Workspace.")
         # Legacy receipts can contain unbound inputs. Do not rewrite archived evidence.
-        plan = redact_plan(run.plan, report_text) if run.plan else None
+        report = run.report
         cases: list[RunCaseDetail] = []
-        if plan is not None:
+        if report is not None:
             results = {result.case_id: result for result in run.results}
-            for index, case in enumerate(plan.cases, 1):
+            for index, case in enumerate(report.cases, 1):
                 case_id = f"TC-{index:03d}"
                 result = results.get(
                     case_id, CaseResult(case_id=case_id, status="not_run", detail="")
@@ -423,17 +422,20 @@ def add_auto_test_routes(
                 cases.append(
                     RunCaseDetail(
                         case_id=case_id,
-                        title=case.title,
+                        title=report_text(case.title),
                         path=case.path,
                         primary_platform=case.primary_platform,
                         platforms=case.platforms,
                         targets=case.targets(),
                         ac_refs=case.ac_refs,
-                        preconditions=case.preconditions,
-                        test_data=case.test_data,
-                        steps=case.steps,
-                        expected=case.expected,
-                        capability_checks=case.capability_checks,
+                        preconditions=report_text(case.preconditions),
+                        test_data=report_text(case.test_data),
+                        steps=tuple(
+                            step.model_copy(update={"action": report_text(step.action)})
+                            for step in case.steps
+                        ),
+                        expected=report_text(case.expected),
+                        capability_checks=tuple(map(report_text, case.capability_checks)),
                         status=result.status,
                         superseded_by=result.superseded_by,
                         simulated=simulated,
@@ -466,8 +468,18 @@ def add_auto_test_routes(
             pilot=run.pilot,
             revisions=run.revisions,
             builds=run.builds,
-            gaps=plan.gaps if plan else (),
-            criteria=plan.automatic_criteria if plan else (),
+            gaps=tuple(map(report_text, report.gaps)) if report else (),
+            criteria=tuple(
+                ac.model_copy(
+                    update={
+                        "quote": report_text(ac.quote),
+                        "gap": report_text(ac.gap) if ac.gap else None,
+                    }
+                )
+                for ac in report.automatic_criteria
+            )
+            if report
+            else (),
             cases=tuple(cases),
             blocked_origins=run.blocked_origins,
         )
@@ -506,7 +518,7 @@ def add_auto_test_routes(
             sys.executable,
             "-m",
             "lumon",
-            "test",
+            "auto-test",
             "poll",
             "--workspace-id",
             str(workspace_id),

@@ -35,7 +35,6 @@ DEFAULT_QA_STATUS = "IN QA"
 DEFAULT_BLOCKED_STATUS = "Block"
 DEFAULT_DONE_STATUS = "Done"
 AUTO_TEST_TIMEOUT_SECONDS = 12 * 60 * 60
-BUILD_TIMEOUT_SECONDS = 2 * 60 * 60
 PLATFORM_CREDENTIALS_STORAGE = object()
 
 
@@ -46,7 +45,7 @@ class SettingsModel(BaseModel):
 
 
 class TargetSetup(SettingsModel):
-    """A configured setup instruction. Login values stay on the worker."""
+    """A configured setup instruction. Login values are supplied separately to the test Agent."""
 
     action: Literal["click", "fill", "wait"]
     selector: str = Field(min_length=1, max_length=500)

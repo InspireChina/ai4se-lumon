@@ -19,7 +19,7 @@ class AutoTestScheduler:
             return
         install_job(
             self.plist(workspace_id),
-            command="test",
+            command="auto-test",
             workspace=workspace,
             workspace_id=workspace_id,
             state_root=self.state_root,

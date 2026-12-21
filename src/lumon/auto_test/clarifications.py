@@ -1,32 +1,15 @@
 """Check Jira replies before acquiring another Auto Test run."""
 
 import json
-from collections.abc import Awaitable, Callable
+import re
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import Literal
 
-from pydantic import Field, ValidationError
-
-from lumon.auto_test.codex_runner import CodexTestRunner
 from lumon.auto_test.config import AutoTestSettings, jira_status_matches
 from lumon.auto_test.diagnostics import TestRedactor, redact_diagnostic
 from lumon.auto_test.jira import JiraIssue, TestJira, allow_status_retest, question_replies
-from lumon.auto_test.model import JiraAnswer, Record, TestRun, Text
-from lumon.auto_test.prompts import render_context, render_prompt
+from lumon.auto_test.model import JiraAnswer, TestRun
 from lumon.auto_test.store import RunStore
-from lumon.errors import PreflightError
-
-
-class AnswerQuote(Record):
-    number: int = Field(ge=1, le=3)
-    comment_id: str
-    quote: Text
-
-
-class Assessment(Record):
-    decision: Literal["ready", "partial", "ignore"]
-    answers: tuple[AnswerQuote, ...] = Field(max_length=3)
 
 
 @dataclass(frozen=True)
@@ -36,49 +19,21 @@ class Answered:
     issue: JiraIssue
 
 
-Reviewer = Callable[[TestRun, dict[str, str]], Awaitable[Assessment]]
-
-
-async def assess(codex: CodexTestRunner, run: TestRun, replies: dict[str, str]) -> Assessment:
-    assert run.inquiry
-    prompt = render_context(
-        "story.reply_context",
-        issue=run.issue_title,
-        questions=run.inquiry.questions,
-        replies_oldest_first=replies,
-    )
-    await codex.require_ready()
-    async with codex.session() as session:
-        response = await session.turn(
-            prompt,
-            None,
-            Assessment.model_json_schema(),
-            instructions=render_prompt("story.assess_reply"),
-            timeout=60,
-        )
-    try:
-        return Assessment.model_validate_json(response)
-    except ValidationError as exc:
-        raise PreflightError("Could not verify the Jira answers.") from exc
-
-
-def _verified(
-    assessment: Assessment, questions: tuple[str, ...], replies: dict[str, str]
-) -> dict[int, JiraAnswer]:
+def _answers(questions: tuple[str, ...], replies: dict[str, str]) -> dict[int, JiraAnswer]:
+    # Only explicitly numbered replies trigger a claim. The Agent evaluates their substance.
     answers: dict[int, JiraAnswer] = {}
-    for item in assessment.answers:
-        quote = item.quote.strip()
-        if (
-            not quote
-            or item.number > len(questions)
-            or item.number in answers
-            or quote not in replies.get(item.comment_id, "")
-            or "[REDACTED]" in quote
-        ):
-            raise PreflightError("The Jira answer was not supported by the replies.")
-        answers[item.number] = JiraAnswer(
-            question=questions[item.number - 1], quote=quote, comment_id=item.comment_id
-        )
+    for identifier, body in replies.items():
+        for match in re.finditer(r"(?im)^[ \t]*Q([1-3])[ \t]*[:：][ \t]*(.*)$", body):
+            number = int(match[1])
+            quote = match[2].strip()
+            if number > len(questions):
+                continue
+            if not quote or len(quote) > 1200 or "[REDACTED]" in quote:
+                answers.pop(number, None)
+                continue
+            answers[number] = JiraAnswer(
+                question=questions[number - 1], quote=quote, comment_id=identifier
+            )
     return answers
 
 
@@ -106,7 +61,6 @@ async def check_answers(
     settings: AutoTestSettings,
     run: TestRun,
     redact: TestRedactor,
-    review: Reviewer,
 ) -> Answered | None:
     inquiry = run.inquiry
     if not inquiry or not run.waiting_for_reply:
@@ -117,12 +71,9 @@ async def check_answers(
         return None
     if not await _eligible(gateway, run, settings):
         return None
-    assessment = await review(run, replies)
-    answers = _verified(assessment, inquiry.questions, replies)
+    answers = _answers(inquiry.questions, replies)
     issue = None
-    if assessment.decision == "ready":
-        if len(answers) != len(inquiry.questions):
-            raise PreflightError("The Jira review omitted required answers.")
+    if len(answers) == len(inquiry.questions):
         issue = await gateway.issue(
             run.issue_key, answers=(*run.answers, *(answers[i] for i in sorted(answers)))
         )
@@ -135,7 +86,7 @@ async def check_answers(
     if issue is not None:
         return Answered(run, status, issue)
     missing = [f"Q{i}" for i in range(1, len(inquiry.questions) + 1) if i not in answers]
-    remind = assessment.decision == "partial" and bool(missing) and not inquiry.reminder_sent
+    remind = bool(answers) and bool(missing) and not inquiry.reminder_sent
     # Reserve the single reminder before the write, even on a lost Jira response.
     updated = inquiry.model_copy(
         update={

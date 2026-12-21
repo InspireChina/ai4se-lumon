@@ -223,7 +223,11 @@ def agent_codex_environment(codex_home: Path) -> dict[str, str]:
 
 
 def create_agent_runner(
-    config: AgentConfig | None = None, *, codex_home: Path | None = None, ephemeral: bool = False
+    config: AgentConfig | None = None,
+    *,
+    codex_home: Path | None = None,
+    ephemeral: bool = False,
+    exclude_environment_prefixes: tuple[str, ...] = (),
 ) -> AgentRunner:
     """Create the configured runner without leaking provider details to Agent.
 
@@ -239,6 +243,13 @@ def create_agent_runner(
             config.agent_reasoning_effort if config is not None else DEFAULT_AGENT_REASONING_EFFORT
         )
         environment = agent_codex_environment(codex_home) if codex_home is not None else None
+        if exclude_environment_prefixes:
+            inherited = environment if environment is not None else os.environ
+            environment = {
+                key: item
+                for key, item in inherited.items()
+                if not key.startswith(exclude_environment_prefixes)
+            }
         return CodexAgentRunner(
             tool=CodexTool(
                 environment=environment,

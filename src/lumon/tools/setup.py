@@ -34,7 +34,7 @@ class DependencyCheck:
         return {
             "twg": "twg (Jira automation)",
             "chrome": "Chrome / Chromium (Auto Scan PDF)",
-            "playwright_chromium": "Playwright Chromium (Web Auto Test)",
+            "playwright_chromium": "Playwright Chromium (Auto Delivery email preview)",
         }.get(self.name, self.name)
 
 

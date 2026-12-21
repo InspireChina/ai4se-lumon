@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import tempfile
 from collections.abc import Generator
@@ -66,13 +67,26 @@ class RunStore:
         if run.evidence_expired:
             raise PreflightError("Local Auto Test evidence has expired.")
         artifact = next((item for item in run.artifacts if item.filename == filename), None)
-        directory = self.directory(run_id) / "evidence"
-        path = directory / filename
-        if artifact is None or path.resolve() != path or not path.is_file():
+        if artifact is None:
+            raise PreflightError("Auto Test evidence is unavailable.")
+        return artifact, self._verified_path(run_id, artifact)
+
+    def verify_evidence(self, run: TestRun) -> None:
+        for item in run.artifacts:
+            if item.sha256 and item not in run.pending_evidence:
+                self._verified_path(run.run_id, item)
+
+    def _verified_path(self, run_id: UUID, artifact: Artifact) -> Path:
+        path = self.directory(run_id) / "evidence" / artifact.filename
+        if path.resolve() != path or not path.is_file() or path.stat().st_nlink != 1:
             raise PreflightError("Auto Test evidence is unavailable.")
         if path.stat().st_size != artifact.size:
             raise PreflightError("Auto Test evidence size does not match its receipt.")
-        return artifact, path
+        if artifact.sha256:
+            with path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != artifact.sha256:
+                    raise PreflightError("Auto Test evidence changed after attachment.")
+        return path
 
     def save_poll(self, result: PollResult) -> PollResult:
         write_record(self.root / "poll.json", result)

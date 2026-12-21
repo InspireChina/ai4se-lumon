@@ -15,11 +15,9 @@ from uuid import uuid4
 import pytest
 
 from lumon.agents.agent.runner import agent_codex_environment
-from lumon.auto_test.codex_runner import CodexTestRunner
 from lumon.errors import AgentRuntimeError, PreflightError
 from lumon.skills.manager import CodexSkillManager, workspace_skill_config
 from lumon.skills.settings import WorkspaceSkillSettings
-from lumon.tools.codex import CodexTool
 from lumon.tools.codex_mcp import CodexMcpManager
 from lumon.tools.codex_rpc import CodexRpc, CodexRpcError
 from lumon.workspace.manifest import WorkspaceManifest
@@ -272,5 +270,5 @@ def test_runtime_uses_selected_profile_instead_of_desktop(
     assert asyncio.run(workspace_skill_config(tmp_path, "fake", None, state_root=state)) == (
         disabled,
     )
-    runner = CodexTestRunner(CodexTool(binary="/bin/echo", environment=environment))
-    assert asyncio.run(runner.available_mcp_servers(tmp_path)) == ("safe",)
+    manager = CodexMcpManager("/bin/echo", environment=environment)
+    assert tuple(asyncio.run(manager.configured_servers(tmp_path))) == ("safe",)

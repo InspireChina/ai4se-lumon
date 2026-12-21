@@ -16,6 +16,7 @@ from typing import cast
 from PIL import Image
 
 from lumon.auto_test.config import AutoTestSettings, jira_status_matches
+from lumon.auto_test.diagnostics import Redact, TestRedactor, redact_diagnostic
 from lumon.auto_test.jira_media import PreviewError, embed
 from lumon.auto_test.jira_reference import MAX_REFERENCE_BYTES, REFERENCE_SUFFIXES, read_reference
 from lumon.auto_test.jira_report import comment_body as comment_body
@@ -388,7 +389,8 @@ def _matching_id(items: list[dict[str, object]]) -> str | None:
 class JiraPublisher:
     """Publish evidence and reconcile prior Jira writes before retrying."""
 
-    def __init__(self, gateway: TestJira, store: RunStore) -> None:
+    def __init__(self, gateway: TestJira, store: RunStore, redact: Redact | None = None) -> None:
+        self.redact = redact or TestRedactor()
         self.gateway = gateway
         self.store = store
 
@@ -406,6 +408,8 @@ class JiraPublisher:
         errors: list[str] = []
         selected = previews(run)
         for artifact in run.artifacts:
+            if artifact in run.pending_evidence:
+                continue
             # Older local receipts may still include an Excel file.
             if artifact.kind == "workbook":
                 continue
@@ -440,7 +444,9 @@ class JiraPublisher:
             except JiraError as exc:
                 errors.append(str(exc))
         status = ("partial" if run.jira.comment_id else "failed") if errors else "published"
-        return self._save(run, status=status, detail="\n".join(errors)[:3000])
+        return self._save(
+            run, status=status, detail=redact_diagnostic("\n".join(errors), self.redact)[:3000]
+        )
 
     async def _finish(self, run: TestRun, *, qa_status: str, target: str) -> TestRun:
         latest = next(

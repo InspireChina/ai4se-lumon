@@ -194,7 +194,11 @@ class PromptRenderer:
 
 def render_automation_prompt(
     template_name: Literal[
-        "auto_scan.md", "auto_scan_jira.md", "auto_delivery.md", "auto_delivery_resume.md"
+        "auto_test.md",
+        "auto_scan.md",
+        "auto_scan_jira.md",
+        "auto_delivery.md",
+        "auto_delivery_resume.md",
     ],
     **variables: str,
 ) -> str:

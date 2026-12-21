@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import os
+import plistlib
 import re
 import shutil
 import stat
@@ -13,9 +14,11 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from typing import Literal
 from urllib.parse import urlencode, urlsplit
+from xml.parsers.expat import ExpatError
 
 from pydantic import BaseModel, Field, SecretStr, ValidationError
 
+from lumon.auto_test.process import command
 from lumon.errors import PreflightError
 from lumon.workspace.model import RepositoryRecord
 
@@ -281,3 +284,47 @@ async def fetch_build(
         raise PreflightError(
             "Cannot read mobile build. Check curl and the artifact format."
         ) from None
+
+
+def _apk_signer() -> str:
+    if binary := shutil.which("apksigner"):
+        return binary
+    home = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
+    sdk = Path(home) if home else Path.home() / "Library/Android/sdk"
+    tools = [
+        path
+        for path in (sdk / "build-tools").glob("*/apksigner")
+        if re.fullmatch(r"\d+(?:\.\d+)*", path.parent.name) and os.access(path, os.X_OK)
+    ]
+    if not tools:
+        raise PreflightError("Install Android SDK Build Tools with apksigner.")
+    return str(max(tools, key=lambda path: tuple(map(int, path.parent.name.split(".")))))
+
+
+async def verified_product(root: Path, platform: Mobile, bundle_id: str) -> Path:
+    suffix = ".apk" if platform == "android" else ".app"
+    products = list(root.rglob("*" + suffix))
+    if len(products) != 1 or products[0].resolve() != products[0]:
+        raise PreflightError("Expected one local APK or simulator app.")
+    product = products[0]
+    if platform == "android":
+        if not product.is_file():
+            raise PreflightError("Expected an APK file.")
+        await command((_apk_signer(), "verify", str(product)), label="Verify APK signature")
+    else:
+        try:
+            with (product / "Info.plist").open("rb") as stream:
+                info = _SimulatorInfo.model_validate(plistlib.load(stream))
+        except (OSError, ValueError, ExpatError):
+            raise PreflightError("Invalid simulator app metadata.") from None
+        if bundle_id and info.bundle != bundle_id:
+            raise PreflightError("Simulator bundle ID does not match the configured app.")
+        await command(
+            ("codesign", "--verify", "--deep", str(product)), label="Verify app signature"
+        )
+    return product
+
+
+class _SimulatorInfo(BaseModel):
+    platform: Literal["iphonesimulator"] = Field(alias="DTPlatformName")
+    bundle: str = Field(alias="CFBundleIdentifier", pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
