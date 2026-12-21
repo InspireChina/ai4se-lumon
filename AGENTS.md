@@ -20,7 +20,7 @@
 当用户明确要求“提交并推送”或等价表达时，按以下顺序执行：
 
 1. 根据变更类型升级 `src/lumon/version.py` 中的版本号；兼容性改动默认递增 patch 版本。
-2. 同步更新必要的版本断言、发布说明和测试，不修改无关文件。
+2. 同步更新必要的版本断言和测试，不修改无关文件。
 3. 运行前端 typecheck/test/build、Python pytest/ruff/pyright、静态资源检查和 `uv build`。
 4. 只暂存本次变更，检查 staged diff 中没有凭据、临时文件或意外生成物。
 5. 按 Conventional Commits 创建本地 commit。
@@ -35,6 +35,7 @@
 - Python 包版本唯一来源：`src/lumon/version.py`。
 - Release tag 必须使用 `vX.Y.Z`，并与包版本完全一致。
 - GitHub Actions 的 release workflow 由版本 tag 触发。
+- 发布说明由 GitHub Release 自动生成。不要在仓库中创建 `docs/releases/` 目录或生成单独的版本发布说明文件。
 - 发布包只存储在 GitHub Release/Actions artifact，不发布到公共包索引。
 - 发布后升级入口为 `lumon update`；升级不修改 Workspace。
 - 不把 token、密码、Webhook 或 SSH 私钥写入仓库、日志、commit 或命令输出。

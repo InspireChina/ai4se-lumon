@@ -72,7 +72,7 @@ def _fetch_url_preview(url: str) -> str:
     origin = "https://" + parsed.netloc.rsplit("@", 1)[-1]
     if re.fullmatch(r"/repos/[\w.-]+/[\w.-]+/actions/workflows/[\w.-]+", parsed.path):
         return origin + parsed.path
-    if re.fullmatch(r"/[\w.-]+\.(?:apk|ipa|zip|tar\.gz)", parsed.path, re.IGNORECASE):
+    if re.fullmatch(r"/[\w.-]+\.(?:apk|ipa|zip|tar(?:\.gz)?)", parsed.path, re.IGNORECASE):
         return origin + parsed.path
     return origin + "/…"
 

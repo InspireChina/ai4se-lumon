@@ -2207,6 +2207,8 @@ def test_worker_lock_excludes_only_same_workspace(tmp_path: Path) -> None:
     [
         ("/app.apk", "/app.apk"),
         ("/app.zip?signature=fixture-token", "/app.zip"),
+        ("/app.tar?signature=fixture-token", "/app.tar"),
+        ("/app.tar.gz", "/app.tar.gz"),
         (
             "/repos/team/app/actions/workflows/android-dev.yml",
             "/repos/team/app/actions/workflows/android-dev.yml",
@@ -2505,7 +2507,9 @@ def test_agent_prepares_selected_platform_and_submits_evidence(
     url = f"https://user:{token}@example.test/build.apk?key={token}"
     dev = PlatformEnvironment(name="DEV", kind="development")
     ios = dev.model_copy(update={"build_command": "yarn build:ios"})
-    android = dev.model_copy(update={"fetch_url": SecretStr(url), "build_command": "unused-build"})
+    android = dev.model_copy(
+        update={"fetch_url": SecretStr(url), "build_command": "yarn build:android"}
+    )
     uat = PlatformEnvironment(name="UAT", kind="uat")
     profiles = (
         PlatformProfile(name="Portal", platform="web", repository="app", environments=(dev,)),
@@ -2524,7 +2528,8 @@ def test_agent_prepares_selected_platform_and_submits_evidence(
         assert token not in prompt and "example.test/build.apk" not in prompt
         targets = json.loads(prompt.split("### 测试平台")[1].split("```json")[1].split("```")[0])
         assert targets[1]["build_command"] == "yarn build:ios"
-        assert "fetch_url_file" not in targets[1] and "unused-build" not in prompt
+        assert "fetch_url_file" not in targets[1]
+        assert targets[2]["build_command"] == "yarn build:android"
         assert "fetch_url_file" not in targets[3] and not targets[3]["build_command"]
         assert "Web → iOS 和 Web → Android" in prompt and "同一条业务记录" in prompt
         assert "步骤序号" in prompt and "自行安装依赖" in prompt

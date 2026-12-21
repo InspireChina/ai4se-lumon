@@ -113,7 +113,6 @@ def _targets(
             }
         if env.fetch_url:
             target["fetch_url_file"] = str(fetch_url_files[number])
-            target["build_command"] = ""
         targets.append(target)
     return targets
 
