@@ -34,7 +34,7 @@ from lumon.auto_test.config import (
     PlatformEnvironment,
     PlatformProfile,
 )
-from lumon.auto_test.control import Submit, send
+from lumon.auto_test.control import Progress, Submit, send
 from lumon.auto_test.evidence import Attachment
 from lumon.auto_test.jira import JiraError, allow_status_retest
 from lumon.auto_test.jira import TestJira as Jira
@@ -371,11 +371,11 @@ def _run_inputs(prompt: str) -> tuple[UUID, Path]:
     return UUID(identity[1]), Path(location[1])
 
 
-def _submission() -> dict[str, object]:
+def _submission(platform: Platform = "web") -> dict[str, object]:
     return {
         "cases": [
             dict(
-                _case("Save draft").model_dump(mode="json"),
+                _case("Save draft", platform).model_dump(mode="json"),
                 case_id="TC-001",
                 mode="real",
                 status="passed",
@@ -1954,8 +1954,10 @@ def test_saved_login_password_is_write_only_and_reused_for_qa_setup(
     assert password not in sidecar.read_text()
 
 
+@pytest.mark.parametrize("command_line", ["node scripts/android-dev.cjs --build-only", ""])
 def test_android_profile_roundtrip_and_account_selection(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    command_line: str,
 ) -> None:
     registry, workspace_id, _, _, _ = workspace
     client = TestClient(
@@ -1963,7 +1965,6 @@ def test_android_profile_roundtrip_and_account_selection(
     )
     path = f"/api/workspaces/{workspace_id}/auto-test/settings"
     first = client.get(path).json()
-    command_line = "node scripts/android-dev.cjs --build-only"
     dev = {
         "name": "DEV",
         "kind": "development",
@@ -1983,13 +1984,12 @@ def test_android_profile_roundtrip_and_account_selection(
         "environments": [{"name": "DEV", "kind": "development"}],
     }
     headers = {"If-Match": f'"{first["platforms_version"]}"'}
-    invalid = {**android, "environments": [{**dev, "build_command": " "}]}
-    assert client.put(path, json={"platforms": [invalid]}, headers=headers).status_code == 422
     saved = client.put(path, json={"platforms": [ios, android]}, headers=headers)
     assert saved.status_code == 200 and "fixture-password" not in saved.text
     assert client.get(path).json()["platforms"] == saved.json()["platforms"]
     settings = WorkspaceSettingsStore(registry.layout.root).load_test_platforms(workspace_id)
     assert settings.platforms is not None
+    assert settings.platforms[1].environments[0].build_command == command_line
     config = AutoTestSettings(platforms=settings.platforms)
     assert "fixture-password" not in str(planner_platform_context(config))
 
@@ -2448,31 +2448,82 @@ def test_agent_without_a_valid_finish_never_closes(
         assert not jira.posts
 
 
-def test_mobile_context_exposes_verified_path_without_download_credentials(
-    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "url",
+    ["http://example.test/file", 'https://host/a"', "https://host/a\nnext", "file:///tmp/app.apk"],
+)
+def test_validate_fetch_url(url: str) -> None:
+    from pydantic import SecretStr
+
+    with pytest.raises(ValidationError):
+        PlatformEnvironment(name="DEV", kind="development", fetch_url=SecretStr(url))
+
+
+@pytest.mark.parametrize("platform", ["web", "ios", "android"])
+def test_agent_prepares_selected_platform_and_submits_evidence(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+    platform: Platform,
 ) -> None:
     from pydantic import SecretStr
 
-    registry, uid, root, _, sha = workspace
+    registry, uid, _, _, _ = workspace
     service = _service(registry, uid, FakeJira())
     token = uuid4().hex
     url = f"https://user:{token}@example.test/build.apk?key={token}"
-    env = PlatformEnvironment(name="Test", kind="test", fetch_url=SecretStr(url))
-    profile = PlatformProfile(name="App", platform="android", repository="app", environments=(env,))
+    dev = PlatformEnvironment(name="DEV", kind="development")
+    ios = dev.model_copy(update={"build_command": "yarn build:ios"})
+    android = dev.model_copy(update={"fetch_url": SecretStr(url), "build_command": "unused-build"})
+    uat = PlatformEnvironment(name="UAT", kind="uat")
+    profiles = (
+        PlatformProfile(name="Portal", platform="web", repository="app", environments=(dev,)),
+        PlatformProfile(name="Mobile", platform="ios", repository="app", environments=(ios,)),
+        PlatformProfile(
+            name="Android", platform="android", repository="app", environments=(android, uat)
+        ),
+    )
     settings = service.settings_store
-    settings.save_test_platforms(uid, settings.prepare_test_platforms_update(uid, (profile,)))
-    fetch = AsyncMock(return_value=sha)
-    product = root / "fixture.apk"
-    verify = AsyncMock(return_value=product)
-    monkeypatch.setattr(auto_test, "fetch_build", fetch)
-    monkeypatch.setattr(auto_test, "verified_product", verify)
-    prompts = _fixture_agent(monkeypatch)
+    settings.save_test_platforms(uid, settings.prepare_test_platforms_update(uid, profiles))
+    monkeypatch.setattr("lumon.auto_test.jira.embed", AsyncMock())
+    files: list[Path] = []
+
+    async def execute(workspace: Path, prompt: str) -> AgentResult:
+        run_id, inbox = _run_inputs(prompt)
+        assert token not in prompt and "example.test/build.apk" not in prompt
+        targets = json.loads(prompt.split("### 测试平台")[1].split("```json")[1].split("```")[0])
+        assert targets[1]["build_command"] == "yarn build:ios"
+        assert "fetch_url_file" not in targets[1] and "unused-build" not in prompt
+        assert "fetch_url_file" not in targets[3] and not targets[3]["build_command"]
+        assert "Web → iOS 和 Web → Android" in prompt and "同一条业务记录" in prompt
+        assert "步骤序号" in prompt and "自行安装依赖" in prompt
+        reference = Path(targets[2]["fetch_url_file"])
+        files.append(reference)
+        assert reference.parent != inbox and reference.stat().st_mode & 0o077 == 0
+        if platform == "android":
+            assert reference.read_text() == url
+            progress = Progress(case_id="TC-001", detail=f"Android download {url}")
+            await asyncio.to_thread(send, run_id, progress)
+        Image.new("RGB", (4, 4)).save(inbox / "test.png")
+        proof = Attachment(
+            file="test.png", case_id="TC-001", ac=("AC-1",), platform=platform, mode="real"
+        )
+        await asyncio.to_thread(send, run_id, proof)
+        await asyncio.to_thread(
+            send, run_id, Submit.model_validate({"report": _submission(platform)})
+        )
+        return AgentResult(status="succeeded", final_text="Done")
+
+    monkeypatch.setattr(auto_test, "create_agent_runner", Mock(return_value=Mock(run=execute)))
     poll = asyncio.run(service.poll(uid))
-    assert poll.run_id and fetch.await_args and fetch.await_args.args[-1] == sha
-    verify.assert_awaited_once()
-    assert len(prompts) == 1 and str(product) in prompts[0]
-    assert "https://example.test/build.apk" in prompts[0] and token not in prompts[0]
-    assert token not in service.store(uid).load(poll.run_id).model_dump_json()
+    assert poll.run_id
+    store = service.store(uid)
+    run = store.load(poll.run_id)
+    assert run.acceptance_passed and not run.builds, run.detail
+    assert len(files) == 1 and not files[0].exists()
+    assert token not in run.model_dump_json()
+    if platform == "android":
+        log = store.log(run.run_id).read()
+        assert "[TC-001] Android download" in log and token not in log
 
 
 def test_legacy_web_settings_provide_the_build_and_login_in_one_request(

@@ -287,15 +287,11 @@ class PlatformProfile(SettingsModel):
     environments: tuple[PlatformEnvironment, ...] = Field(min_length=1, max_length=32)
 
     @model_validator(mode="after")
-    def validate_android_build(self) -> Self:
+    def validate_mobile_fields(self) -> Self:
         if self.platform == "web" and any(env.fetch_url for env in self.environments):
             raise ValueError("Use App URL for Web.")
         if self.platform == "android":
             for environment in self.environments:
-                if not environment.build_command and not environment.fetch_url:
-                    raise ValueError(
-                        "Set a Fetch URL or Android build command that produces one APK."
-                    )
                 if environment.app_path or environment.bundle_id or environment.setup:
                     raise ValueError("Android uses APK metadata and test accounts for setup.")
         return self

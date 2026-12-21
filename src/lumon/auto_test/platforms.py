@@ -72,6 +72,16 @@ def platform_profiles(settings: AutoTestSettings) -> tuple[PlatformProfile, ...]
     return tuple(profiles)
 
 
+def platform_targets(
+    settings: AutoTestSettings,
+) -> dict[int, tuple[PlatformProfile, PlatformEnvironment]]:
+    """Match each environment to its private run-scoped credentials."""
+    pairs = (
+        (profile, env) for profile in platform_profiles(settings) for env in profile.environments
+    )
+    return dict(enumerate(pairs, start=1))
+
+
 def planner_platform_context(
     settings: AutoTestSettings,
     *,

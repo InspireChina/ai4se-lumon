@@ -138,7 +138,7 @@ class RunControl:
                 await self._apply(_REQUEST.validate_json(body))
                 response = b"ok"
             except PreflightError as exc:
-                response = self.redact(str(exc)).encode()[:500]
+                response = redact_diagnostic(str(exc), self.redact).encode()[:500]
             except (OSError, ValueError, RecursionError):
                 response = b"Invalid Auto Test request or unreadable evidence."
             try:
@@ -158,7 +158,8 @@ class RunControl:
         run = self.run
         if isinstance(request, Progress):
             detail = redact_diagnostic(request.detail, self.redact)[:1200]
-            self.store.log(run.run_id, self.redact).append(detail + "\n")
+            prefix = f"[{request.case_id}] " if request.case_id else ""
+            self.store.log(run.run_id, self.redact).append(prefix + detail + "\n")
             updated = run.model_copy(
                 update={"detail": detail, "current_case_id": request.case_id, "has_log": True}
             )

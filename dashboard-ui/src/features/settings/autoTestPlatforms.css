@@ -57,7 +57,7 @@
 }
 
 .at-field-heading, .at-platform-toolbar, .at-platform-toolbar h3,
-.at-account-list-row, .at-environment-heading {
+.at-environment-heading {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -97,7 +97,7 @@
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
   margin-top: 16px;
 }
-.at-platform-toolbar { padding: 17px 0 12px; justify-content: space-between; flex-wrap: wrap; }
+.at-platform-toolbar { padding: 17px 0; justify-content: space-between; flex-wrap: wrap; }
 .at-platform-toolbar h3 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -.014em; }
 .at-count {
   display: inline-grid;
@@ -115,11 +115,11 @@
 
 .at-card {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) minmax(0, 1.1fr) auto;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) auto auto;
   grid-template-areas: "identity command account edit";
   align-items: center;
-  gap: 22px;
-  padding: 16px 0;
+  column-gap: 20px;
+  padding: 18px 0;
   border-top: 1px solid var(--line-soft);
 }
 
@@ -152,38 +152,47 @@
   font-size: 12px;
 }
 
-.at-card-command { grid-area: command; }
-.at-card-command textarea.text-input {
+.at-source {
+  grid-area: command;
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  gap: 8px;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: transparent;
+  border: 0;
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.at-source svg { color: var(--muted); flex: none; }
+.at-source:hover { background: var(--surface); }
+.at-source[aria-expanded=true] { color: var(--accent-ink); background: var(--accent-soft); }
+.at-source[aria-expanded=true] svg { color: inherit; }
+.at-source[aria-expanded=true] svg:last-child { transform: rotate(180deg); }
+.at-source-fields:not([hidden]) {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  align-items: start;
+  gap: 14px;
+  margin-top: 14px;
+  padding: 16px;
+  background: var(--surface);
+  border-radius: 10px;
+}
+.at-switch-build { justify-self: start; align-self: end; }
+.at-source-fields textarea.text-input {
   field-sizing: content;
   max-height: 8lh;
   line-height: 1.45;
 }
-
-.at-card-target {
-  font-size: 12px;
-  text-overflow: ellipsis;
-  overflow: hidden;
-  white-space: nowrap;
-  color: var(--muted);
-}
-.at-card-command .at-field-heading { gap: 12px; }
 .at-card-account { grid-area: account; }
-.at-card-account .at-count { font-size: 11px; line-height: 18px; min-width: 18px; }
-.at-account-list-row { flex-wrap: wrap; gap: 6px 10px; }
-
-.at-account-list {
-  display: grid;
-  gap: 3px;
-  max-block-size: 64px;
-  min-width: 0;
-  color: var(--muted);
-  overflow-y: auto;
-  overflow-wrap: anywhere;
-  margin: 0;
-  padding: 0 4px 0 0;
-  list-style: none;
-  font-size: 13px;
-}
+.at-card-account .at-count { font-size: 11px; line-height: 18px; min-width: 18px; background: var(--surface); }
 
 .at-card .at-manage {
   min-height: 37px;
@@ -406,13 +415,16 @@ body:has(.at-dialog[open]) { overflow: hidden; }
   .at-dialog-heading h2 { font-size: 16px; }
 }
 
-@container auto-test-settings (max-width: 850px) {
+@container auto-test-settings (max-width: 720px) {
   .at-card {
-    grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr) auto;
-    grid-template-areas: "identity identity edit" "command account account";
-    gap: 14px;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "identity edit" "command account";
+    column-gap: 6px;
+    padding: 14px 0;
   }
-  .at-card-command, .at-card-account { align-self: start; }
+  .at-card-identity { grid-column: 1 / -1; padding-inline-end: 42px; margin-bottom: 12px; }
+  .at-source { margin-left: -6px; padding-inline: 6px; gap: 5px; }
+  .at-card .at-manage { padding-inline: 8px; gap: 5px; }
 }
 
 @container auto-test-settings (max-width: 590px) {
@@ -422,11 +434,11 @@ body:has(.at-dialog[open]) { overflow: hidden; }
   .auto-test-settings-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
   .auto-test-settings-fields .at-schedule { grid-column: 1 / -1; }
   .auto-test-settings-panel .settings-actions .unsaved-label { flex-basis: 100%; }
-  .at-card-account { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; }
-  .at-account-list-row { flex-direction: row-reverse; }
-  .at-account-list { max-width: 100%; }
-  .at-card {
-    grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-areas: "identity edit" "command command" "account account";
-  }
+}
+
+
+@container auto-test-settings (max-width: 370px) {
+  .at-platform-toolbar .button span { display: none; }
+  .at-platform-toolbar .button { padding: 8px; }
+  .at-card .at-manage { font-size: 12px; }
 }

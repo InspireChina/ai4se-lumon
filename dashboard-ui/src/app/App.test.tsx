@@ -445,7 +445,8 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("saves automation panels independentl
     await edit("#jira-site", "qa.atlassian.net");
     await edit("#jira-project", "QA");
     await edit("#auto-delivery-jql", 'status = "Ready for Dev"');
-    const launchField = ".shared-platforms .at-card input";
+    await click(".shared-platforms .at-source");
+    const launchField = ".shared-platforms .at-card input[maxlength='1024']";
     await edit(launchField, "yarn start:dev");
     expect(container.querySelector("#auto-test-schedule-form .settings-actions")).toBeNull();
     expect(container.querySelector(".at-platforms .at-platform-actions")).not.toBeNull();

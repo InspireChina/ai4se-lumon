@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import shutil
 from collections.abc import Mapping
 
 from lumon.agents.agent.runner import AgentRunner
@@ -37,15 +36,6 @@ async def inspect_preflight(
             "Select registered Workspace repositories.",
         ),
     ]
-    if any(env.fetch_url for p in platform_profiles(settings) for env in p.environments):
-        checks.append(
-            _check(
-                "Fetch URL",
-                bool(shutil.which("curl")),
-                "curl available. Build checked at run time.",
-                "Install curl to download test builds.",
-            )
-        )
     if not settings.trigger_jql:
         checks.append(
             PreflightCheck(

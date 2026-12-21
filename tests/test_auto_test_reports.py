@@ -4,7 +4,6 @@ import asyncio
 import base64
 import json
 import os
-import plistlib
 import shutil
 import subprocess
 from pathlib import Path
@@ -15,7 +14,6 @@ import pytest
 from PIL import Image
 from pydantic import ValidationError
 
-from lumon.auto_test.artifacts import verified_product
 from lumon.auto_test.control import Progress, RunControl, Submit, send
 from lumon.auto_test.diagnostics import TestRedactor as Redactor
 from lumon.auto_test.evidence import Attachment
@@ -242,33 +240,32 @@ def test_legacy_json_drops_execution_inputs_and_keeps_outcomes(worker: RunContro
     assert "preparation" not in restored.model_dump_json() and "preparation" in path.read_text()
 
 
-@pytest.mark.parametrize("platform", ["android", "ios"])
-def test_downloaded_products_require_signature_verification(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str
-) -> None:
-    check = AsyncMock()
-    monkeypatch.setattr("lumon.auto_test.artifacts.command", check)
-    monkeypatch.setattr(
-        "lumon.auto_test.artifacts.shutil.which", Mock(return_value="/fixture/apksigner")
+@pytest.mark.parametrize("mobile", ["ios", "android"])
+def test_cross_platform_case_needs_evidence_from_both_ends(worker: RunControl, mobile: str) -> None:
+    worker.platforms = frozenset({"web", "ios", "android"})
+    uid = worker.run.run_id
+    report = _submit(
+        primary_platform=mobile,
+        steps=[
+            {"platform": "web", "action": "Save draft"},
+            {"platform": mobile, "action": "Open the same draft"},
+        ],
     )
-    if platform == "android":
-        apk = tmp_path / "test.apk"
-        apk.touch()
-        assert asyncio.run(verified_product(tmp_path, "android", "")) == apk
-        assert check.call_args.args[0] == ("/fixture/apksigner", "verify", str(apk))
-    else:
-        app = tmp_path / "Demo.app"
-        app.mkdir()
-        (app / "Info.plist").write_bytes(
-            plistlib.dumps({"CFBundleIdentifier": "qa.app", "DTPlatformName": "iphonesimulator"})
-        )
-        with pytest.raises(PreflightError):
-            asyncio.run(verified_product(tmp_path, "ios", "different"))
-        assert asyncio.run(verified_product(tmp_path, "ios", "qa.app")) == app
-        assert check.call_args.args[0] == ("codesign", "--verify", "--deep", str(app))
-    check.side_effect = PreflightError("Invalid signature")
-    with pytest.raises(PreflightError, match="signature"):
-        asyncio.run(verified_product(tmp_path, "android" if platform == "android" else "ios", ""))
+
+    async def check() -> None:
+        async with worker.listen():
+            await asyncio.to_thread(send, uid, _FILE)
+            with pytest.raises(PreflightError, match="evidence"):
+                await asyncio.to_thread(send, uid, report)
+            Image.new("RGB", (36, 24)).save(worker.inbox / "mobile.png")
+            proof = _FILE.model_copy(update={"platform": mobile, "file": "mobile.png"})
+            await asyncio.to_thread(send, uid, proof)
+            await asyncio.to_thread(send, uid, report)
+
+    asyncio.run(check())
+    saved = worker.store.load(uid)
+    assert saved.report and saved.report.cases[0].platforms == ("web", mobile)
+    assert {file.platform for file in saved.results[0].artifacts} == {"web", mobile}
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg unavailable")

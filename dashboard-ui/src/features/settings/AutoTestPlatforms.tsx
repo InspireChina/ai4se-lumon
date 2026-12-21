@@ -1,12 +1,22 @@
-import { LoaderCircle, Pencil, Plus, Save } from "lucide-react";
+import { ChevronDown, Download, Globe, LoaderCircle, Pencil, Plus, Save, Terminal } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { ApiError } from "../../app/api";
 import { DashboardIcon, IconTile } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import type { TestPlatformProfile as Profile, TestPlatformEnvironment } from "../../shared/types";
 import { BuildCommandField, newEnvironment, PlatformEditor, type PlatformEditorMode } from "./PlatformEditor";
-import { platformLabels, platformNames } from "./platformLabels";
+import { platformLabels, platformNames, type PlatformLabels } from "./platformLabels";
 import "./autoTestPlatforms.css";
+
+function platformSource(profile: Profile, labels: PlatformLabels) {
+  const env = profile.environments[0];
+  if (profile.platform === "web") {
+    if (env.startup_command.trim()) return { icon: Terminal, label: labels.start };
+    if (env.app_url) return { icon: Globe, label: labels.direct };
+  }
+  if (env.fetch_url) return { icon: Download, label: labels.download };
+  return { icon: Terminal, label: labels.build };
+}
 
 export function AutoTestPlatforms({ profiles, version, repositories, onSave, onDirtyChange }: {
   profiles: Profile[]; version?: string; repositories: string[]; onSave: (profiles: Profile[], version?: string) => Promise<boolean>;
@@ -16,6 +26,7 @@ export function AutoTestPlatforms({ profiles, version, repositories, onSave, onD
   const l = platformLabels[locale];
   const titleId = useId();
   const [draft, setDraft] = useState<Profile[] | null>(null);
+  const [expanded, setExpanded] = useState<number | null>(null);
   const [editing, setEditing] = useState<{ index: number; mode: PlatformEditorMode } | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string>();
@@ -35,8 +46,8 @@ export function AutoTestPlatforms({ profiles, version, repositories, onSave, onD
     }));
   }
   async function save(next: Profile[]): Promise<void> {
-    if (next.some(profile => profile.platform === "android" && profile.environments.some(env => !env.build_command?.trim() && !env.fetch_url?.trim()))) {
-      setSaveError(l.required);
+    if (next.some(profile => profile.platform === "web" && profile.environments.some(env => env.startup_command.trim() && !env.app_url?.trim()))) {
+      setSaveError(l.startupUrlRequired);
       return;
     }
     setSaving(true);
@@ -45,6 +56,7 @@ export function AutoTestPlatforms({ profiles, version, repositories, onSave, onD
       if (!await onSave(next, editVersion.current)) return;
       setDraft(null);
       setEditing(null);
+      setExpanded(null);
     } catch (reason) {
       setSaveError(reason instanceof ApiError ? reason.message : t("app.dashboardRequestFailed"));
     } finally {
@@ -61,15 +73,17 @@ export function AutoTestPlatforms({ profiles, version, repositories, onSave, onD
   return <section className="at-platforms" aria-labelledby={titleId}>
     <header className="at-platform-toolbar">
       <h3 id={titleId}>{l.title}<span className="at-count">{current.length}</span></h3>
-      <button type="button" className="button button-secondary" disabled={saving || current.length >= 64}
+      <button type="button" className="button button-secondary" aria-label={l.add} title={l.add} disabled={saving || current.length >= 64}
         onClick={() => edit(current.length, "add")}>
-        <Plus size={15} aria-hidden="true" />{l.add}
+        <Plus size={15} aria-hidden="true" /><span>{l.add}</span>
       </button>
     </header>
     {current.map((profile, index) => {
       const environment = profile.environments[0];
       const isWeb = profile.platform === "web";
-      const appUrl = isWeb ? environment.app_url : undefined;
+      const { icon: SourceIcon, label } = platformSource(profile, l);
+      const open = expanded === index;
+      const sourceId = titleId + "-source-" + index;
       return <article key={index} className="at-card">
         <header className="at-card-identity">
           <IconTile name={profile.platform} />
@@ -78,46 +92,36 @@ export function AutoTestPlatforms({ profiles, version, repositories, onSave, onD
             <p>{platformNames[profile.platform]}{(isWeb || profile.name !== profile.repository) && ` · ${profile.repository}`}</p>
           </div>
         </header>
-        <div className="at-card-field at-card-command">
-          {!isWeb ? (
-            <BuildCommandField platform={profile.platform} environment={environment} labels={l} disabled={saving}
-              onChange={patch => updateDefault(index, patch)} />
-          ) : appUrl ? (
-            <label className="at-card-field">
-              <span className="at-field-heading">
-                <span className="at-field-title">{l.launch}</span>
-                <span className="at-card-target mono">{appUrl.match(/^https?:\/\/[^/?#]+/i)?.[0]}</span>
-              </span>
-              <input className="text-input mono" aria-label={l.launch} value={environment.startup_command} disabled={saving}
-                maxLength={1024} spellCheck={false}
-                onChange={e => updateDefault(index, { startup_command: e.target.value })} />
-            </label>
-          ) : <span className="at-card-target">
-            {environment.startup_command.trim() ? l.startupUrlRequired : l.localBuild}
-          </span>}
-        </div>
+        <button type="button" className="at-source" aria-expanded={open} aria-controls={sourceId}
+          aria-label={`${label} · ${profile.name}`} onClick={() => setExpanded(open ? null : index)}>
+          <SourceIcon size={16} aria-hidden />{label}<ChevronDown size={14} aria-hidden />
+        </button>
         <div className="at-card-account">
-          <div className="at-field-heading">
-            <span className="at-field-title">{isWeb ? l.loginAccounts : l.testAccounts}</span>
-            <span className="at-count">{environment.accounts.length}</span>
-          </div>
-          <div className="at-account-list-row">
-            <button className="button button-secondary at-manage" type="button" disabled={saving}
-              aria-label={`${l.manage} · ${profile.name}`} onClick={() => edit(index, "accounts")}>
-              <DashboardIcon name="accounts" size={15} />{l.manage}
-            </button>
-            {isWeb && environment.accounts.length > 0 && (
-              <ul className="at-account-list" aria-label={`${profile.name} · ${l.loginAccounts}`}>
-                {environment.accounts.map((account, accountIndex) =>
-                  <li key={accountIndex}>{account.username ?? (account.note || l.legacyAccount)}</li>)}
-              </ul>
-            )}
-          </div>
+          <button className="button button-secondary at-manage" type="button" disabled={saving}
+            aria-label={`${l.manage} · ${profile.name}`} aria-describedby={sourceId + "-count"} onClick={() => edit(index, "accounts")}>
+            <DashboardIcon name="accounts" size={15} />{l.manage}
+            <span className="at-count" id={sourceId + "-count"}>{environment.accounts.length}</span>
+          </button>
         </div>
         <button type="button" className="button at-icon-button at-card-edit" disabled={saving}
           aria-label={`${l.edit} · ${profile.name}`} title={l.edit} onClick={() => edit(index, "edit")}>
           <Pencil size={15} aria-hidden="true" />
         </button>
+        <div id={sourceId} className="at-source-fields" hidden={!open}>
+          {isWeb ? <>
+            <label className="at-card-field">
+              <span className="at-field-title">{l.appUrl}</span>
+              <input className="text-input mono" type="url" placeholder="https://…" value={environment.app_url ?? ""}
+                disabled={saving} onChange={e => updateDefault(index, { app_url: e.target.value })} />
+            </label>
+            <label className="at-card-field">
+              <span className="at-field-title">{l.launch}</span>
+              <input className="text-input mono" value={environment.startup_command} disabled={saving}
+                maxLength={1024} spellCheck={false} onChange={e => updateDefault(index, { startup_command: e.target.value })} />
+            </label>
+          </> : <BuildCommandField environment={environment} labels={l} disabled={saving}
+            onChange={patch => updateDefault(index, patch)} />}
+        </div>
       </article>;
     })}
     {modified && <div className="settings-actions at-platform-actions">

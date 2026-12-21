@@ -103,8 +103,8 @@ function StartupCommandField({ environment, label, onChange }: {
   </label>;
 }
 
-export function BuildCommandField({ platform, environment, labels, disabled, onChange }: {
-  platform: Profile["platform"]; environment: Environment; labels: PlatformLabels; disabled: boolean;
+export function BuildCommandField({ environment, labels, disabled, onChange }: {
+  environment: Environment; labels: PlatformLabels; disabled: boolean;
   onChange: (patch: Partial<Environment>) => void;
 }): React.JSX.Element {
   const saved = environment.fetch_url === "**********";
@@ -112,16 +112,19 @@ export function BuildCommandField({ platform, environment, labels, disabled, onC
     <label className="at-card-field">
       <span className="at-field-title">{labels.fetchUrl}</span>
       <input className="text-input mono" type="password" autoComplete="new-password" spellCheck={false}
-        disabled={disabled} maxLength={4096} placeholder="https://…" value={environment.fetch_url ?? ""}
+        disabled={disabled} maxLength={4096} placeholder={labels.optionalUrl} value={environment.fetch_url ?? ""}
         onFocus={event => { if (saved) event.currentTarget.select(); }}
         onChange={event => onChange({ fetch_url: event.target.value || null })} />
     </label>
-    <label className="at-card-field">
-    <span className="at-field-title">{labels.buildCommand}</span>
-    <textarea className="text-input text-area mono" rows={2} maxLength={2048} spellCheck={false}
-      disabled={disabled || Boolean(environment.fetch_url)} required={platform === "android" && !environment.fetch_url?.trim()} placeholder={platform === "android" ? "" : labels.xcodeBuild} value={environment.build_command ?? ""}
-      onChange={event => onChange({ build_command: event.target.value })} />
-  </label></>;
+    {saved && <button className="button button-secondary at-switch-build" type="button" disabled={disabled}
+      onClick={() => onChange({ fetch_url: null })}>{labels.localBuild}</button>}
+    {!environment.fetch_url?.trim() && <label className="at-card-field">
+      <span className="at-field-title">{labels.buildCommand}</span>
+      <textarea className="text-input text-area mono" rows={2} maxLength={2048} spellCheck={false}
+        disabled={disabled} placeholder={labels.autoBuild}
+        value={environment.build_command ?? ""} onChange={event => onChange({ build_command: event.target.value })} />
+    </label>}
+  </>;
 }
 
 function SetupFields({ steps, labels: l, onChange }: {
@@ -210,8 +213,7 @@ export function PlatformEditor({ initial, mode, labels: l, names, repositories, 
     } : profile;
     const environments = next.environments;
     const incompleteAccount = (account: TestLoginProfile) => account.username !== undefined && !account.username.trim();
-    const incomplete = environments.findIndex(env => !env.name.trim() || env.accounts.some(incompleteAccount)
-      || (next.platform === "android" && !env.build_command?.trim() && !env.fetch_url?.trim()));
+    const incomplete = environments.findIndex(env => !env.name.trim() || env.accounts.some(incompleteAccount));
     if (!next.name.trim() || incomplete >= 0) {
       if (incomplete >= 0) setEnvironmentIndex(incomplete);
       setError(l.required);
@@ -280,7 +282,7 @@ export function PlatformEditor({ initial, mode, labels: l, names, repositories, 
               </label>
             </div>
             {isMobile ? (
-              <BuildCommandField platform={profile.platform} environment={environment} labels={l} disabled={saving} onChange={editEnvironment} />
+              <BuildCommandField environment={environment} labels={l} disabled={saving} onChange={editEnvironment} />
             ) : (
               <>
                 <label><span>{l.appUrl}</span>

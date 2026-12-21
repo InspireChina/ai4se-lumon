@@ -10,14 +10,13 @@ from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
 
 from lumon.agents.agent.config import AgentConfig, AgentConfigStore
 from lumon.agents.agent.runner import AgentRunner, create_agent_runner
-from lumon.auto_test.artifacts import fetch_build, verified_product
 from lumon.auto_test.clarifications import Answered, check_answers
 from lumon.auto_test.config import AUTO_TEST_TIMEOUT_SECONDS, AutoTestSettings, jira_status_matches
 from lumon.auto_test.control import RunControl
@@ -31,7 +30,7 @@ from lumon.auto_test.jira import (
 )
 from lumon.auto_test.jira_media import prepare_recording
 from lumon.auto_test.model import ISSUE_PATTERN, PollResult, PreflightReport, TestRun
-from lumon.auto_test.platforms import platform_profiles
+from lumon.auto_test.platforms import platform_profiles, platform_targets
 from lumon.auto_test.preflight import inspect_preflight
 from lumon.auto_test.prompts import test_prompt
 from lumon.auto_test.sources import Sources
@@ -401,13 +400,7 @@ class AutoTestService:
                 await _until_stopped(
                     store,
                     run.run_id,
-                    _execute(
-                        control,
-                        settings,
-                        codex,
-                        sources,
-                        self.registry.layout.root / "cache" / "mobile",
-                    ),
+                    _execute(control, settings, codex, sources),
                 )
             run = control.run
             if not run.report:
@@ -486,52 +479,41 @@ async def _next_issue(
     return await gateway.issue(key) if key is not None else None
 
 
+def _fetch_url_files(settings: AutoTestSettings, scratch: Path) -> dict[int, Path]:
+    # Keep credentials out of the prompt, command arguments and child process environment.
+    # The worker owns this private temporary directory and removes it on exit.
+    paths: dict[int, Path] = {}
+    for number, (_, env) in platform_targets(settings).items():
+        if env.fetch_url:
+            with NamedTemporaryFile(dir=scratch, delete=False) as stream:
+                stream.write(env.fetch_url.get_secret_value().encode())
+                paths[number] = Path(stream.name)
+    return paths
+
+
 async def _execute(
     control: RunControl,
     settings: AutoTestSettings,
     codex: AgentRunner,
     sources: Sources,
-    cache: Path,
 ) -> None:
     registered = sources.registered()
     if not registered:
         raise PreflightError("Register a Workspace repository before testing.")
     for repo in registered:
         await sources.pin(repo.name)
-    products: dict[tuple[str, str], Path] = {}
-    builds: dict[str, str] = {}
-    for profile in platform_profiles(settings):
-        if profile.repository not in sources.pinned:
-            raise PreflightError("Select registered Workspace repositories.")
-        source = sources.pinned[profile.repository]
-        for env in profile.environments:
-            if not env.fetch_url or profile.platform == "web":
-                continue
-            target = control.inbox.parent / f"mobile-{len(products)}"
-            identity = await fetch_build(
-                env.fetch_url,
-                source.repository,
-                profile.platform,
-                target,
-                cache,
-                source.revision.sha,
-            )
-            products[profile.name, env.name] = await verified_product(
-                target, profile.platform, env.bundle_id
-            )
-            builds[control.redact(f"{profile.name} / {env.name}")] = identity
-    control.run = _update(
-        control.store, control.run, phase="testing", revisions=sources.revisions, builds=builds
-    )
+    if any(profile.repository not in sources.pinned for profile in platform_profiles(settings)):
+        raise PreflightError("Select registered Workspace repositories.")
+    control.run = _update(control.store, control.run, phase="testing", revisions=sources.revisions)
     prompt = test_prompt(
         control.run,
         control.issue,
         settings,
         sources,
-        products,
         control.inbox,
         os.environ,
         control.redact,
+        _fetch_url_files(settings, control.inbox.parent),
     )
     async with control.listen():
         try:

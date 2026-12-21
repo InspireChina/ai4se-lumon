@@ -1,4 +1,4 @@
-"""Run local media and signature checks without recording tool output."""
+"""Run local media checks without recording tool output."""
 
 import asyncio
 

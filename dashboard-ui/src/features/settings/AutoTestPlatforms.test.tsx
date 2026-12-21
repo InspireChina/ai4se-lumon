@@ -70,14 +70,19 @@ it("lists usernames and saves several accounts with notes while preserving other
     expect(cards).toHaveLength(2);
     expect(cards[0].querySelector(".at-card-identity .lucide-monitor")).not.toBeNull();
     expect(cards[1].querySelector(".at-card-identity .lucide-ios")).not.toBeNull();
-    expect(cards[0].querySelector(".at-card-target")?.textContent).toBe("https://qa.example.test:3333");
+    expect(button(cards[0], "Open URL · Portal").getAttribute("aria-expanded")).toBe("false");
+    await act(async () => button(cards[0], "Open URL · Portal").click());
+    expect(cards[0].querySelector<HTMLInputElement>('input[type="url"]')?.value).toBe(dev.app_url);
+    await act(async () => button(cards[1], "Local build · App").click());
+    expect(cards[0].querySelector(".at-source-fields")?.hasAttribute("hidden")).toBe(true);
     expect(cards[1].querySelector("textarea")?.value).toBe("xcodebuild");
     expect(cards[1].textContent).not.toContain("build/App.app");
     for (const card of cards) {
       expect(card.querySelectorAll("select")).toHaveLength(0);
       expect(card.textContent).not.toMatch(/DEV|UAT|Default/);
     }
-    expect(Array.from(cards[0].querySelectorAll("li"), item => item.textContent)).toEqual(["Test manager", "qa.viewer"]);
+    expect(cards[0].textContent).not.toContain("qa.viewer");
+    expect(button(cards[0], "Manage accounts · Portal").textContent).toContain("2");
     const dialog = () => node.querySelector<HTMLDialogElement>("dialog")!;
 
     await act(async () => button(node, "Add platform").click());
@@ -170,7 +175,7 @@ const buildCommand = "node scripts/ios-dev.cjs --build-only";
 it.each([
   ["ios", "iOS", false], ["ios", "iOS", true], ["android", "Android", false], ["android", "Android", true],
 ] as const)("creates a %s DEV platform with a repository and command (%s, name taken: %s)", async (platform, label, taken) => {
-  const command = `node scripts/${platform}-dev.cjs --build-only`;
+  const command = taken ? `node scripts/${platform}-dev.cjs --build-only` : "";
   const node = document.createElement("div");
   document.body.append(node);
   const root = createRoot(node);
@@ -190,10 +195,8 @@ it.each([
     expect(dialog.querySelector("input:not([type=password]), .at-setup")).toBeNull();
     expect(dialog.querySelector("form")?.checkValidity()).toBe(false);
     await act(async () => select(dialog.querySelectorAll("select")[1], "mbpass-app"));
-    if (platform === "android") {
-      expect(dialog.querySelector("textarea")!.required).toBe(true);
-      expect(dialog.textContent).not.toContain("Xcode");
-    }
+    expect(dialog.querySelector("textarea")!.required).toBe(false);
+    expect(dialog.querySelector("textarea")!.placeholder).toContain("Agent");
     await act(async () => edit(dialog.querySelector("textarea")!, command));
     await act(async () => button(dialog, "Save").click());
     expect(onSave).toHaveBeenCalledWith([...existing, {
@@ -225,11 +228,12 @@ it("edits only the selected iOS build command and keeps existing accounts, overr
       repositories={["mbpass-app"]} onSave={onSave} onDirtyChange={vi.fn()} /></I18nProvider>));
     const card = node.querySelector("article")!;
     expect(card.textContent).not.toMatch(/qa.viewer|yarn ios|Bundle ID|\.app/);
-    expect(button(card, "Manage accounts · MBPass App").textContent).toBe("Manage accounts");
+    expect(button(card, "Manage accounts · MBPass App").textContent).toContain("Manage accounts");
+    await act(async () => button(card, "Local build · MBPass App").click());
     expect(card.querySelector(".at-card-account .at-count")?.textContent).toBe("1");
     const command = card.querySelector("textarea")!;
     expect(command.value).toBe("");
-    expect(command.placeholder).toBe("Xcode build");
+    expect(command.placeholder).toContain("Agent");
     await act(async () => edit(command, "wrong"));
     await act(async () => button(node, "Discard changes").click());
     expect(command.value).toBe("");
@@ -274,7 +278,7 @@ it("saves an Android Fetch URL without a build command", async () => {
     await act(async () => select(dialog.querySelectorAll("select")[1], "mobile"));
     const url = "https://files.example.test/mobile.apk";
     await act(async () => edit(dialog.querySelector('input[type="password"]')!, url));
-    expect(dialog.querySelector("textarea")?.required).toBe(false);
+    expect(dialog.querySelector("textarea")).toBeNull();
     await act(async () => button(dialog, "Save").click());
     expect(onSave).toHaveBeenCalledWith([expect.objectContaining({
       environments: [expect.objectContaining({ fetch_url: url })],
@@ -282,5 +286,28 @@ it("saves an Android Fetch URL without a build command", async () => {
   } finally {
     await act(async () => root.unmount());
     node.remove();
+  }
+});
+
+it("switches a saved APK download to its existing local command without changing other environments", async () => {
+  const node = document.createElement("div");
+  const root = createRoot(node);
+  const onSave = vi.fn(async () => true);
+  const dev = { ...newEnvironment("DEV", "development"), fetch_url: "**********", build_command: "yarn build:dev" };
+  const uat = { ...newEnvironment("UAT", "uat"), fetch_url: "**********" };
+  const android = { name: "App", platform: "android" as const, repository: "mobile", environments: [dev, uat] };
+  try {
+    await act(async () => root.render(<I18nProvider><AutoTestPlatforms profiles={[android]} version="v1"
+      repositories={["mobile"]} onSave={onSave} onDirtyChange={vi.fn()} /></I18nProvider>));
+    await act(async () => button(node, "Download · App").click());
+    expect(node.querySelector("textarea")).toBeNull();
+    await act(async () => button(node, "Switch to local build").click());
+    expect(button(node, "Local build · App").getAttribute("aria-expanded")).toBe("true");
+    expect(node.querySelector("textarea")?.value).toBe("yarn build:dev");
+    expect(onSave).not.toHaveBeenCalled();
+    await act(async () => button(node, "Save platform settings").click());
+    expect(onSave).toHaveBeenCalledWith([{ ...android, environments: [{ ...dev, fetch_url: null }, uat] }], "v1");
+  } finally {
+    await act(async () => root.unmount());
   }
 });
