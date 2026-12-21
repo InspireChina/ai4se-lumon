@@ -323,6 +323,12 @@ def _service(
     return service
 
 
+def _save_screenshot(path: Path) -> None:
+    image = Image.new("RGB", (32, 20), "white")
+    image.paste("blue", (4, 4, 24, 12))
+    image.save(path)
+
+
 def _fixture_agent(
     monkeypatch: pytest.MonkeyPatch, report: AcceptanceReport | None = None
 ) -> list[str]:
@@ -339,7 +345,7 @@ def _fixture_agent(
         }
         if report and report.cases:
             payload = _submission()
-            Image.new("RGB", (4, 4)).save(inbox / "draft.png")
+            _save_screenshot(inbox / "draft.png")
             await asyncio.to_thread(
                 send,
                 run_id,
@@ -2196,15 +2202,29 @@ def test_worker_lock_excludes_only_same_workspace(tmp_path: Path) -> None:
             assert independent
 
 
+@pytest.mark.parametrize(
+    ("suffix", "preview"),
+    [
+        ("/app.apk", "/app.apk"),
+        ("/app.zip?signature=fixture-token", "/app.zip"),
+        (
+            "/repos/team/app/actions/workflows/android-dev.yml",
+            "/repos/team/app/actions/workflows/android-dev.yml",
+        ),
+        ("/private/fixture-token/app.apk", "/…"),
+    ],
+)
 def test_fetch_url_dashboard_roundtrip(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    suffix: str,
+    preview: str,
 ) -> None:
     registry, uid, _, _, _ = workspace
     client = TestClient(
         create_app(DashboardService(registry=registry, state_root=registry.layout.root))
     )
     path = f"/api/workspaces/{uid}/auto-test/settings"
-    url = "https://bot:fixture-token@files.example.test/app.apk"
+    url = "https://bot:fixture-token@files.example.test" + suffix
     profile = {
         "name": "Mobile",
         "platform": "android",
@@ -2215,6 +2235,10 @@ def test_fetch_url_dashboard_roundtrip(
     assert saved.status_code == 200 and "fixture-token" not in saved.text
     response = client.get(path)
     assert "fixture-token" not in response.text
+    for result in (saved, response):
+        assert result.json()["fetch_url_previews"] == {
+            "Mobile": {"QA": "https://files.example.test" + preview}
+        }
     masked = response.json()["platforms"]
     assert masked[0]["environments"][0]["fetch_url"] == "**********"
     assert client.put(path, json={"platforms": masked}).status_code == 200
@@ -2316,11 +2340,19 @@ def test_single_agent_cli_and_private_context(
             "progress", "--detail", "Checking " + " ".join(secrets), "--case-id", "TC-001"
         )
         assert service.store(uid).load(run_id).current_case_id == "TC-001"
-        Image.new("RGB", (20, 20)).save(inbox / "proof.png")
+        _save_screenshot(inbox / "proof.png")
         await command(
             "attach",
             "--file",
             "proof.png",
+            "--target",
+            "Portal",
+            "--step",
+            "1",
+            "--attempt",
+            "1",
+            "--purpose",
+            "acceptance",
             "--case-id",
             "TC-001",
             "--platform",
@@ -2496,6 +2528,8 @@ def test_agent_prepares_selected_platform_and_submits_evidence(
         assert "fetch_url_file" not in targets[3] and not targets[3]["build_command"]
         assert "Web → iOS 和 Web → Android" in prompt and "同一条业务记录" in prompt
         assert "步骤序号" in prompt and "自行安装依赖" in prompt
+        assert "JAVA_HOME" in prompt and "ADB" in prompt
+        assert "同一构建的临时链接" in prompt and "测试界面或 API" in prompt
         reference = Path(targets[2]["fetch_url_file"])
         files.append(reference)
         assert reference.parent != inbox and reference.stat().st_mode & 0o077 == 0
@@ -2503,7 +2537,7 @@ def test_agent_prepares_selected_platform_and_submits_evidence(
             assert reference.read_text() == url
             progress = Progress(case_id="TC-001", detail=f"Android download {url}")
             await asyncio.to_thread(send, run_id, progress)
-        Image.new("RGB", (4, 4)).save(inbox / "test.png")
+        _save_screenshot(inbox / "test.png")
         proof = Attachment(
             file="test.png", case_id="TC-001", ac=("AC-1",), platform=platform, mode="real"
         )
@@ -2524,6 +2558,63 @@ def test_agent_prepares_selected_platform_and_submits_evidence(
     if platform == "android":
         log = store.log(run.run_id).read()
         assert "[TC-001] Android download" in log and token not in log
+
+
+def test_mobile_setup_block_does_not_discard_independent_web_evidence(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry, uid, _, _, _ = workspace
+    jira = FakeJira()
+    service = _service(registry, uid, jira)
+    dev = PlatformEnvironment(name="DEV", kind="development")
+    profiles = (
+        PlatformProfile(name="App", platform="android", repository="app", environments=(dev,)),
+        PlatformProfile(name="Portal", platform="web", repository="app", environments=(dev,)),
+    )
+    settings = service.settings_store
+    settings.save_test_platforms(uid, settings.prepare_test_platforms_update(uid, profiles))
+    monkeypatch.setattr("lumon.auto_test.jira.embed", AsyncMock())
+
+    async def execute(workspace: Path, prompt: str) -> AgentResult:
+        run_id, inbox = _run_inputs(prompt)
+        reason = "Android step 1: no compatible device after checking installed emulators."
+        await asyncio.to_thread(send, run_id, Progress(case_id="TC-001", detail=reason))
+        _save_screenshot(inbox / "web.png")
+        proof = Attachment(
+            file="web.png", case_id="TC-002", ac=("AC-1",), platform="web", mode="real"
+        )
+        await asyncio.to_thread(send, run_id, proof)
+        report = _submission()
+        report["cases"] = [
+            dict(
+                _case("App draft", "android").model_dump(mode="json"),
+                case_id="TC-001",
+                mode="real",
+                status="blocked",
+                actual=reason,
+            ),
+            dict(
+                _case("Web draft").model_dump(mode="json"),
+                case_id="TC-002",
+                mode="real",
+                status="passed",
+                actual="Draft visible",
+            ),
+        ]
+        report["summary"] = {"language": "en", "finding": "Web passed. Android blocked."}
+        await asyncio.to_thread(send, run_id, Submit.model_validate({"report": report}))
+        return AgentResult(status="succeeded", final_text="Done")
+
+    runner = Mock(run=AsyncMock(side_effect=execute))
+    monkeypatch.setattr(auto_test, "create_agent_runner", Mock(return_value=runner))
+    poll = asyncio.run(service.poll(uid))
+    assert poll.run_id
+    run = service.store(uid).load(poll.run_id)
+    runner.run.assert_awaited_once()
+    assert [item.status for item in run.results] == ["blocked", "passed"], run.detail
+    assert run.has_blockers and not run.acceptance_passed and "done" not in jira.transitions
+    assert "no compatible device" in run.results[0].detail
+    assert run.results[1].artifacts[0].platform == "web"
 
 
 def test_legacy_web_settings_provide_the_build_and_login_in_one_request(

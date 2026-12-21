@@ -105,12 +105,17 @@ class Revision(Record):
     sha: Annotated[str, Field(pattern=r"^([0-9a-f]{40}|[0-9a-f]{64})$")]
 
 
+EvidencePurpose = Literal["acceptance", "diagnostic"]
+
+
 class Artifact(Record):
     filename: Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,160}$")]
     kind: Literal["workbook", "screenshot", "video"]
     size: int = Field(gt=0)
     case_id: str | None = None
     platform: Platform | None = None
+    step: int | None = Field(default=None, ge=1, le=12)
+    purpose: EvidencePurpose | None = None
     attempt: int | None = None
     target: str | None = None
     ac_refs: tuple[str, ...] = ()

@@ -1,6 +1,6 @@
 # Lumon Auto Test
 
-每轮只启动一个临时 Codex CLI 会话。Lumon 领取一张 Jira 卡，固定工作区仓库的版本，准备已配置的移动端产物，并把验收上下文交给 Agent。Agent 决定如何读码、拆分用例、构建和启动应用、准备及清理数据、操作设备、复核结果和取证。Lumon 保存进度与证据，校验最终报告，再回写 Jira。
+每轮只启动一个临时 Codex CLI 会话。Lumon 领取一张 Jira 卡，固定工作区仓库的版本，并把平台配置和验收上下文交给 Agent。Agent 决定如何读码、拆分用例、构建和启动应用、准备及清理数据、操作设备、复核结果和取证。Lumon 保存进度与证据，校验最终报告，再回写 Jira。
 
 ## 开始前
 
@@ -55,12 +55,14 @@ Agent 只读固定版本，在临时副本中构建。提交代码不能证明�
 
 ```bash
 lumon auto-test progress --run-id "$RUN" --case-id TC-001 --detail "已保存草稿"
-lumon auto-test attach --run-id "$RUN" --file screen.png --case-id TC-001 --ac AC-1 --platform web --mode real
+lumon auto-test attach --run-id "$RUN" --file screen.png --case-id TC-001 --ac AC-1 --platform web --target "Portal" --step 1 --attempt 1 --purpose acceptance --mode real
 lumon auto-test schema
 lumon auto-test submit --run-id "$RUN" < report.json
 ```
 
 - 进度可省略 `--case-id`。挂载前，把文件放在提示词指定的临时目录。只传文件名，禁止路径、符号链接和硬链接。可重复 `--ac`。平台可选 `web`、`ios`、`android`。模式可选 `real` 或 `mock`。
+- `--target` 使用平台配置名。`--step` 是用例步骤序号，从 1 开始。仅在目标和步骤能唯一确定时可省略。重跑同一用例时递增 `--attempt`，同次跨端执行共用一个序号。
+- 挂载前检查截图和录屏关键帧。画面须能说明该步骤的结果。无关画面应重新采集。启动或登录受阻时，用 `--purpose diagnostic` 附上诊断画面。单色或全透明截图会被拒绝。同一文件不能在本轮内重复用于不同用例或步骤。
 - 每轮最多 240 个文件，共 1 GiB。静态 PNG 最大 16 MiB、3200 万像素。MP4 和 WebM 最大 100 MiB。Lumon 解码图片或视频首帧，检查已知凭据字节并保存 SHA-256。Agent 仍须检查画面和声音，移除敏感信息。文件校验无法判定画面内容和操作真实性。
 - 最终 JSON 由标准输入提交，最多 1 MiB。字段以 `schema` 为准。校验失败可在同一会话修正。成功后拒绝后续更新。Agent 退出前未成功提交则阻塞。
 
@@ -72,14 +74,14 @@ lumon auto-test submit --run-id "$RUN" < report.json
   "cases": [{
     "case_id": "TC-001", "ac_refs": ["AC-1"], "title": "保存草稿",
     "path": "Happy", "primary_platform": "web",
-    "steps": [{"platform": "web", "action": "选择保存"}],
+    "steps": [{"platform": "web", "target": "Portal", "action": "选择保存"}],
     "expected": "显示已保存", "actual": "显示已保存", "mode": "real", "status": "passed"
   }],
   "summary": {"language": "zh-Hans", "finding": "草稿保存成功。"}
 }
 ```
 
-从 TC-001 连续编号，最多 80 条用例。每条 AC 需有 Jira 原文或已核对的回复，并关联用例、人工检查或明确缺口。通过和失败都要有覆盖相关平台及 AC 的同模式证据。Mock 只供界面复核，不能通过真实验收。无法执行时记录 `blocked` 或 `not_run`。待复核时用 `review`。
+从 TC-001 连续编号，最多 80 条用例。每条 AC 需有 Jira 原文或已核对的回复，并关联用例、人工检查或明确缺口。通过和失败都要由最后一次执行的验收证据覆盖各目标和 AC。之前尝试、阻塞和未执行用例的附件只供诊断。Mock 只供界面复核，不能通过真实验收。无法执行时记录 `blocked` 或 `not_run`。待复核时用 `review`。
 
 邮件、短信和推播先验证发送前的步骤。仅在隔离的测试接收端验证实收。没有隔离接收端时，Agent 将实收列入 Jira 评论的人工检查项。人工检查不影响自动测试结果，也不要求回复或修改卡片状态。
 
@@ -93,7 +95,7 @@ lumon auto-test submit --run-id "$RUN" < report.json
 
 ## 报告和历史
 
-新测试直接把文字报告写入 Jira 评论。已有的 Excel 报告仍可在 Dashboard 查看和下载。Jira 发布未完成时，可以重试发布。
+新测试直接把文字报告写入 Jira 评论。附件标明用例和平台。截图与录屏须来自同一用例、平台、目标、步骤、执行次数和用途才能配对预览。已有的 Excel 报告仍可在 Dashboard 查看和下载。Jira 发布未完成时，可以重试发布。
 
 在卡片详情选择 **重置** 并确认。Lumon 会将这张卡片的所有本地执行记录、日志和证据移到工作区的 `lumon/runs/test-archive/<卡片编号>/`。重置不会修改 Jira 或启动测试。原有定时计划仍然有效，符合条件的卡片可再次被领取。
 

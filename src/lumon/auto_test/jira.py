@@ -413,7 +413,9 @@ class JiraPublisher:
             # Older local receipts may still include an Excel file.
             if artifact.kind == "workbook":
                 continue
-            if artifact.kind == "screenshot" and artifact not in selected:
+            if (
+                artifact.kind == "screenshot" or artifact.purpose == "diagnostic"
+            ) and artifact not in selected:
                 continue
             try:
                 run = await self._attachment(run, artifact)

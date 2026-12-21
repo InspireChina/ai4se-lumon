@@ -148,18 +148,37 @@ def attach(
     ac: Annotated[list[str], typer.Option("--ac")],
     platform: Annotated[str, typer.Option("--platform")],
     mode: Annotated[str, typer.Option("--mode")],
+    target: Annotated[
+        str | None, typer.Option("--target", help="Configured platform name.")
+    ] = None,
+    step: Annotated[int | None, typer.Option("--step", help="One-based case step.")] = None,
+    attempt: Annotated[int, typer.Option("--attempt", help="Case execution number.")] = 1,
+    purpose: Annotated[
+        str, typer.Option("--purpose", help="acceptance or diagnostic")
+    ] = "acceptance",
 ) -> None:
     """Archive an inbox PNG, MP4 or WebM. Repeat --ac for multiple criteria."""
     try:
         _send(
             run_id,
             Attachment.model_validate(
-                dict(file=file, case_id=case_id, ac=ac, platform=platform, mode=mode)
+                dict(
+                    file=file,
+                    case_id=case_id,
+                    ac=ac,
+                    platform=platform,
+                    mode=mode,
+                    target=target,
+                    step=step,
+                    attempt=attempt,
+                    purpose=purpose,
+                )
             ),
         )
     except ValidationError:
         typer.echo(
-            "Invalid evidence. Check the basename, case, AC, platform and real/mock mode.", err=True
+            "Check evidence file, case, AC, platform, mode, target, step, attempt and purpose.",
+            err=True,
         )
         raise typer.Exit(1) from None
 

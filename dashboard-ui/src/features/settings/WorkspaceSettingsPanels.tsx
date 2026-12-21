@@ -142,7 +142,7 @@ export function WorkspaceSettingsPanels({
     ]} />
     {tests && <div className="panel settings-panel auto-test-settings-panel shared-platforms"
       hidden={section !== "auto-delivery" && section !== "auto-test" && section !== "general"}>
-      <AutoTestPlatforms profiles={tests.platforms ?? []} version={tests.platforms_version}
+      <AutoTestPlatforms profiles={tests.platforms ?? []} version={tests.platforms_version} previews={tests.fetch_url_previews}
         repositories={tests.registered_repositories ?? []} onDirtyChange={setPlatformDirty}
         onSave={(platforms, platforms_version) => saveAutoTest({ platforms, platforms_version })} />
     </div>}

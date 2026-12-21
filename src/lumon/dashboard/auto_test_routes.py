@@ -7,12 +7,14 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import sys
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
@@ -63,10 +65,23 @@ from lumon.errors import InvalidInputError, LumonError, PreflightError, Workspac
 from lumon.workspace.settings import WorkspaceSettings, validate_auto_test_settings
 
 
+def _fetch_url_preview(url: str) -> str:
+    # Credentials and signed query strings stay in encrypted storage. Unknown paths
+    # can themselves be bearer links, so only show recognizable download paths.
+    parsed = urlsplit(url)
+    origin = "https://" + parsed.netloc.rsplit("@", 1)[-1]
+    if re.fullmatch(r"/repos/[\w.-]+/[\w.-]+/actions/workflows/[\w.-]+", parsed.path):
+        return origin + parsed.path
+    if re.fullmatch(r"/[\w.-]+\.(?:apk|ipa|zip|tar\.gz)", parsed.path, re.IGNORECASE):
+        return origin + parsed.path
+    return origin + "/…"
+
+
 class PlatformControls(AutoTestControls):
     qa_environments: dict[TestEnvironment, ApprovedOrigins]
     registered_repositories: tuple[str, ...]
     platforms_version: str
+    fetch_url_previews: dict[str, dict[str, str]]
 
 
 class AutoTestLaunch(Record):
@@ -209,12 +224,15 @@ def add_auto_test_routes(
     ) -> PlatformControls:
         stored = service.settings_store.load_test_platforms(workspace_id)
         profiles = stored.platforms if stored.platforms is not None else platform_profiles(settings)
+        previews: dict[str, dict[str, str]] = {}
         fingerprint = hashlib.sha256()
         for profile in profiles:
             fingerprint.update(profile.model_dump_json().encode())
             for env in profile.environments:
                 if env.fetch_url:
-                    fingerprint.update(env.fetch_url.get_secret_value().encode())
+                    url = env.fetch_url.get_secret_value()
+                    fingerprint.update(url.encode())
+                    previews.setdefault(profile.name, {})[env.name] = _fetch_url_preview(url)
         fingerprint.update(json.dumps(settings.qa_environments, sort_keys=True).encode())
         return PlatformControls(
             qa_environments=settings.qa_environments,
@@ -222,6 +240,7 @@ def add_auto_test_routes(
                 repo.name for repo in Sources(workspace, "settings").registered()
             ),
             platforms_version=fingerprint.hexdigest(),
+            fetch_url_previews=previews,
             enabled=settings.enabled,
             schedule_expression=settings.schedule_expression,
             jira_site=settings.jira_site,

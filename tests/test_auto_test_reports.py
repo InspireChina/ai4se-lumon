@@ -18,13 +18,20 @@ from lumon.auto_test.control import Progress, RunControl, Submit, send
 from lumon.auto_test.diagnostics import TestRedactor as Redactor
 from lumon.auto_test.evidence import Attachment
 from lumon.auto_test.jira import JiraIssue
-from lumon.auto_test.jira_report import comment_body
+from lumon.auto_test.jira_report import comment_body, previews
+from lumon.auto_test.jira_report import report as jira_report
 from lumon.auto_test.model import TestRun as Receipt
 from lumon.auto_test.store import RunStore
 from lumon.errors import PreflightError
 
 _SECRET = uuid4().hex
 _ENCODED = base64.b64encode(_SECRET.encode()).decode()
+
+
+def _screenshot(path: Path, color: str = "blue") -> None:
+    image = Image.new("RGB", (32, 20), "white")
+    image.paste(color, (4, 4, 24, 12))
+    image.save(path)
 
 
 @pytest.fixture
@@ -42,7 +49,7 @@ def worker(tmp_path: Path) -> RunControl:
     inbox = tmp_path / "inbox"
     inbox.mkdir()
     (store.directory(receipt.run_id) / "evidence").mkdir()
-    Image.new("RGB", (32, 20)).save(inbox / "proof.png")
+    _screenshot(inbox / "proof.png")
     return RunControl(
         store,
         receipt,
@@ -257,7 +264,7 @@ def test_cross_platform_case_needs_evidence_from_both_ends(worker: RunControl, m
             await asyncio.to_thread(send, uid, _FILE)
             with pytest.raises(PreflightError, match="evidence"):
                 await asyncio.to_thread(send, uid, report)
-            Image.new("RGB", (36, 24)).save(worker.inbox / "mobile.png")
+            _screenshot(worker.inbox / "mobile.png", "green")
             proof = _FILE.model_copy(update={"platform": mobile, "file": "mobile.png"})
             await asyncio.to_thread(send, uid, proof)
             await asyncio.to_thread(send, uid, report)
@@ -308,6 +315,11 @@ def test_attachment_retry_and_evidence_integrity(worker: RunControl) -> None:
                 {"platform": "android"},
                 {"mode": "mock"},
                 {"mode": "mock", "case_id": "TC-002"},
+                {"case_id": "TC-002"},
+                {"attempt": 2},
+                {"step": 2},
+                {"purpose": "diagnostic"},
+                {"ac": ("AC-2",)},
             ):
                 with pytest.raises(PreflightError):
                     await asyncio.to_thread(send, uid, _FILE.model_copy(update=changes))
@@ -342,3 +354,133 @@ def test_qa_variables_are_private_to_worker(
         inspect_preflight(settings, codex=Mock(), repositories=frozenset(), environment=os.environ)
     )
     assert _SECRET not in report.model_dump_json() and _ENCODED not in report.model_dump_json()
+
+
+@pytest.mark.parametrize("color", ["white", "black", "transparent"])
+def test_blank_screenshot_is_rejected_before_it_can_count(worker: RunControl, color: str) -> None:
+    fill = (255, 255, 255, 0) if color == "transparent" else color
+    Image.new("RGBA", (32, 32), fill).save(worker.inbox / "proof.png")
+
+    async def check() -> None:
+        async with worker.listen():
+            with pytest.raises(PreflightError, match="Blank screenshot"):
+                await asyncio.to_thread(send, worker.run.run_id, _FILE)
+            _screenshot(worker.inbox / "proof.png")
+            await asyncio.to_thread(send, worker.run.run_id, _FILE)
+            await asyncio.to_thread(send, worker.run.run_id, _submit())
+
+    asyncio.run(check())
+    assert len(worker.run.artifacts) == 1
+
+
+def test_evidence_must_match_the_configured_target_and_step(worker: RunControl) -> None:
+    worker.targets = frozenset({("web", "Portal"), ("web", "Admin")})
+    uid = worker.run.run_id
+    steps = [
+        dict(platform="web", target="Portal", action="Save"),
+        dict(platform="web", target="Admin", action="Check saved draft"),
+    ]
+
+    async def check() -> None:
+        async with worker.listen():
+            for target in (None, "Unknown"):
+                with pytest.raises(PreflightError, match="target"):
+                    await asyncio.to_thread(send, uid, _FILE.model_copy(update={"target": target}))
+            portal = _FILE.model_copy(update={"target": "Portal", "step": 1})
+            await asyncio.to_thread(send, uid, portal)
+            with pytest.raises(PreflightError, match="step"):
+                await asyncio.to_thread(send, uid, _submit(steps=steps[::-1]))
+            with pytest.raises(PreflightError, match="every target"):
+                await asyncio.to_thread(send, uid, _submit(steps=steps))
+            _screenshot(worker.inbox / "admin.png", "red")
+            admin = _FILE.model_copy(update={"file": "admin.png", "target": "Admin", "step": 2})
+            await asyncio.to_thread(send, uid, admin)
+            await asyncio.to_thread(send, uid, _submit(steps=steps))
+
+    asyncio.run(check())
+    assert [(a.step, a.target) for a in worker.run.artifacts] == [(1, "Portal"), (2, "Admin")]
+    assert previews(worker.run) == (worker.run.artifacts[1],)
+
+
+def test_diagnostic_and_previous_attempt_cannot_prove_a_pass(worker: RunControl) -> None:
+    uid = worker.run.run_id
+
+    async def check() -> None:
+        async with worker.listen():
+            await asyncio.to_thread(send, uid, _FILE)
+            _screenshot(worker.inbox / "blocked.png", "red")
+            blocked = _FILE.model_copy(
+                update={"file": "blocked.png", "attempt": 2, "purpose": "diagnostic"}
+            )
+            await asyncio.to_thread(send, uid, blocked)
+            for status in ("passed", "failed"):
+                with pytest.raises(PreflightError, match="acceptance evidence"):
+                    await asyncio.to_thread(send, uid, _submit(status=status))
+            await asyncio.to_thread(send, uid, _submit(status="blocked"))
+
+    asyncio.run(check())
+    run = worker.store.load(uid)
+    assert all(a.purpose == "diagnostic" for a in run.artifacts)
+    assert not run.results[0].observations[0].visible
+    assert previews(run) == (run.artifacts[-1],)
+    assert "Diagnostic" in comment_body(run, "marker")
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg unavailable")
+@pytest.mark.parametrize("scenario", ["paired", "platform", "step", "attempt"])
+def test_jira_preview_is_one_capture_group(worker: RunControl, scenario: str) -> None:
+    worker.platforms = frozenset({"web", "android"})
+    worker.targets = frozenset({("web", "Portal"), ("android", "App")})
+    uid = worker.run.run_id
+    clip = worker.inbox / "flow.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=32x32:duration=1",
+            "-c:v",
+            "mpeg4",
+            str(clip),
+        ],
+        check=True,
+    )
+    steps = [dict(platform="web", action="Save")]
+    if scenario in {"step", "platform"}:
+        steps.append(dict(platform="android" if scenario == "platform" else "web", action="Open"))
+
+    async def check() -> None:
+        async with worker.listen():
+            video = _FILE.model_copy(
+                update={"file": clip.name, "platform": steps[-1]["platform"], "step": len(steps)}
+            )
+            await asyncio.to_thread(send, uid, video)
+            screen = _FILE.model_copy(
+                update={"step": 1, "attempt": 2 if scenario == "attempt" else 1}
+            )
+            await asyncio.to_thread(send, uid, screen)
+            await asyncio.to_thread(send, uid, _submit(steps=steps))
+
+    asyncio.run(check())
+    run = worker.store.load(uid)
+    worker.store.verify_evidence(run)
+    files = previews(run)
+    assert len(files) == (2 if scenario == "paired" else 1)
+    assert {a.step for a in files} == {len(steps)}
+    assert {a.platform for a in files} == {steps[-1]["platform"]}
+    if scenario in {"attempt", "platform"}:
+        assert run.results[0].observations[0].recording is None
+    if scenario == "attempt":
+        assert files[0].attempt == 2 and files[0].kind == "screenshot"
+        assert run.artifacts[0].purpose == "diagnostic"
+    run.jira.attachments.update({a.filename: str(i) for i, a in enumerate(run.artifacts, 1)})
+    rendered = jira_report(run, "marker")
+    assert len(rendered.links) == len(files)
+    for caption, link in rendered.links:
+        assert "TC-001 · Save draft" in caption
+        assert ("Android · App" if scenario == "platform" else "Web · Portal") in caption
+        assert f"Step {len(steps)}" in caption
+        assert any(link.endswith("/" + run.jira.attachments[f.filename]) for f in files)

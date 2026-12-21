@@ -11,9 +11,9 @@ from uuid import uuid4
 from PIL import Image
 from pydantic import Field
 
-from lumon.auto_test.config import Platform
+from lumon.auto_test.config import Platform, ProfileName
 from lumon.auto_test.diagnostics import TestRedactor
-from lumon.auto_test.model import Artifact, Record, TestRun
+from lumon.auto_test.model import Artifact, EvidencePurpose, Record, TestRun
 from lumon.auto_test.process import command
 from lumon.auto_test.report import Mode
 from lumon.errors import PreflightError
@@ -27,6 +27,10 @@ class Attachment(Record):
     case_id: str = Field(pattern=r"^TC-0(?:0[1-9]|[1-7][0-9]|80)$")
     platform: Platform
     mode: Mode
+    target: ProfileName | None = None
+    step: int | None = Field(default=None, ge=1, le=12)
+    attempt: int = Field(default=1, ge=1, le=999)
+    purpose: EvidencePurpose = "acceptance"
     ac: tuple[Annotated[str, Field(pattern=r"^AC-[1-9][0-9]*$")], ...] = Field(
         min_length=1, max_length=12
     )
@@ -66,6 +70,9 @@ def _check_png(path: Path) -> None:
             image.verify()
         with Image.open(path, formats=["PNG"]) as image:
             image.load()
+            rgba = image.convert("RGBA")
+            if not rgba.getbbox() or rgba.getcolors(maxcolors=1) is not None:
+                raise PreflightError("Blank screenshot. Capture the visible test result again.")
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
         raise PreflightError("Invalid PNG screenshot.") from exc
 
@@ -92,12 +99,19 @@ async def archive(
                 continue
             if item.simulated != simulated:
                 raise PreflightError("Cannot change the mode of attached evidence.")
-            if (item.case_id, item.platform, item.ac_refs) == (
-                request.case_id,
-                request.platform,
-                request.ac,
+            if (
+                item.case_id == request.case_id
+                and item.platform == request.platform
+                and item.target == request.target
+                and item.step == request.step
+                and item.attempt == request.attempt
+                and item.purpose == request.purpose
+                and set(item.ac_refs) == set(request.ac)
             ):
                 return item
+            raise PreflightError(
+                "Evidence already attached. Capture a new file for this case and step."
+            )
         if screenshot:
             await asyncio.to_thread(_check_png, path)
         else:
@@ -131,6 +145,10 @@ async def archive(
             size=path.stat().st_size,
             case_id=request.case_id,
             platform=request.platform,
+            target=request.target,
+            step=request.step,
+            attempt=request.attempt,
+            purpose=request.purpose,
             ac_refs=request.ac,
             simulated=simulated,
             sha256=digest,

@@ -1,4 +1,4 @@
-import { Plus, Trash2, X } from "lucide-react";
+import { Pencil, Plus, Trash2, X } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { IconTile } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
@@ -103,19 +103,36 @@ function StartupCommandField({ environment, label, onChange }: {
   </label>;
 }
 
-export function BuildCommandField({ environment, labels, disabled, onChange }: {
+export function BuildCommandField({ environment, preview, labels, disabled, onChange }: {
+  preview?: string;
   environment: Environment; labels: PlatformLabels; disabled: boolean;
   onChange: (patch: Partial<Environment>) => void;
 }): React.JSX.Element {
+  const [replacing, setReplacing] = useState(false);
   const saved = environment.fetch_url === "**********";
+  const url = saved ? "" : environment.fetch_url ?? "";
+  const privateUrl = /[@?#]/.test(url);
   return <>
-    <label className="at-card-field">
-      <span className="at-field-title">{labels.fetchUrl}</span>
-      <input className="text-input mono" type="password" autoComplete="new-password" spellCheck={false}
-        disabled={disabled} maxLength={4096} placeholder={labels.optionalUrl} value={environment.fetch_url ?? ""}
-        onFocus={event => { if (saved) event.currentTarget.select(); }}
-        onChange={event => onChange({ fetch_url: event.target.value || null })} />
-    </label>
+    {saved && preview && !replacing ? (
+      <div className="at-card-field">
+        <span className="at-field-title">{labels.fetchUrl}</span>
+        <div className="at-fetch-preview">
+          <code className="mono">{preview}</code>
+          <button type="button" className="button at-icon-button" disabled={disabled}
+            aria-label={labels.replaceUrl} title={labels.replaceUrl} onClick={() => setReplacing(true)}>
+            <Pencil size={15} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+    ) : (
+      <label className="at-card-field">
+        <span className="at-field-title">{labels.fetchUrl}</span>
+        <input className="text-input mono" type={privateUrl ? "password" : "url"} autoComplete="off" spellCheck={false}
+          disabled={disabled} maxLength={4096} placeholder={saved ? labels.replaceUrl : labels.optionalUrl}
+          value={url} autoFocus={replacing} onBlur={() => setReplacing(false)}
+          onChange={event => onChange({ fetch_url: event.target.value || null })} />
+      </label>
+    )}
     {saved && <button className="button button-secondary at-switch-build" type="button" disabled={disabled}
       onClick={() => onChange({ fetch_url: null })}>{labels.localBuild}</button>}
     {!environment.fetch_url?.trim() && <label className="at-card-field">
@@ -160,7 +177,8 @@ function SetupFields({ steps, labels: l, onChange }: {
   </div>;
 }
 
-export function PlatformEditor({ initial, mode, labels: l, names, repositories, saving, saveError, saveLabel, onSave, onCancel }: {
+export function PlatformEditor({ initial, previews, mode, labels: l, names, repositories, saving, saveError, saveLabel, onSave, onCancel }: {
+  previews?: Record<string, string>;
   initial: Profile; mode: PlatformEditorMode; labels: PlatformLabels; names: string[]; repositories: string[]; saving: boolean;
   saveError?: string; saveLabel: string; onSave: (profile: Profile) => void; onCancel: () => void;
 }): React.JSX.Element {
@@ -282,7 +300,7 @@ export function PlatformEditor({ initial, mode, labels: l, names, repositories, 
               </label>
             </div>
             {isMobile ? (
-              <BuildCommandField environment={environment} labels={l} disabled={saving} onChange={editEnvironment} />
+              <BuildCommandField key={environment.name} environment={environment} preview={previews?.[environment.name]} labels={l} disabled={saving} onChange={editEnvironment} />
             ) : (
               <>
                 <label><span>{l.appUrl}</span>

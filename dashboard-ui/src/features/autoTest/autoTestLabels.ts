@@ -67,7 +67,7 @@ export const messages = {
     checkEnvironment: "Check environment", checkingEnvironment: "Checking environment…",
     ready: "Ready", skipped: "Skipped", restricted: "Restricted", missing: "Missing",
     all: "All statuses", noMatch: "No matching test runs",
-    step: "Step",
+    step: "Step", diagnosticOnly: "Diagnostic only",
     blockedOrigins: "Blocked origins", log: "Run log", logLoading: "Loading log…", logFailed: "The run log is unavailable.",
   },
   "zh-TW": {
@@ -138,7 +138,7 @@ export const messages = {
     checkEnvironment: "環境體檢", checkingEnvironment: "正在檢查環境…",
     ready: "就緒", skipped: "略過", restricted: "受限", missing: "未設定",
     all: "全部狀態", noMatch: "沒有符合條件的測試記錄",
-    step: "步驟",
+    step: "步驟", diagnosticOnly: "僅供診斷",
     blockedOrigins: "已攔截的來源", log: "執行日誌", logLoading: "正在載入日誌…", logFailed: "無法讀取執行日誌",
   },
   "zh-CN": {
@@ -209,7 +209,7 @@ export const messages = {
     checkEnvironment: "环境体检", checkingEnvironment: "正在检查环境…",
     ready: "就绪", skipped: "跳过", restricted: "受限", missing: "未设置",
     all: "全部状态", noMatch: "没有符合条件的测试记录",
-    step: "步骤",
+    step: "步骤", diagnosticOnly: "仅供诊断",
     blockedOrigins: "已拦截的来源", log: "执行日志", logLoading: "正在加载日志…", logFailed: "无法读取执行日志",
   },
 };

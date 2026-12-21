@@ -192,7 +192,7 @@ it.each([
     expect(dialog.querySelector(`.at-dialog-heading .lucide-${platform}`)).not.toBeNull();
     expect(Array.from(dialog.querySelectorAll("label > span"), span => span.textContent))
       .toEqual(["Platform", "Workspace repository", "Fetch URL", "Build command"]);
-    expect(dialog.querySelector("input:not([type=password]), .at-setup")).toBeNull();
+    expect(dialog.querySelector("input:not([type=url]), .at-setup")).toBeNull();
     expect(dialog.querySelector("form")?.checkValidity()).toBe(false);
     await act(async () => select(dialog.querySelectorAll("select")[1], "mbpass-app"));
     expect(dialog.querySelector("textarea")!.required).toBe(false);
@@ -252,7 +252,7 @@ it("edits only the selected iOS build command and keeps existing accounts, overr
       .toEqual(["Environment", "Workspace repository", "Fetch URL", "Build command"]);
     await act(async () => select(dialog.querySelector("select")!, "1"));
     expect(dialog.querySelector("textarea")?.value).toBe("yarn build:uat");
-    expect(dialog.querySelector("input:not([type=password]), .at-setup")).toBeNull();
+    expect(dialog.querySelector("input:not([type=url]), .at-setup")).toBeNull();
     await act(async () => edit(dialog.querySelector("textarea")!, "yarn prepare\nyarn build:uat"));
     await act(async () => button(dialog, "Save").click());
     expect(onSave).toHaveBeenLastCalledWith([{ ...ios, environments: [
@@ -277,7 +277,7 @@ it("saves an Android Fetch URL without a build command", async () => {
     await act(async () => select(dialog.querySelector("select")!, "android"));
     await act(async () => select(dialog.querySelectorAll("select")[1], "mobile"));
     const url = "https://files.example.test/mobile.apk";
-    await act(async () => edit(dialog.querySelector('input[type="password"]')!, url));
+    await act(async () => edit(dialog.querySelector('input[type="url"]')!, url));
     expect(dialog.querySelector("textarea")).toBeNull();
     await act(async () => button(dialog, "Save").click());
     expect(onSave).toHaveBeenCalledWith([expect.objectContaining({
@@ -309,5 +309,42 @@ it("switches a saved APK download to its existing local command without changing
     expect(onSave).toHaveBeenCalledWith([{ ...android, environments: [{ ...dev, fetch_url: null }, uat] }], "v1");
   } finally {
     await act(async () => root.unmount());
+  }
+});
+
+it("shows saved links by environment and never substitutes the preview for the secret", async () => {
+  const node = document.createElement("div");
+  document.body.append(node);
+  const root = createRoot(node);
+  const onSave = vi.fn(async () => true);
+  const dev = { ...newEnvironment("DEV", "development"), fetch_url: "**********" };
+  const uat = { ...newEnvironment("UAT", "uat"), fetch_url: "**********" };
+  const mobile = { name: "App", platform: "android" as const, repository: "mobile", environments: [dev, uat] };
+  const previews = { App: { DEV: "https://api.example.test/repos/team/mobile/actions/workflows/android-dev.yml",
+    UAT: "https://files.example.test/app.apk" } };
+  try {
+    await act(async () => root.render(<I18nProvider><AutoTestPlatforms profiles={[mobile]} version="v1"
+      previews={previews} repositories={["mobile"]} onSave={onSave} onDirtyChange={vi.fn()} /></I18nProvider>));
+    await act(async () => button(node, "Download · App").click());
+    expect(node.querySelector("article code")?.textContent).toBe(previews.App.DEV);
+    await act(async () => button(node, "Edit platform · App").click());
+    const dialog = node.querySelector("dialog")!;
+    expect(dialog.querySelector("code")?.textContent).toBe(previews.App.DEV);
+    await act(async () => select(dialog.querySelector("select")!, "1"));
+    expect(dialog.querySelector("code")?.textContent).toBe(previews.App.UAT);
+    await act(async () => button(dialog, "Replace URL").click());
+    const input = dialog.querySelector("input")!;
+    expect(input.value).toBe("");
+    await act(async () => input.blur());
+    expect(dialog.querySelector("code")?.textContent).toBe(previews.App.UAT);
+    await act(async () => button(dialog, "Replace URL").click());
+    const url = "https://files.example.test/new.apk?signature=fixture";
+    await act(async () => edit(dialog.querySelector("input")!, url));
+    expect(dialog.querySelector("input")?.type).toBe("password");
+    await act(async () => button(dialog, "Save").click());
+    expect(onSave).toHaveBeenCalledWith([{ ...mobile, environments: [dev, { ...uat, fetch_url: url }] }], "v1");
+  } finally {
+    await act(async () => root.unmount());
+    node.remove();
   }
 });

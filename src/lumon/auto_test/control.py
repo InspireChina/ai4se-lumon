@@ -17,8 +17,8 @@ from lumon.auto_test.config import Platform
 from lumon.auto_test.diagnostics import TestRedactor, redact_diagnostic
 from lumon.auto_test.evidence import Attachment, archive
 from lumon.auto_test.jira import JiraIssue
-from lumon.auto_test.model import Record, TestRun, Text
-from lumon.auto_test.report import Submission, accept_report
+from lumon.auto_test.model import PlatformTarget, Record, TestRun, Text
+from lumon.auto_test.report import Submission, accept_report, resolve_target
 from lumon.auto_test.store import RunStore
 from lumon.errors import PreflightError
 from lumon.tools.storage import file_lock
@@ -97,6 +97,7 @@ class RunControl:
     platforms: frozenset[Platform]
     inbox: Path
     redact: TestRedactor
+    targets: frozenset[PlatformTarget] = frozenset()
     _closed: bool = False
 
     @asynccontextmanager
@@ -166,6 +167,10 @@ class RunControl:
         elif isinstance(request, Attachment):
             if self.platforms and request.platform not in self.platforms:
                 raise PreflightError("Use a configured test platform.")
+            target = resolve_target(request.platform, request.target, self.targets)
+            if target and self.redact(target) != target:
+                raise PreflightError("Use a credential-free platform name.")
+            request = request.model_copy(update={"target": target})
             evidence = self.store.directory(run.run_id) / "evidence"
             receipt = await archive(run, request, self.inbox, evidence, self.redact)
             if receipt in run.pending_evidence:
@@ -186,7 +191,7 @@ class RunControl:
                 raise PreflightError(
                     f"Invalid report at {location or 'root'} ({error['type']})."
                 ) from None
-            updated = accept_report(run, report, self.issue, self.platforms)
+            updated = accept_report(run, report, self.issue, self.platforms, self.targets)
         self._check_active()
         self.store.save(updated)
         self.run = updated

@@ -18,7 +18,8 @@ function platformSource(profile: Profile, labels: PlatformLabels) {
   return { icon: Terminal, label: labels.build };
 }
 
-export function AutoTestPlatforms({ profiles, version, repositories, onSave, onDirtyChange }: {
+export function AutoTestPlatforms({ profiles, version, previews, repositories, onSave, onDirtyChange }: {
+  previews?: Record<string, Record<string, string>>;
   profiles: Profile[]; version?: string; repositories: string[]; onSave: (profiles: Profile[], version?: string) => Promise<boolean>;
   onDirtyChange: (dirty: boolean) => void;
 }): React.JSX.Element {
@@ -119,7 +120,7 @@ export function AutoTestPlatforms({ profiles, version, repositories, onSave, onD
               <input className="text-input mono" value={environment.startup_command} disabled={saving}
                 maxLength={1024} spellCheck={false} onChange={e => updateDefault(index, { startup_command: e.target.value })} />
             </label>
-          </> : <BuildCommandField environment={environment} labels={l} disabled={saving}
+          </> : <BuildCommandField environment={environment} preview={previews?.[profile.name]?.[environment.name]} labels={l} disabled={saving}
             onChange={patch => updateDefault(index, patch)} />}
         </div>
       </article>;
@@ -134,6 +135,7 @@ export function AutoTestPlatforms({ profiles, version, repositories, onSave, onD
       </button>
     </div>}
     {editing && <PlatformEditor mode={editing.mode}
+      previews={previews?.[current[editing.index]?.name]}
       initial={current[editing.index] ?? blank} names={current.filter((_, index) => index !== editing.index).map(p => p.name)}
       repositories={repositories} labels={l} saving={saving} saveError={saveError} saveLabel={modified ? l.savePlatforms : l.save}
       onCancel={() => { setSaveError(undefined); setEditing(null); }}

@@ -24,6 +24,8 @@ class _Labels:
     more: str
     screenshot: str
     video: str
+    diagnostic: str
+    step: str
     missing: str
     manual: str
     manual_note: str
@@ -43,6 +45,8 @@ _EN = _Labels(
     "More details in Lumon",
     "Screenshot",
     "Recording",
+    "Diagnostic",
+    "Step",
     "available in Lumon",
     "Manual checks",
     "Auto Test did not run or count these steps. No reply or status update is needed for them.",
@@ -61,6 +65,8 @@ _HANT = _Labels(
     "其餘內容請見 Lumon",
     "截圖",
     "錄影",
+    "診斷",
+    "步驟",
     "可在 Lumon 查看",
     "手動驗收",
     "以下項目由人工核對，不計入自動測試結果，無需回覆或更新狀態。",
@@ -79,6 +85,8 @@ _HANS = _Labels(
     "其余内容请见 Lumon",
     "截图",
     "录屏",
+    "诊断",
+    "步骤",
     "可在 Lumon 查看",
     "手动验收",
     "以下项目由人工核对，不计入自动测试结果，无需回复或更新状态。",
@@ -106,12 +114,19 @@ def previews(run: TestRun) -> tuple[Artifact, ...]:
     if not case or not case.artifacts:
         return ()
     if case.artifacts[-1].sha256:
-        # Independently attached screenshots and clips have distinct generated names.
-        return tuple(
-            next(file for file in reversed(case.artifacts) if file.kind == kind)
-            for kind in ("screenshot", "video")
-            if any(file.kind == kind for file in case.artifacts)
+        # Old independent uploads lack a step or attempt. Never infer a pair from order.
+        last = max(
+            reversed(case.artifacts),
+            key=lambda f: (f.purpose == "acceptance", f.attempt or 0, f.step or 0),
         )
+        if last.step is None or last.attempt is None:
+            return (last,)
+        group = (last.platform, last.target, last.step, last.attempt, last.purpose)
+        selected: dict[str, Artifact] = {}
+        for file in case.artifacts:
+            if (file.platform, file.target, file.step, file.attempt, file.purpose) == group:
+                selected[file.kind] = file
+        return tuple(selected.values())
     last = case.artifacts[-1]
     return tuple(
         a
@@ -242,14 +257,33 @@ def _files(run: TestRun, labels: _Labels) -> list[tuple[str, Artifact]]:
     files: list[tuple[str, Artifact]] = []
     if run.summary and not selected:
         return files
+    titles = (
+        {
+            result.case_id: _short(case.title, 90)
+            for case, result in zip(run.report.cases, run.results, strict=False)
+        }
+        if run.report
+        else {}
+    )
     for case in run.primary_results:
         for file in reversed(case.artifacts):
             if file not in selected and (selected or file.kind != "video"):
                 continue
             name = labels.screenshot if file.kind == "screenshot" else labels.video
-            scope = " · Mock" if case.simulated else ""
-            target = f" · [{_plain(file.target)}]" if file.target else ""
-            files.append((f"{name} · {case.case_id}{scope}{target}", file))
+            caption = [
+                name,
+                case.case_id,
+                titles.get(case.case_id),
+                _PLATFORMS[file.platform] if file.platform else None,
+                _plain(file.target) if file.target else None,
+                f"{labels.step} {file.step}" if file.step else None,
+                f"#{file.attempt}" if file.attempt and file.attempt > 1 else None,
+                "Mock" if case.simulated else None,
+                labels.diagnostic
+                if file.purpose == "diagnostic" or case.status in {"blocked", "not_run"}
+                else None,
+            ]
+            files.append((" · ".join(part for part in caption if part), file))
     return files[:3]
 
 

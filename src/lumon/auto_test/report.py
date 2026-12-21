@@ -18,6 +18,7 @@ from lumon.auto_test.model import (
     JiraInquiry,
     ManualCheck,
     Observation,
+    PlatformTarget,
     Record,
     StorySummary,
     TestRun,
@@ -79,6 +80,39 @@ def _traceability(report: Submission, issue: JiraIssue) -> None:
         raise PreflightError("Provide test results or explain what blocked testing.")
 
 
+def resolve_target(
+    platform: Platform, name: str | None, targets: frozenset[PlatformTarget]
+) -> str | None:
+    if not targets or (platform, name) in targets:
+        return name
+    choices = [target for kind, target in targets if kind == platform]
+    if name is None and len(choices) == 1:
+        return choices[0]
+    raise PreflightError("Specify the configured target name for this platform.")
+
+
+def _bind_file(case: ReportedCase, file: Artifact, attempt: int) -> Artifact:
+    if file.simulated != (case.mode == "mock") or not set(file.ac_refs) <= set(case.ac_refs):
+        raise PreflightError("Evidence mode or AC does not match the case.")
+    matches = [
+        index
+        for index, step in enumerate(case.steps, 1)
+        if (step.platform, step.target) == (file.platform, file.target)
+        and (file.step is None or file.step == index)
+    ]
+    if len(matches) != 1:
+        raise PreflightError(
+            f"{case.case_id}: evidence must identify one matching step, platform and target."
+        )
+    diagnostic = file.attempt != attempt or case.status in {"blocked", "not_run"}
+    return file.model_copy(
+        update={
+            "step": matches[0],
+            "purpose": "diagnostic" if diagnostic else file.purpose,
+        }
+    )
+
+
 def _result(
     case: ReportedCase, artifacts: tuple[Artifact, ...], platforms: frozenset[Platform]
 ) -> CaseResult:
@@ -89,29 +123,39 @@ def _result(
         platforms and not set(case.platforms) <= platforms
     ):
         raise PreflightError("Check the primary platform and configured test platforms.")
-    refs = set(case.ac_refs)
-    for file in artifacts:
-        if (
-            file.simulated != simulated
-            or file.platform not in case.platforms
-            or not set(file.ac_refs) <= refs
-        ):
-            raise PreflightError("Evidence mode, platform or AC does not match the case.")
-    observed = case.status in {"passed", "failed"}
-    if observed:
-        captured = {ref for file in artifacts for ref in file.ac_refs}
-        if captured != refs or not set(case.platforms) <= {file.platform for file in artifacts}:
-            raise PreflightError("Attach evidence for every tested platform and AC.")
-    recording = next((a.filename for a in artifacts if a.kind == "video"), None)
+    attempt = max((file.attempt or 1 for file in artifacts), default=1)
+    artifacts = tuple(_bind_file(case, file, attempt) for file in artifacts)
+    proof = [file for file in artifacts if file.purpose == "acceptance"]
+    if case.status in {"passed", "failed"}:
+        captured = {ref for file in proof for ref in file.ac_refs}
+        covered = {(file.platform, file.target) for file in proof}
+        if captured != set(case.ac_refs) or not set(case.targets()) <= covered:
+            raise PreflightError(
+                "Attach acceptance evidence for every target and AC in the latest attempt."
+            )
+    primary = max(
+        (file for file in reversed(proof) if file.platform == case.primary_platform),
+        key=lambda file: file.step or 0,
+        default=None,
+    )
+    recording = next(
+        (
+            file.filename
+            for file in reversed(proof)
+            if primary and file.kind == "video" and file.step == primary.step
+        ),
+        None,
+    )
     observation = Observation(
         platform=case.primary_platform,
         expected=case.expected,
         actual=case.actual,
         matched=case.status == "passed",
-        visible=bool(artifacts),
+        visible=primary is not None,
+        target=primary.target if primary else None,
         video_seconds=None,
         recording=recording,
-        attempt=1,
+        attempt=attempt,
     )
     return CaseResult(
         case_id=case.case_id,
@@ -124,7 +168,11 @@ def _result(
 
 
 def accept_report(
-    run: TestRun, submission: Submission, issue: JiraIssue, platforms: frozenset[Platform]
+    run: TestRun,
+    submission: Submission,
+    issue: JiraIssue,
+    platforms: frozenset[Platform],
+    targets: frozenset[PlatformTarget],
 ) -> TestRun:
     _traceability(submission, issue)
     results: list[CaseResult] = []
@@ -132,6 +180,11 @@ def accept_report(
     for index, case in enumerate(submission.cases, 1):
         if case.case_id != f"TC-{index:03d}":
             raise PreflightError("Number cases consecutively from TC-001.")
+        steps = tuple(
+            step.model_copy(update={"target": resolve_target(step.platform, step.target, targets)})
+            for step in case.steps
+        )
+        case = case.model_copy(update={"steps": steps})
         files = tuple(a for a in run.pending_evidence if a.case_id == case.case_id)
         results.append(_result(case, files, platforms))
         cases.append(Case.model_validate(case.model_dump(include=set(Case.model_fields))))
@@ -143,7 +196,10 @@ def accept_report(
     ):
         raise PreflightError("Select a preview case with attached evidence.")
     if not summary.preview_case:
-        preview = next((r.case_id for r in results if r.artifacts), None)
+        preview = next(
+            (r.case_id for r in results if any(f.purpose == "acceptance" for f in r.artifacts)),
+            next((r.case_id for r in results if r.artifacts), None),
+        )
         summary = summary.model_copy(update={"preview_case": preview})
     if submission.questions and run.pilot:
         raise PreflightError("Questions are disabled for this run. Record the gaps instead.")

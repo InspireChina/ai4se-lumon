@@ -684,7 +684,7 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("keeps superseded cases outside total
     case_id: "TC-007", title: "Verify draft", status: "passed", detail: "OK", path: "Happy",
     primary_platform: "web", platforms: ["web"], ac_refs: ["AC-3"], preconditions: "", test_data: "",
     steps: [], expected: "Saved", observations: [], artifacts: [
-      { kind: "video", case_id: "TC-007", platform: "web", filename: "test.webm", attempt: 1 },
+      { kind: "video", case_id: "TC-007", platform: "web", filename: "test.webm", step: 2, attempt: 2, purpose: "diagnostic", target: "Portal" },
       { kind: "screenshot", case_id: "TC-007", platform: "web", filename: "test.png", attempt: 1 },
     ],
   };
@@ -714,6 +714,8 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("keeps superseded cases outside total
     expect(mount.textContent).not.toContain("private-model");
     const preview = mount.querySelector<HTMLButtonElement>(".auto-test-row .auto-test-file-preview")!;
     expect(preview.getAttribute("aria-label")).toContain(copy.previewVideo);
+    expect(preview.title).toContain(`Verify draft · Web · Portal · ${copy.step} 2 · #2 · ${copy.diagnosticOnly}`);
+    expect(preview.querySelector(".auto-test-diagnostic-mark")).not.toBeNull();
     await act(async () => preview.click());
     expect(mount.querySelector("dialog video")?.getAttribute("src")).toContain("test.webm?inline=true");
     expect(open).not.toHaveBeenCalled();

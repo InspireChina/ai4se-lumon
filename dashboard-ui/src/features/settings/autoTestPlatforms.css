@@ -185,6 +185,19 @@
   background: var(--surface);
   border-radius: 10px;
 }
+.at-fetch-preview {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.at-fetch-preview code {
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.5;
+  user-select: all;
+}
+.at-fetch-preview button { flex: none; }
+.at-source-fields:has(.at-switch-build) { grid-template-columns: minmax(0, 1fr) auto; }
 .at-switch-build { justify-self: start; align-self: end; }
 .at-source-fields textarea.text-input {
   field-sizing: content;
@@ -428,6 +441,7 @@ body:has(.at-dialog[open]) { overflow: hidden; }
 }
 
 @container auto-test-settings (max-width: 590px) {
+  .at-source-fields:has(.at-switch-build) { grid-template-columns: minmax(0, 1fr); }
   .auto-test-settings-panel .panel-heading { padding: 14px; }
   .at-platforms { padding-inline: 14px; }
   .auto-test-settings-content { padding: 16px 14px; }

@@ -255,6 +255,15 @@
   color: var(--muted);
   background: transparent;
 }
+.auto-test-file-preview { position: relative; }
+.auto-test-diagnostic-mark {
+  position: absolute;
+  right: 1px;
+  bottom: 2px;
+  color: #805b17;
+  background: var(--panel);
+  border-radius: 50%;
+}
 .auto-test-file-action:hover { color: var(--ink); background: var(--line-soft); }
 
 .auto-test-preview {

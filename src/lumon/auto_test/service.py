@@ -384,13 +384,15 @@ class AutoTestService:
         directory = store.directory(run.run_id)
         sources = Sources(workspace, f"auto-test-{run.run_id}")
         redact = TestRedactor.from_settings(settings, os.environ)
+        profiles = platform_profiles(settings)
         control = RunControl(
             store,
             run,
             issue,
-            frozenset(p.platform for p in platform_profiles(settings)),
+            frozenset(p.platform for p in profiles),
             directory / "inbox",
             redact,
+            targets=frozenset((p.platform, redact(p.name)) for p in profiles),
         )
         try:
             with TemporaryDirectory(prefix="test-", dir=directory) as scratch:

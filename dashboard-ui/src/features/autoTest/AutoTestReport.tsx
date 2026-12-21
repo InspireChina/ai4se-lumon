@@ -5,9 +5,8 @@ import {
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { dashboardApi } from "../../app/api";
 import { Diagnostics } from "./Diagnostics";
-import { useI18n } from "../../shared/i18n";
 import type { AutoTestCaseDetail, AutoTestRun, AutoTestRunDetail } from "../../shared/types";
-import { testTargetLabel } from "../settings/platformLabels";
+import { platformNames } from "../settings/platformLabels";
 import { AutoTestCasePage, CaseStatus, caseTargets } from "./AutoTestCasePage";
 import type { Copy } from "./autoTestLabels";
 import { activeSteps, caseState, caseStates, caseTitle, caseTotals, pathLabel, phaseLabel, type CaseState } from "./reportStatus";
@@ -130,20 +129,23 @@ export function AutoTestReport({ run, workspaceId, copy, date, duration, pending
 function CaseMedia({ item, copy, fileBase, onPreview }: {
   item: AutoTestCaseDetail; copy: Copy; fileBase: string; onPreview: (file: EvidenceFile) => void;
 }): React.JSX.Element | null {
-  const { locale } = useI18n();
   const files = item.artifacts.filter(file => file.kind !== "workbook");
   if (!files.length) return null;
   return <div className="auto-test-media">
     {files.map(file => {
       const screenshot = file.kind === "screenshot";
       const Icon = screenshot ? Image : Video;
-      const label = [screenshot ? copy.previewImage : copy.previewVideo, item.case_id,
-        testTargetLabel(file.platform, file.target, locale), file.attempt && file.attempt > 1 ? "#" + file.attempt : ""]
+      const diagnostic = file.purpose === "diagnostic" || ["blocked", "not_run"].includes(item.status);
+      const label = [screenshot ? copy.previewImage : copy.previewVideo, item.case_id, item.title,
+        file.platform && platformNames[file.platform], file.target, file.step && copy.step + " " + file.step,
+        file.attempt && file.attempt > 1 ? "#" + file.attempt : "", item.simulated && "Mock",
+        diagnostic && copy.diagnosticOnly]
         .filter(Boolean).join(" · ");
       return <button key={file.filename} type="button" className="auto-test-file-action auto-test-file-preview"
         aria-label={label} title={label} aria-haspopup="dialog"
         onClick={() => onPreview({ kind: file.kind, label, url: fileBase + encodeURIComponent(file.filename) })}>
         <Icon size={17} aria-hidden="true" />
+        {diagnostic && <CircleAlert className="auto-test-diagnostic-mark" size={13} aria-hidden="true" />}
       </button>;
     })}
   </div>;

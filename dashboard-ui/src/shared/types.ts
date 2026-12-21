@@ -57,6 +57,7 @@ export interface AutoTestSettings {
   platforms?: TestPlatformProfile[] | null;
   registered_repositories?: string[];
   platforms_version?: string;
+  fetch_url_previews?: Record<string, Record<string, string>>;
   enabled: boolean;
   schedule_expression: string;
   jira_site: string;
@@ -98,6 +99,8 @@ export interface AutoTestRun {
     case_id: string | null;
     platform: TestPlatform | null;
     target?: string | null;
+    step?: number | null;
+    purpose?: "acceptance" | "diagnostic" | null;
     attempt: number | null;
     ac_refs?: string[];
     simulated?: boolean | null;
