@@ -8,14 +8,26 @@ import { BuildCommandField, newEnvironment, PlatformEditor, type PlatformEditorM
 import { platformLabels, platformNames, type PlatformLabels } from "./platformLabels";
 import "./autoTestPlatforms.css";
 
-function platformSource(profile: Profile, labels: PlatformLabels) {
+function sourceHost(url?: string) {
+  if (!url || !URL.canParse(url)) return;
+  const { protocol, host } = new URL(url);
+  if (protocol === "https:" || protocol === "http:") return host;
+}
+
+function platformSource(profile: Profile, labels: PlatformLabels, notConfigured: string, preview?: string) {
   const env = profile.environments[0];
   if (profile.platform === "web") {
-    if (env.startup_command.trim()) return { icon: Terminal, label: labels.start };
-    if (env.app_url) return { icon: Globe, label: labels.direct };
+    const detail = env.app_url?.trim() ? sourceHost(env.app_url) : notConfigured;
+    if (env.startup_command.trim()) return { icon: Terminal, label: labels.start, detail };
+    return { icon: Globe, label: env.app_url?.trim() ? labels.direct : labels.appUrl, detail };
   }
-  if (env.fetch_url) return { icon: Download, label: labels.download };
-  return { icon: Terminal, label: labels.build };
+  if (env.fetch_url?.trim()) {
+    // A replacement URL can contain credentials. Only summarize the saved preview.
+    const detail = env.fetch_url === "**********" ? sourceHost(preview) : undefined;
+    return { icon: Download, label: labels.download, detail };
+  }
+  const detail = env.build_command?.trim() ? labels.customCommand : labels.agentCommand;
+  return { icon: Terminal, label: labels.build, detail };
 }
 
 export function AutoTestPlatforms({ profiles, version, previews, repositories, onSave, onDirtyChange }: {
@@ -74,7 +86,7 @@ export function AutoTestPlatforms({ profiles, version, previews, repositories, o
   return <section className="at-platforms" aria-labelledby={titleId}>
     <header className="at-platform-toolbar">
       <h3 id={titleId}>{l.title}<span className="at-count">{current.length}</span></h3>
-      <button type="button" className="button button-secondary" aria-label={l.add} title={l.add} disabled={saving || current.length >= 64}
+      <button type="button" className="button button-primary" aria-label={l.add} title={l.add} disabled={saving || current.length >= 64}
         onClick={() => edit(current.length, "add")}>
         <Plus size={15} aria-hidden="true" /><span>{l.add}</span>
       </button>
@@ -82,7 +94,8 @@ export function AutoTestPlatforms({ profiles, version, previews, repositories, o
     {current.map((profile, index) => {
       const environment = profile.environments[0];
       const isWeb = profile.platform === "web";
-      const { icon: SourceIcon, label } = platformSource(profile, l);
+      const preview = previews?.[profile.name]?.[environment.name];
+      const { icon: SourceIcon, label, detail } = platformSource(profile, l, t("settings.notConfigured"), preview);
       const open = expanded === index;
       const sourceId = titleId + "-source-" + index;
       return <article key={index} className="at-card">
@@ -93,14 +106,20 @@ export function AutoTestPlatforms({ profiles, version, previews, repositories, o
             <p>{platformNames[profile.platform]}{(isWeb || profile.name !== profile.repository) && ` · ${profile.repository}`}</p>
           </div>
         </header>
-        <button type="button" className="at-source" aria-expanded={open} aria-controls={sourceId}
+        <button type="button" className="button at-source" aria-expanded={open} aria-controls={sourceId}
+          aria-describedby={detail ? sourceId + "-detail" : undefined}
           aria-label={`${label} · ${profile.name}`} onClick={() => setExpanded(open ? null : index)}>
-          <SourceIcon size={16} aria-hidden />{label}<ChevronDown size={14} aria-hidden />
+          <SourceIcon size={16} aria-hidden />
+          <span className="at-source-summary">
+            {label}
+            {detail && <span id={sourceId + "-detail"} title={detail}>{detail}</span>}
+          </span>
+          <ChevronDown size={15} aria-hidden />
         </button>
         <div className="at-card-account">
           <button className="button button-secondary at-manage" type="button" disabled={saving}
             aria-label={`${l.manage} · ${profile.name}`} aria-describedby={sourceId + "-count"} onClick={() => edit(index, "accounts")}>
-            <DashboardIcon name="accounts" size={15} />{l.manage}
+            <DashboardIcon name="accounts" size={15} /><span>{l.manage}</span>
             <span className="at-count" id={sourceId + "-count"}>{environment.accounts.length}</span>
           </button>
         </div>
@@ -120,7 +139,7 @@ export function AutoTestPlatforms({ profiles, version, previews, repositories, o
               <input className="text-input mono" value={environment.startup_command} disabled={saving}
                 maxLength={1024} spellCheck={false} onChange={e => updateDefault(index, { startup_command: e.target.value })} />
             </label>
-          </> : <BuildCommandField environment={environment} preview={previews?.[profile.name]?.[environment.name]} labels={l} disabled={saving}
+          </> : <BuildCommandField environment={environment} preview={preview} labels={l} disabled={saving}
             onChange={patch => updateDefault(index, patch)} />}
         </div>
       </article>;

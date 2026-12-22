@@ -91,13 +91,19 @@
 
 .shared-platforms[hidden] { display: none; }
 .shared-platforms { margin-top: 20px; }
-.at-platforms { padding: 0 24px 4px; }
+.at-platforms { --platform-inset: 24px; padding-inline: var(--platform-inset); }
 .auto-delivery-fields .form-grid > .delivery-editor { grid-column: 1 / -1; }
 .auto-delivery-fields .delivery-statuses {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
   margin-top: 16px;
 }
-.at-platform-toolbar { padding: 17px 0; justify-content: space-between; flex-wrap: wrap; }
+.at-platform-toolbar {
+  padding: 16px var(--platform-inset);
+  margin-inline: calc(-1 * var(--platform-inset));
+  border-bottom: 1px solid var(--line-soft);
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
 .at-platform-toolbar h3 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -.014em; }
 .at-count {
   display: inline-grid;
@@ -108,20 +114,22 @@
   font-size: 12px;
   line-height: 20px;
   color: var(--muted);
-  background: #f2f2ee;
+  background: var(--surface);
   font-variant-numeric: tabular-nums;
   font-weight: 500;
 }
 
 .at-card {
   display: grid;
-  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) auto 36px;
   grid-template-areas: "identity command account edit";
   align-items: center;
-  column-gap: 20px;
-  padding: 18px 0;
-  border-top: 1px solid var(--line-soft);
+  column-gap: clamp(14px, 3cqi, 36px);
+  padding: 15px 0;
 }
+
+.at-card + .at-card { border-top: 1px solid var(--line-soft); }
+.at-card-identity .icon-tile { --tile-size: 40px; box-shadow: none; }
 
 .at-platforms .at-platform-actions { border-top: 1px solid var(--line-soft); padding-bottom: 14px; }
 .at-card-identity, .at-dialog-heading { overflow-wrap: anywhere; }
@@ -130,7 +138,7 @@
   display: flex;
   align-items: center;
   min-width: 0;
-  gap: 10px;
+  gap: 12px;
 }
 
 .at-card-name,
@@ -152,26 +160,41 @@
   font-size: 12px;
 }
 
-.at-source {
+.button.at-source {
   grid-area: command;
-  display: inline-flex;
-  align-items: center;
-  justify-self: start;
-  gap: 8px;
-  min-height: 36px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: transparent;
-  border: 0;
+  min-width: 0;
+  min-height: 54px;
+  padding: 7px 12px;
+  gap: 10px;
+  text-align: start;
   color: var(--ink);
-  font: inherit;
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
+  background: var(--surface);
+}
+.at-source-summary {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  gap: 2px;
+  line-height: 1.4;
+}
+.at-source-summary span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--muted);
+  font-weight: 400;
+  font-size: 12px;
 }
 .at-source svg { color: var(--muted); flex: none; }
-.at-source:hover { background: var(--surface); }
-.at-source[aria-expanded=true] { color: var(--accent-ink); background: var(--accent-soft); }
+@media (hover: hover) and (pointer: fine) {
+  .at-source:hover { border-color: var(--line); }
+  .at-source:hover svg { color: var(--accent-ink); }
+}
+.at-source[aria-expanded=true] {
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
 .at-source[aria-expanded=true] svg { color: inherit; }
 .at-source[aria-expanded=true] svg:last-child { transform: rotate(180deg); }
 .at-source-fields:not([hidden]) {
@@ -180,8 +203,9 @@
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
   align-items: start;
   gap: 14px;
-  margin-top: 14px;
+  margin-top: 12px;
   padding: 16px;
+  border: 1px solid var(--line-soft);
   background: var(--surface);
   border-radius: 10px;
 }
@@ -208,7 +232,7 @@
 .at-card-account .at-count { font-size: 11px; line-height: 18px; min-width: 18px; background: var(--surface); }
 
 .at-card .at-manage {
-  min-height: 37px;
+  min-height: 36px;
   padding-inline: 11px;
   gap: 7px;
   border-radius: 8px;
@@ -432,18 +456,19 @@ body:has(.at-dialog[open]) { overflow: hidden; }
   .at-card {
     grid-template-columns: minmax(0, 1fr) auto;
     grid-template-areas: "identity edit" "command account";
-    column-gap: 6px;
+    gap: 12px;
     padding: 14px 0;
   }
-  .at-card-identity { grid-column: 1 / -1; padding-inline-end: 42px; margin-bottom: 12px; }
-  .at-source { margin-left: -6px; padding-inline: 6px; gap: 5px; }
+  .at-card-identity { grid-column: 1 / -1; padding-inline-end: 44px; }
+  .at-source-fields:not([hidden]) { margin-top: 0; padding: 12px; }
+  .button.at-source { padding-inline: 10px; gap: 8px; }
   .at-card .at-manage { padding-inline: 8px; gap: 5px; }
 }
 
 @container auto-test-settings (max-width: 590px) {
   .at-source-fields:has(.at-switch-build) { grid-template-columns: minmax(0, 1fr); }
   .auto-test-settings-panel .panel-heading { padding: 14px; }
-  .at-platforms { padding-inline: 14px; }
+  .at-platforms { --platform-inset: 14px; }
   .auto-test-settings-content { padding: 16px 14px; }
   .auto-test-settings-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
   .auto-test-settings-fields .at-schedule { grid-column: 1 / -1; }
@@ -451,8 +476,12 @@ body:has(.at-dialog[open]) { overflow: hidden; }
 }
 
 
+@container auto-test-settings (max-width: 480px) {
+  .at-card .at-manage > span:not(.at-count) { display: none; }
+  .at-card .at-manage { min-height: 44px; padding-inline: 10px; }
+}
+
 @container auto-test-settings (max-width: 370px) {
   .at-platform-toolbar .button span { display: none; }
   .at-platform-toolbar .button { padding: 8px; }
-  .at-card .at-manage { font-size: 12px; }
 }

@@ -71,6 +71,10 @@ it("lists usernames and saves several accounts with notes while preserving other
     expect(cards[0].querySelector(".at-card-identity .lucide-monitor")).not.toBeNull();
     expect(cards[1].querySelector(".at-card-identity .lucide-ios")).not.toBeNull();
     expect(button(cards[0], "Open URL · Portal").getAttribute("aria-expanded")).toBe("false");
+    expect(button(cards[0], "Open URL · Portal").textContent).toContain("qa.example.test:3333");
+    expect(button(cards[0], "Open URL · Portal").textContent).not.toContain("/login");
+    expect(button(cards[1], "Local build · App").textContent).toContain("Custom command");
+    expect(button(cards[1], "Local build · App").textContent).not.toContain("xcodebuild");
     await act(async () => button(cards[0], "Open URL · Portal").click());
     expect(cards[0].querySelector<HTMLInputElement>('input[type="url"]')?.value).toBe(dev.app_url);
     await act(async () => button(cards[1], "Local build · App").click());
@@ -234,7 +238,9 @@ it("edits only the selected iOS build command and keeps existing accounts, overr
     const command = card.querySelector("textarea")!;
     expect(command.value).toBe("");
     expect(command.placeholder).toContain("Agent");
+    expect(button(card, "Local build · MBPass App").textContent).toContain("Agent decides");
     await act(async () => edit(command, "wrong"));
+    expect(button(card, "Local build · MBPass App").textContent).toContain("Custom command");
     await act(async () => button(node, "Discard changes").click());
     expect(command.value).toBe("");
     await act(async () => edit(command, buildCommand));
@@ -307,6 +313,33 @@ it("switches a saved APK download to its existing local command without changing
     expect(onSave).not.toHaveBeenCalled();
     await act(async () => button(node, "Save platform settings").click());
     expect(onSave).toHaveBeenCalledWith([{ ...android, environments: [{ ...dev, fetch_url: null }, uat] }], "v1");
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("summarizes only saved download hosts and restores them when edits are discarded", async () => {
+  const node = document.createElement("div");
+  const root = createRoot(node);
+  const dev = newEnvironment("DEV", "development");
+  try {
+    await act(async () => root.render(<I18nProvider><AutoTestPlatforms profiles={[
+      { name: "Portal", platform: "web", repository: "admin", environments: [dev] },
+      { name: "App", platform: "android", repository: "mobile", environments: [{ ...dev, fetch_url: "**********" }] },
+    ]} previews={{ App: { DEV: "https://files.example.test/app.apk" } }}
+      repositories={["admin", "mobile"]} onSave={vi.fn()} onDirtyChange={vi.fn()} /></I18nProvider>));
+    expect(button(node, "App URL · Portal").textContent).toContain("Not configured");
+    const source = button(node, "Download · App");
+    expect(source.textContent).toContain("files.example.test");
+    expect(source.textContent).not.toContain("app.apk");
+    await act(async () => source.click());
+    await act(async () => button(node, "Replace URL").click());
+    const input = node.querySelector<HTMLInputElement>("article:last-of-type input")!;
+    await act(async () => edit(input, "https://private.example.test/new.apk?signature=fixture"));
+    expect(source.textContent).toBe("Download");
+    expect(source.getAttribute("aria-describedby")).toBeNull();
+    await act(async () => button(node, "Discard changes").click());
+    expect(source.textContent).toContain("files.example.test");
   } finally {
     await act(async () => root.unmount());
   }
