@@ -30,8 +30,14 @@ end
 Agent -> Agent: 複核驗收條件，按需補測
 Agent --> Lumon: 提交報告、缺口與問題
 Lumon -> Jira: 校驗並回寫結果
-opt 缺少驗收規則或測試資料
-  Jira --> Lumon: 排程讀取回覆
-  Lumon -> Agent: 確認回答完整且卡片仍符合條件後重測
+Jira --> Lumon: 排程讀取回覆
+opt 最新一輪阻塞留言下有新的人工回覆
+  Lumon -> Lumon: 複核阻塞狀態、觸發條件與回覆
+  Lumon -> Agent: 符合條件時提供卡片、歷次提問與回覆及重測規則
+  alt 回覆已補足必要資訊
+    Agent -> QA: 在同一會話重新驗收整張卡片
+  else 資訊仍不足
+    Agent --> Lumon: 保留阻塞，提交缺口與待補問題
+  end
 end
 @enduml

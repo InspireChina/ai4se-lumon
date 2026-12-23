@@ -137,7 +137,13 @@ def test_prompt(
     repositories = [
         {**item.revision.model_dump(), "path": item.path} for item in sources.pinned.values()
     ]
-    jira = {**asdict(issue), "answers": [a.model_dump() for a in issue.answers]}
+    jira = {
+        **asdict(issue),
+        "answers": [a.model_dump() for a in issue.answers],
+        "clarifications": [
+            thread.model_dump(include={"questions", "replies"}) for thread in issue.clarifications
+        ],
+    }
     return render_automation_prompt(
         "auto_test.md",
         run_id=str(run.run_id),

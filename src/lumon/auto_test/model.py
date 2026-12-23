@@ -53,10 +53,16 @@ class Case(Record):
         return tuple(dict.fromkeys((item.platform, item.target) for item in self.steps))
 
 
+class JiraReply(Record):
+    comment_id: str
+    body: str
+
+
 class JiraInquiry(Record):
     questions: tuple[Text, ...] = Field(min_length=1, max_length=3)
+    replies: tuple[JiraReply, ...] = ()
     reviewed_digest: str = ""
-    reminder_sent: bool = False
+    reminder_sent: bool = False  # Older receipts may include a follow-up reminder.
 
 
 class JiraAnswer(Record):

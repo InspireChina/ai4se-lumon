@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -27,21 +28,23 @@ type Node = dict[str, object]
 
 
 async def prepare_recording(run: TestRun, evidence: Path) -> TestRun:
-    """Finalize only the selected WebM before publication."""
-    video = next((file for file in previews(run) if file.kind == "video"), None)
-    if not video or not video.filename.endswith(".webm"):
-        return run
-    converted = await _encode_webm(video, evidence)
-    if converted is None:
+    """Convert only recordings selected for Jira, one at a time."""
+    conversions: dict[str, Artifact] = {}
+    for video in previews(run):
+        if video.kind == "video" and video.filename.endswith(".webm"):
+            converted = await _encode_webm(video, evidence)
+            if converted:
+                conversions[video.filename] = converted
+    if not conversions:
         return run
     results = list(run.results)
     for index, case in enumerate(results):
-        if video not in case.artifacts:
+        if not any(file.filename in conversions for file in case.artifacts):
             continue
-        artifacts = tuple(converted if item == video else item for item in case.artifacts)
+        artifacts = tuple(conversions.get(item.filename, item) for item in case.artifacts)
         observations = tuple(
-            item.model_copy(update={"recording": converted.filename})
-            if item.recording == video.filename
+            item.model_copy(update={"recording": conversions[item.recording].filename})
+            if item.recording and item.recording in conversions
             else item
             for item in case.observations
         )
@@ -103,8 +106,32 @@ async def _encode_webm(video: Artifact, evidence: Path) -> Artifact | None:
 
 
 class PreviewError(PreflightError):
-    def __init__(self) -> None:
-        super().__init__("Jira could not confirm inline evidence. Check the existing comment.")
+    def __init__(self, detail: str = "Jira could not confirm inline evidence.") -> None:
+        super().__init__(f"{detail} Check the existing comment and retry Jira publication.")
+
+
+def _preview_token(site: str, email: str) -> str:
+    """LaunchAgents do not inherit the interactive shell's Jira credentials."""
+    if token := os.environ.get("JIRA_TOKEN", "").strip():
+        return token
+    if sys.platform == "darwin":
+        lookup = subprocess.run(
+            [
+                "/usr/bin/security",
+                "find-generic-password",
+                "-s",
+                f"com.lumon.jira-media.{site}",
+                "-a",
+                email,
+                "-w",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=10,
+        )
+        if lookup.returncode == 0 and (token := lookup.stdout.decode().strip()):
+            return token
+    raise PreviewError("Jira inline evidence needs an API token for the comment author.")
 
 
 class _Profile(BaseModel):
@@ -196,23 +223,13 @@ def document(report: Report, media: dict[str, Media], *, blocker_root: bool) -> 
             {"type": "listItem", "content": [_paragraph(_text(item))]} for item in section.items
         ]
         content.append({"type": "bulletList", "content": items})
-    links: list[Node] = []
-    evidence: list[Node] = []
     for caption, url in report.links:
         link = _text(caption, {"type": "link", "attrs": {"href": url}})
+        # Keep the attachment link next to its preview in case and step order.
+        content.append(_paragraph(link))
         preview = media.get(url.rsplit("/", 1)[-1])
         if preview:
-            # Keep the stable attachment URL accessible even when Jira cannot play the file.
-            evidence.extend((_paragraph(link), preview.block(caption)))
-        else:
-            if links:
-                links.append(_text("  ·  "))
-            links.append(link)
-    if links:
-        content.append(_paragraph(*links))
-    if evidence and report.preview_title:
-        content.append(_paragraph(_text(report.preview_title, {"type": "strong"})))
-    content.extend(evidence)
+            content.append(preview.block(caption))
     trace = [_paragraph(_text(report.marker)), _paragraph(_text(report.revision))]
     if blocker_root:
         trace.insert(0, _paragraph(_text("Lumon Auto Test blocker")))
@@ -302,26 +319,29 @@ async def embed(
     *,
     blocker_root: bool,
 ) -> None:
-    token = os.environ.get("JIRA_TOKEN")
-    if not token or not sizes or not re.fullmatch(r"[a-z0-9-]+\.atlassian\.net", site):
+    if not sizes:
         return
-    existing = _media_ids(_object(original.get("body")))
-    if existing:
-        if len(existing) != len(sizes):
-            raise PreviewError()
-        return
-    if original.get("updated") != original.get("created") and (
-        blocker_root or original.get("parentId")
-    ):
+    if not re.fullmatch(r"[a-z0-9-]+\.atlassian\.net", site):
         raise PreviewError()
+    existing = _media_ids(_object(original.get("body")))
     author = str(_object(original.get("author")).get("accountId"))
     try:
         email = await asyncio.to_thread(_identity, binary, site, author)
+        token = await asyncio.to_thread(_preview_token, site, email)
         async with httpx.AsyncClient(
             base_url=f"https://{site}/rest/api/3/", auth=(email, token), timeout=20
         ) as client:
             media = {key: Media(await media_id(client, key), *size) for key, size in sizes.items()}
             body = document(report, media, blocker_root=blocker_root)
+            expected = _media_ids(body)
+            if len(expected) != len(sizes) or (existing and existing != expected):
+                raise PreviewError()
+            if existing:
+                return
+            if original.get("updated") != original.get("created") and (
+                blocker_root or original.get("parentId")
+            ):
+                raise PreviewError()
             await replace_verified(client, issue, original, body)
     except (
         httpx.HTTPError,

@@ -63,14 +63,19 @@ def _normalize_quote(text: str) -> str:
 
 
 def _traceability(report: Submission, issue: JiraIssue) -> None:
-    sources = (issue.evidence, *issue.references, *(answer.quote for answer in issue.answers))
+    sources = (
+        issue.evidence,
+        *issue.references,
+        *(answer.quote for answer in issue.answers),
+        *(reply.body for thread in issue.clarifications for reply in thread.replies),
+    )
     evidence = tuple(_normalize_quote(source) for source in sources)
     criteria = {item.id for item in report.criteria}
     if len(criteria) != len(report.criteria):
         raise PreflightError("Use unique AC IDs.")
     for item in report.criteria:
         if not _has_quote(item.quote, evidence):
-            raise PreflightError("Quote each AC directly from Jira or a verified answer.")
+            raise PreflightError("Quote each AC directly from Jira or a verified reply.")
     covered = {item.id for item in report.criteria if item.gap}
     for check in (*report.cases, *report.manual_checks):
         covered.update(check.ac_refs)
@@ -191,16 +196,6 @@ def accept_report(
     if sum(len(case.artifacts) for case in results) != len(run.pending_evidence):
         raise PreflightError("Include every case with attached evidence.")
     summary = submission.summary
-    if summary.preview_case and not any(
-        result.case_id == summary.preview_case and result.artifacts for result in results
-    ):
-        raise PreflightError("Select a preview case with attached evidence.")
-    if not summary.preview_case:
-        preview = next(
-            (r.case_id for r in results if any(f.purpose == "acceptance" for f in r.artifacts)),
-            next((r.case_id for r in results if r.artifacts), None),
-        )
-        summary = summary.model_copy(update={"preview_case": preview})
     if submission.questions and run.pilot:
         raise PreflightError("Questions are disabled for this run. Record the gaps instead.")
     inquiry = JiraInquiry(questions=submission.questions) if submission.questions else None

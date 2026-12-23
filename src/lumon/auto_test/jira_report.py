@@ -109,24 +109,22 @@ def _plain(text: str) -> str:
 
 
 def previews(run: TestRun) -> tuple[Artifact, ...]:
-    case_id = run.summary.preview_case if run.summary else None
-    case = next((r for r in run.primary_results if r.case_id == case_id), None)
-    if not case or not case.artifacts:
+    return tuple(file for case in run.primary_results for file in case_previews(case))
+
+
+def case_previews(case: CaseResult) -> tuple[Artifact, ...]:
+    """Show all acceptance captures from the last attempt in step order."""
+    if not case.artifacts:
         return ()
     if case.artifacts[-1].sha256:
-        # Old independent uploads lack a step or attempt. Never infer a pair from order.
-        last = max(
-            reversed(case.artifacts),
-            key=lambda f: (f.purpose == "acceptance", f.attempt or 0, f.step or 0),
-        )
-        if last.step is None or last.attempt is None:
-            return (last,)
-        group = (last.platform, last.target, last.step, last.attempt, last.purpose)
-        selected: dict[str, Artifact] = {}
-        for file in case.artifacts:
-            if (file.platform, file.target, file.step, file.attempt, file.purpose) == group:
-                selected[file.kind] = file
-        return tuple(selected.values())
+        latest = max(file.attempt or 0 for file in case.artifacts)
+        current = [file for file in case.artifacts if (file.attempt or 0) == latest]
+        proof = [file for file in current if file.purpose == "acceptance"]
+        if proof:
+            return tuple(sorted(proof, key=lambda file: file.step or 0))
+        # A diagnostic can explain a blocker, but must never stand in for a pass.
+        return (current[-1],) if case.status != "passed" else ()
+    # Legacy recordings and screenshots were paired by their shared filename stem.
     last = case.artifacts[-1]
     return tuple(
         a
@@ -229,7 +227,6 @@ class Report:
     sections: list[Section]
     links: list[tuple[str, str]]
     marker: str
-    preview_title: str = ""
 
     def markdown(self) -> str:
         parts = [f"## {self.title}"]
@@ -253,10 +250,7 @@ class Report:
 
 
 def _files(run: TestRun, labels: _Labels) -> list[tuple[str, Artifact]]:
-    selected = previews(run)
     files: list[tuple[str, Artifact]] = []
-    if run.summary and not selected:
-        return files
     titles = (
         {
             result.case_id: _short(case.title, 90)
@@ -266,9 +260,7 @@ def _files(run: TestRun, labels: _Labels) -> list[tuple[str, Artifact]]:
         else {}
     )
     for case in run.primary_results:
-        for file in reversed(case.artifacts):
-            if file not in selected and (selected or file.kind != "video"):
-                continue
+        for file in case_previews(case):
             name = labels.screenshot if file.kind == "screenshot" else labels.video
             caption = [
                 name,
@@ -284,7 +276,7 @@ def _files(run: TestRun, labels: _Labels) -> list[tuple[str, Artifact]]:
                 else None,
             ]
             files.append((" · ".join(part for part in caption if part), file))
-    return files[:3]
+    return files
 
 
 def questions_match(run: TestRun, body: str) -> bool:
@@ -298,13 +290,13 @@ def _questions(run: TestRun, labels: _Labels) -> list[tuple[str, str]]:
     if not run.inquiry:
         return []
     title = "Waiting for your reply"
-    help_text = "Reply here with one answer per line (Q1: answer). Answer all questions to rerun."
+    help_text = "Reply here with the missing details. Auto Test will check your reply."
     if labels is _HANT:
         title = "等待回答"
-        help_text = "請回覆此留言，每行一題（Q1：答案）。答完後自動重測。"
+        help_text = "請直接回覆此留言，Auto Test 會根據回覆判斷能否繼續驗收。"
     elif labels is _HANS:
         title = "等待回答"
-        help_text = "请回复此留言，每行一题（Q1：答案）。答完后自动重测。"
+        help_text = "请直接回复此留言，Auto Test 会根据回复判断能否继续验收。"
     return [
         (title, help_text),
         *((f"Q{i}", _plain(q)) for i, q in enumerate(run.inquiry.questions, 1)),
@@ -352,17 +344,7 @@ def report(run: TestRun, marker: str) -> Report:
         _sections(run, labels),
         links,
         marker,
-        _preview_title(run),
     )
-
-
-def _preview_title(run: TestRun) -> str:
-    if not run.report or not run.summary or not run.summary.preview_case:
-        return ""
-    for case, outcome in zip(run.report.cases, run.results, strict=False):
-        if outcome.case_id == run.summary.preview_case and not outcome.superseded_by:
-            return _plain(case.title)[:160]
-    return ""
 
 
 def comment_body(run: TestRun, marker: str) -> str:

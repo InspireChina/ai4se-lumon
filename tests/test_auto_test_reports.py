@@ -20,6 +20,7 @@ from lumon.auto_test.evidence import Attachment
 from lumon.auto_test.jira import JiraIssue
 from lumon.auto_test.jira_report import comment_body, previews
 from lumon.auto_test.jira_report import report as jira_report
+from lumon.auto_test.model import JiraInquiry, JiraReply
 from lumon.auto_test.model import TestRun as Receipt
 from lumon.auto_test.store import RunStore
 from lumon.errors import PreflightError
@@ -148,6 +149,28 @@ def test_manual_receipt_is_reported_without_blocking_or_passing_it(
     assert not run.needs_block_transition
     assert run.acceptance_passed is with_preview
     assert "Check the inbox → Subject matches" in comment_body(run, "marker")
+
+
+def test_clarification_can_supply_an_ac_but_cannot_replace_evidence(worker: RunControl) -> None:
+    thread = JiraInquiry(
+        questions=("Who can edit?",),
+        replies=(JiraReply(comment_id="201", body="Editors can edit drafts."),),
+    )
+    worker.issue = JiraIssue("QA-1", "Save draft", "Draft is visible.", clarifications=(thread,))
+
+    async def check() -> None:
+        uid = worker.run.run_id
+        submission = _submit(quote="Editors can edit drafts.")
+        async with worker.listen():
+            with pytest.raises(PreflightError, match="evidence"):
+                await asyncio.to_thread(send, uid, submission)
+            await asyncio.to_thread(send, uid, _FILE)
+            with pytest.raises(PreflightError, match="Quote each AC"):
+                await asyncio.to_thread(send, uid, _submit(quote="Who can edit?"))
+            await asyncio.to_thread(send, uid, submission)
+        assert worker.store.load(uid).results[0].status == "passed"
+
+    asyncio.run(check())
 
 
 def test_mock_media_cannot_establish_real_acceptance(worker: RunControl) -> None:
@@ -399,7 +422,7 @@ def test_evidence_must_match_the_configured_target_and_step(worker: RunControl) 
 
     asyncio.run(check())
     assert [(a.step, a.target) for a in worker.run.artifacts] == [(1, "Portal"), (2, "Admin")]
-    assert previews(worker.run) == (worker.run.artifacts[1],)
+    assert previews(worker.run) == worker.run.artifacts
 
 
 def test_diagnostic_and_previous_attempt_cannot_prove_a_pass(worker: RunControl) -> None:
@@ -428,7 +451,7 @@ def test_diagnostic_and_previous_attempt_cannot_prove_a_pass(worker: RunControl)
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg unavailable")
 @pytest.mark.parametrize("scenario", ["paired", "platform", "step", "attempt"])
-def test_jira_preview_is_one_capture_group(worker: RunControl, scenario: str) -> None:
+def test_jira_shows_each_current_step_without_mispairing(worker: RunControl, scenario: str) -> None:
     worker.platforms = frozenset({"web", "android"})
     worker.targets = frozenset({("web", "Portal"), ("android", "App")})
     uid = worker.run.run_id
@@ -468,9 +491,9 @@ def test_jira_preview_is_one_capture_group(worker: RunControl, scenario: str) ->
     run = worker.store.load(uid)
     worker.store.verify_evidence(run)
     files = previews(run)
-    assert len(files) == (2 if scenario == "paired" else 1)
-    assert {a.step for a in files} == {len(steps)}
-    assert {a.platform for a in files} == {steps[-1]["platform"]}
+    assert len(files) == (1 if scenario == "attempt" else 2)
+    assert [a.step for a in files] == ([1] if scenario == "attempt" else [1, len(steps)])
+    assert {a.platform for a in files} == {step["platform"] for step in steps}
     if scenario in {"attempt", "platform"}:
         assert run.results[0].observations[0].recording is None
     if scenario == "attempt":
@@ -479,8 +502,8 @@ def test_jira_preview_is_one_capture_group(worker: RunControl, scenario: str) ->
     run.jira.attachments.update({a.filename: str(i) for i, a in enumerate(run.artifacts, 1)})
     rendered = jira_report(run, "marker")
     assert len(rendered.links) == len(files)
-    for caption, link in rendered.links:
+    for (caption, link), file in zip(rendered.links, files, strict=True):
         assert "TC-001 · Save draft" in caption
-        assert ("Android · App" if scenario == "platform" else "Web · Portal") in caption
-        assert f"Step {len(steps)}" in caption
-        assert any(link.endswith("/" + run.jira.attachments[f.filename]) for f in files)
+        assert ("Android · App" if file.platform == "android" else "Web · Portal") in caption
+        assert f"Step {file.step}" in caption
+        assert link.endswith("/" + run.jira.attachments[file.filename])

@@ -19,9 +19,9 @@ from lumon.auto_test.config import AutoTestSettings, jira_status_matches
 from lumon.auto_test.diagnostics import Redact, TestRedactor, redact_diagnostic
 from lumon.auto_test.jira_media import PreviewError, embed
 from lumon.auto_test.jira_reference import MAX_REFERENCE_BYTES, REFERENCE_SUFFIXES, read_reference
+from lumon.auto_test.jira_report import case_previews, previews, questions_match, report
 from lumon.auto_test.jira_report import comment_body as comment_body
-from lumon.auto_test.jira_report import previews, questions_match, report
-from lumon.auto_test.model import ISSUE_PATTERN, Artifact, JiraAnswer, TestRun
+from lumon.auto_test.model import ISSUE_PATTERN, Artifact, JiraAnswer, JiraInquiry, TestRun
 from lumon.auto_test.store import RunStore
 from lumon.errors import PreflightError
 from lumon.tools.jira_delivery import split_jql
@@ -60,6 +60,7 @@ class JiraIssue:
     references: tuple[str, ...] = ()
     unread_attachments: tuple[str, ...] = ()
     answers: tuple[JiraAnswer, ...] = ()
+    clarifications: tuple[JiraInquiry, ...] = ()
 
 
 class TestJira:
@@ -94,15 +95,21 @@ class TestJira:
             # TWG search omits paging metadata. Exclude only matching issues from this poll.
             excluded = excluded.union(keys)
 
-    async def issue(self, key: str, *, answers: tuple[JiraAnswer, ...] = ()) -> JiraIssue:
+    async def issue(
+        self,
+        key: str,
+        *,
+        answers: tuple[JiraAnswer, ...] = (),
+        clarifications: tuple[JiraInquiry, ...] = (),
+    ) -> JiraIssue:
         item = await self._get(key, "--full")
         title = sanitize_output(_text(item.get("summary")))[:500]
         description = _text(item.get("description"))
-        # Thread replies are untrusted. During a resume, only pass verified answers separately.
+        # On retest, only the verified blocker thread may supply replies.
         comments = (
             _text(row.get("body")).strip()
             for row in await self.comments(key)
-            if not answers or not row.get("parentId")
+            if not (answers or clarifications) or row.get("parentId") is None
         )
         bodies = [
             body
@@ -119,6 +126,7 @@ class TestJira:
             references=references,
             unread_attachments=unread,
             answers=answers,
+            clarifications=clarifications,
         )
 
     async def _read_references(
@@ -386,6 +394,13 @@ def _matching_id(items: list[dict[str, object]]) -> str | None:
     return str(item_id)
 
 
+type _CaptureKey = tuple[str | None, str | None, int | None, int | None, str | None]
+
+
+def _capture_key(file: Artifact) -> _CaptureKey:
+    return (file.platform, file.target, file.step, file.attempt, file.purpose)
+
+
 class JiraPublisher:
     """Publish evidence and reconcile prior Jira writes before retrying."""
 
@@ -529,8 +544,10 @@ class JiraPublisher:
             comment_revision=revision,
             uncertain_writes=tuple(item for item in run.jira.uncertain_writes if item != "comment"),
         )
-        if selected := previews(run):
-            sizes = self._preview_sizes(run, selected)
+        sizes: dict[str, tuple[int, int]] = {}
+        for case in run.primary_results:
+            sizes.update(self._preview_sizes(run, case_previews(case)))
+        if sizes:
             await embed(
                 run.jira_site,
                 self.gateway.binary,
@@ -545,21 +562,31 @@ class JiraPublisher:
     def _preview_sizes(
         self, run: TestRun, selected: tuple[Artifact, ...]
     ) -> dict[str, tuple[int, int]]:
-        # Paired captures share the device viewport. Do not guess a video aspect ratio.
-        screenshot = next((a for a in selected if a.kind == "screenshot"), None)
-        if not screenshot:
-            return {}
+        sizes: dict[str, tuple[int, int]] = {}
+        viewports: dict[_CaptureKey, tuple[int, int]] = {}
+        for photo in selected:
+            if photo.kind != "screenshot":
+                continue
+            size = self._image_size(run, photo)
+            if identifier := run.jira.attachments.get(photo.filename):
+                sizes[identifier] = size
+            viewports[_capture_key(photo)] = size
+        # Never borrow dimensions from another step, device or attempt.
+        for video in selected:
+            if video.kind != "video" or (video.sha256 and not (video.step and video.attempt)):
+                continue
+            identifier = run.jira.attachments.get(video.filename)
+            if identifier and (size := viewports.get(_capture_key(video))):
+                sizes[identifier] = size
+        return sizes
+
+    def _image_size(self, run: TestRun, screenshot: Artifact) -> tuple[int, int]:
         try:
             _, path = self.store.artifact(run.run_id, screenshot.filename)
             with Image.open(path) as image:
-                size = image.size
+                return image.size
         except (OSError, PreflightError, Image.DecompressionBombError):
             raise PreviewError() from None
-        return {
-            run.jira.attachments[a.filename]: size
-            for a in selected
-            if a.filename in run.jira.attachments
-        }
 
     async def _blocker_parent(
         self, run: TestRun, comments: list[dict[str, object]], existing: str | None

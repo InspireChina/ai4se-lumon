@@ -2075,9 +2075,89 @@ def test_recording_conversion_keeps_selected_pair_and_falls_back_on_failure(
     assert asyncio.run(jira_media.prepare_recording(saved, tmp_path)) == saved
 
 
+def test_jira_embeds_evidence_for_each_current_case(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    jira = FakeJira()
+    service = _service(registry, workspace_id, jira)
+    store = service.store(workspace_id)
+    run_id = uuid4()
+    folder = store.directory(run_id) / "evidence"
+    folder.mkdir(parents=True)
+
+    def capture(case_id: str, step: int, diagnostic: bool = False) -> Artifact:
+        path = folder / f"{case_id}-{step}.png"
+        Image.new("RGB", (100 + step, 60)).save(path)
+        return Artifact(
+            filename=path.name,
+            kind="screenshot",
+            case_id=case_id,
+            platform="web",
+            step=step,
+            attempt=1,
+            purpose="diagnostic" if diagnostic else "acceptance",
+            size=path.stat().st_size,
+            sha256=sha256(path.read_bytes()).hexdigest(),
+        )
+
+    results: list[CaseResult] = []
+    steps = [(1, 2), (1,), (1,), (2, 3, 4), (2,), (2, 3)]
+    for i, group in enumerate([*steps, (1,)], 1):
+        case_id = f"TC-{i:03d}"
+        photos = [capture(case_id, step) for step in reversed(group)]
+        if i == 6:
+            photos.append(capture(case_id, 1, diagnostic=True))
+        results.append(
+            CaseResult(
+                case_id=case_id,
+                status="review" if i == 5 else "passed",
+                simulated=False,
+                superseded_by="TC-006" if i == 7 else None,
+                detail="",
+                artifacts=tuple(photos),
+            )
+        )
+    store.save(
+        RunReceipt(
+            run_id=run_id,
+            workspace_id=workspace_id,
+            jira_site=_JIRA,
+            issue_key=_KEY,
+            issue_title="Save draft",
+            status="completed",
+            results=tuple(results),
+            report=_report(*(_case(f"Draft {i}") for i in range(1, 8))),
+            summary=StorySummary(language="en", finding="Check draft 5.", preview_case="TC-004"),
+        )
+    )
+    embed = AsyncMock()
+    monkeypatch.setattr("lumon.auto_test.jira.embed", embed)
+    saved = asyncio.run(service.retry_publication(workspace_id, run_id))
+    assert saved.jira.status == "published"
+    order = [(i, step) for i, group in enumerate(steps, 1) for step in group]
+    filenames = [f"TC-{i:03d}-{step}.png" for i, step in order]
+    assert sorted(jira.uploads) == filenames
+    sizes = {
+        saved.jira.attachments[name]: (100 + step, 60)
+        for name, (_, step) in zip(filenames, order, strict=True)
+    }
+    assert embed.await_args is not None and embed.await_args.args[5] == sizes
+    media = {key: jira_media.Media(key, *size) for key, size in sizes.items()}
+    body = jira_media.document(report(saved, "marker"), media, blocker_root=False)
+    rich = json.dumps(body, ensure_ascii=False)
+    assert rich.count("mediaSingle") == 10 and "TC-007" not in rich
+    assert [caption for caption, _ in report(saved, "marker").links] == [
+        f"Screenshot · TC-{i:03d} · Draft {i} · Web · Step {step}" for i, step in order
+    ]
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
 def test_jira_inline_preview_retries_on_the_same_reply(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
     monkeypatch: pytest.MonkeyPatch,
+    scheduled: bool,
 ) -> None:
     registry, workspace_id, _, _, _ = workspace
     jira = FakeJira()
@@ -2134,7 +2214,10 @@ def test_jira_inline_preview_retries_on_the_same_reply(
         return rows
 
     monkeypatch.setattr(jira, "comments", comments)
-    monkeypatch.setenv("JIRA_TOKEN", "test-only")
+    monkeypatch.delenv("JIRA_TOKEN", raising=False)
+    monkeypatch.setattr(jira_media, "sys", Mock(platform="darwin"))
+    lookup = Mock(return_value=subprocess.CompletedProcess([], 44, b""))
+    monkeypatch.setattr(jira_media.subprocess, "run", lookup)
     monkeypatch.setattr(jira_media, "_identity", Mock(return_value="fixture@example.invalid"))
     client = httpx.AsyncClient
     ids = [str(uuid4()), str(uuid4())]
@@ -2157,9 +2240,27 @@ def test_jira_inline_preview_retries_on_the_same_reply(
         return httpx.Response(200, json=(await comments(_KEY))[-1])
 
     def fake_client(**kwargs: object) -> httpx.AsyncClient:
+        assert kwargs["auth"] == ("fixture@example.invalid", "test-only")
         return client(base_url=str(kwargs["base_url"]), transport=httpx.MockTransport(respond))
 
     monkeypatch.setattr(jira_media.httpx, "AsyncClient", fake_client)
+    missing = asyncio.run(service.retry_publication(workspace_id, run_id))
+    assert missing.jira.status == "partial" and missing.jira.comment_id == "102"
+    assert "API token" in missing.jira.detail and not writes
+    assert lookup.call_args.args[0] == [
+        "/usr/bin/security",
+        "find-generic-password",
+        "-s",
+        f"com.lumon.jira-media.{_JIRA}",
+        "-a",
+        "fixture@example.invalid",
+        "-w",
+    ]
+    if scheduled:
+        lookup.return_value = subprocess.CompletedProcess([], 0, b"test-only\n")
+    else:
+        monkeypatch.setenv("JIRA_TOKEN", "test-only")
+        lookup.side_effect = AssertionError("Shell credentials need no Keychain access")
     first = asyncio.run(service.retry_publication(workspace_id, run_id))
     assert first.jira.status == "partial" and first.jira.comment_id == "102" and not writes
     assert "private" not in first.jira.detail and "internal log" not in jira.posts["102"]
@@ -2177,6 +2278,10 @@ def test_jira_inline_preview_retries_on_the_same_reply(
     assert "顯示過期提示" in body and "開啟問卷" in body
     assert "bulletList" in body and "Excel" not in body and "internal log" not in body
     assert all(f"https://{_JIRA}/rest/api/3/attachment/content/{i}" in body for i in (1, 2))
+    ids[0] = str(uuid4())
+    mismatch = asyncio.run(service.retry_publication(workspace_id, run_id))
+    assert mismatch.jira.status == "partial" and len(writes) == 1
+    assert "test-only" not in mismatch.jira.detail
 
 
 @pytest.mark.parametrize("legacy_file", [True, False])
@@ -2335,6 +2440,8 @@ def test_single_agent_cli_and_private_context(
         assert "### 可用 Capabilities" in prompt and "id: drafts; name: Draft tools" in prompt
         assert "禁止向真实用户发送" in prompt and "manual_checks" in prompt
         assert "不因此阻塞或提问" in prompt
+        assert "Web 截取完整页面" in prompt and "iOS 和 Android 截取设备整屏" in prompt
+        assert "细红色空心矩形" in prompt and "对照原图检查标注图" in prompt
         assert "lumon/capabilities/drafts.md" in prompt and "hidden-cap" not in prompt
         assert "Private comment" not in prompt and "Private full text" not in prompt
         assert secret not in prompt and other not in prompt and "tester@example.test" not in prompt
@@ -2422,7 +2529,7 @@ def test_single_agent_cli_and_private_context(
         asyncio.run(service.retry_publication(uid, run.run_id))
 
 
-def test_jira_questions_require_complete_human_answers_in_the_current_thread(
+def test_jira_retest_passes_natural_replies_and_history_to_one_agent(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     registry, uid, _, _, _ = workspace
@@ -2444,31 +2551,117 @@ def test_jira_questions_require_complete_human_answers_in_the_current_thread(
         return AgentResult(status="succeeded", final_text="Reported")
 
     monkeypatch.setattr(auto_test, "create_agent_runner", Mock(return_value=Mock(run=execute)))
+    store = service.store(uid)
     first = asyncio.run(service.poll(uid))
-    assert first.run_id and service.store(uid).load(first.run_id).waiting_for_reply
+    assert first.run_id and store.load(first.run_id).waiting_for_reply
+    assert '"clarifications": []' in prompts[0] and "Answer all" not in jira.posts["100"]
+    # Simulate a receipt from the numbered-answer workflow.
+    path = store.directory(first.run_id) / "run.json"
+    legacy = json.loads(path.read_text())
+    legacy["inquiry"].pop("replies")
+    legacy["inquiry"]["reminder_sent"] = True
+    legacy["answers"] = [{"question": "Which site?", "quote": "Site A", "comment_id": "90"}]
+    legacy["reply_round"] = 15
+    path.write_text(json.dumps(legacy))
     reply: dict[str, object] = {
         "id": "201",
         "parentId": "100",
         "created": "2026-10-12T10:01:00Z",
-        "body": "Q1: draft 12",
+        "body": "请用草稿 12。\nhttps://example.test/view?private=hidden-query",
     }
     jira.replies.extend(
         [
-            reply,
-            {**reply, "parentId": "99", "id": "202", "body": "Q2: owner"},
-            {**reply, "author": {"accountType": "bot"}, "id": "203", "body": "Q2: guest"},
+            {**reply, "parentId": "99", "id": "202", "body": "Unrelated reply"},
+            {**reply, "author": {"accountType": "bot"}, "id": "203", "body": "Bot reply"},
+            {**reply, "created": "2026-10-12T09:59:00Z", "id": "204", "body": "Old reply"},
+            {**reply, "parentId": None, "id": "205", "body": "Issue context"},
+            {**reply, "id": "206", "body": "x" * 6001},
         ]
     )
-    for _ in range(2):
-        assert asyncio.run(service.poll(uid)).status == "idle"
-    assert jira.comment_writes == ["create", "reply:100"] and "Q2" in jira.posts["101"]
-    jira.replies.append({**reply, "id": "204", "body": "Q2：editor"})
+    assert asyncio.run(service.poll(uid)).status == "idle"
+    assert len(prompts) == 1 and jira.comment_writes == ["create"]
+
+    jira.replies.append(reply)
     second = asyncio.run(service.poll(uid))
-    assert second.run_id and first.run_id != second.run_id
-    run = service.store(uid).load(second.run_id)
-    assert run.answered_run_id == first.run_id and run.reply_round == 1
-    assert [a.quote for a in run.answers] == ["draft 12", "editor"]
-    assert len(prompts) == 2 and "draft 12" in prompts[1] and "editor" in prompts[1]
+    assert second.run_id and second.run_id != first.run_id
+    run = store.load(second.run_id)
+    assert run.answered_run_id == first.run_id and run.reply_round == 16
+    assert run.status == "blocked" and run.waiting_for_reply
+    assert asyncio.run(service.poll(uid)).status == "idle"
+    assert jira.comment_writes == ["create", "reply:100"]
+    assert len(prompts) == 2 and "补充澄清重测" in prompts[1]
+    assert _REQUIREMENT in prompts[1] and "Issue context" in prompts[1]
+    for text in ("Unrelated reply", "Bot reply", "Old reply", "hidden-query", "x" * 6001):
+        assert text not in prompts[1] and text not in path.read_text()
+    reviewed = store.load(first.run_id).inquiry
+    assert reviewed and reviewed.reviewed_digest and reviewed.replies[0].comment_id == "201"
+    assert "草稿 12" in reviewed.replies[0].body and "[REDACTED]" in reviewed.replies[0].body
+
+    # The next read no longer includes the old replies. Their receipt supplies the history.
+    jira.replies = [{**reply, "id": "207", "parentId": "101", "body": "Use the editor role."}]
+    monkeypatch.setattr("lumon.auto_test.jira.embed", AsyncMock())
+    retests = _fixture_agent(monkeypatch, _report(_case("Save draft")))
+    third = asyncio.run(service.poll(uid))
+    assert third.run_id and store.load(third.run_id).acceptance_passed
+    assert len(retests) == 1 and jira.transitions == ["qa", "block", "qa", "block", "qa", "done"]
+    card = json.loads(retests[0].split("### Jira 卡片\n\n```json\n")[1].split("\n```")[0])
+    assert card["answers"] == legacy["answers"]
+    assert card["clarifications"] == [
+        {
+            "questions": ["Which draft?", "Which role?"],
+            "replies": [reviewed.replies[0].model_dump()],
+        },
+        {
+            "questions": ["Which draft?", "Which role?"],
+            "replies": [{"comment_id": "207", "body": "Use the editor role."}],
+        },
+    ]
+
+
+@pytest.mark.parametrize("change", ["status", "jql", "reply", "reviewed"])
+def test_jira_retest_defers_changed_or_reviewed_replies(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    registry, uid, _, _, _ = workspace
+
+    class ChangingJira(FakeJira):
+        async def _call(self, *arguments: str, timeout: float = 30) -> dict[str, object]:
+            if arguments == ("get", _KEY, "--full"):
+                if change == "status":
+                    self.status = "Done"
+                elif change == "jql":
+                    self.eligible = []
+                elif change == "reply":
+                    self.replies[0]["body"] = "Use draft 14 instead."
+            return await super()._call(*arguments, timeout=timeout)
+
+    jira = ChangingJira()
+    service = _service(registry, uid, jira)
+    prompts = _fixture_agent(monkeypatch)
+    run = _blocked_attempt(uid)
+    jira.status = jira.blocked_target
+    jira.posts["100"] = f"Lumon Auto Test run {run.run_id}\nWhich draft?\nrevision"
+    jira.replies = [
+        {"id": "201", "parentId": "100", "created": "2026-10-12T10:01:00Z", "body": "Draft 12"}
+    ]
+    digest = sha256(json.dumps({"201": "Draft 12"}).encode()).hexdigest()
+    inquiry = JiraInquiry(
+        questions=("Which draft?",), reviewed_digest=digest if change == "reviewed" else ""
+    )
+    receipt = JiraReceipt(
+        qa_claim_status="confirmed",
+        block_confirmed=True,
+        comment_id="100",
+        comment_revision="revision",
+    )
+    store = service.store(uid)
+    store.save(run.model_copy(update={"inquiry": inquiry, "jira": receipt}))
+    assert asyncio.run(service.poll(uid)).status == "idle"
+    assert not prompts and not jira.transitions and not jira.comment_writes
+    assert store.load(run.run_id).inquiry == inquiry
+    assert any("AND key = " in query for query in jira.queries) == (change != "reviewed")
 
 
 @pytest.mark.parametrize("outcome", ["stop", "no-report", "failure", "exception"])
