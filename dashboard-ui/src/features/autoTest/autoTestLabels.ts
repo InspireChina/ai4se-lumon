@@ -1,5 +1,7 @@
 export const messages = {
   en: {
+    manualReview: "Needs manual review", totalTime: "Total time", notRecorded: "Not recorded",
+    previousImage: "Previous image", nextImage: "Next image",
     awaitingReply: "Waiting for answers", replyInJira: "Reply in Jira",
     attention: "Needs attention", search: "Search by issue key or title", clear: "Clear filters", allCases: "All",
     archive: "Archive local runs and evidence for this issue.",
@@ -71,6 +73,8 @@ export const messages = {
     blockedOrigins: "Blocked origins", log: "Run log", logLoading: "Loading log…", logFailed: "The run log is unavailable.",
   },
   "zh-TW": {
+    manualReview: "需手工複核", totalTime: "總耗時", notRecorded: "未記錄",
+    previousImage: "上一張", nextImage: "下一張",
     awaitingReply: "等待回答", replyInJira: "前往 Jira 回覆",
     attention: "待處理", search: "搜尋卡號或標題", clear: "清除篩選", allCases: "全部",
     archive: "封存這張卡片的所有本機測試記錄與證據。",
@@ -142,6 +146,8 @@ export const messages = {
     blockedOrigins: "已攔截的來源", log: "執行日誌", logLoading: "正在載入日誌…", logFailed: "無法讀取執行日誌",
   },
   "zh-CN": {
+    manualReview: "需手工复核", totalTime: "总耗时", notRecorded: "未记录",
+    previousImage: "上一张", nextImage: "下一张",
     awaitingReply: "等待回答", replyInJira: "前往 Jira 回复",
     attention: "待处理", search: "搜索卡号或标题", clear: "清除筛选", allCases: "全部",
     archive: "归档这张卡片的所有本地测试记录与证据。",

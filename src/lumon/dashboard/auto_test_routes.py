@@ -45,6 +45,7 @@ from lumon.auto_test.model import (
     Record,
     Revision,
     RunStatus,
+    StageTiming,
     Step,
     TestRun,
 )
@@ -118,6 +119,7 @@ class RunSummary(Record):
     finished_at: datetime | None
     status: RunStatus
     phase: str
+    stage_timings: tuple[StageTiming, ...]
     detail: str
     counts: dict[CaseStatus, int]
     artifacts: tuple[Artifact, ...]
@@ -658,6 +660,7 @@ def _summary(
         finished_at=run.finished_at,
         status=run.status,
         phase=run.phase,
+        stage_timings=run.stage_timings,
         detail=report_text(run.detail),
         counts=counts,
         artifacts=() if run.evidence_expired else run.artifacts,

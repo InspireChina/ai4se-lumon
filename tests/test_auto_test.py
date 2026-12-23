@@ -578,6 +578,8 @@ def test_retest_recovers_an_unconfirmed_in_qa_transition(
         assert first.run_id is not None
         failed = service.store(workspace_id).load(first.run_id)
         assert failed.status == "blocked" and failed.jira.qa_claim_status == "pending"
+        assert [entry.stage for entry in failed.stage_timings] == ["preflight", "claiming"]
+        assert failed.stage_timings[-1].finished_at == failed.finished_at
         assert jira.status == "IN QA" and not builds
         jira.eligible = []
         assert (await service.poll(workspace_id, retest=first.run_id)).status == "idle"
@@ -590,6 +592,24 @@ def test_retest_recovers_an_unconfirmed_in_qa_transition(
         )
         assert result.results[0].status == "passed" and jira.transitions == ["qa", "done"]
         assert 'status = "IN QA"' in jira.queries[-1]
+        timings = result.stage_timings
+        assert [entry.stage for entry in timings] == [
+            "preflight",
+            "claiming",
+            "preparing",
+            "testing",
+        ]
+        assert timings[0].started_at == result.started_at
+        assert timings[-1].finished_at == result.finished_at
+        for current, following in zip(timings, timings[1:], strict=False):
+            assert current.finished_at is not None
+            assert current.started_at <= current.finished_at == following.started_at
+        dashboard = DashboardService(registry=registry, state_root=registry.layout.root)
+        path = f"/api/workspaces/{workspace_id}/auto-test/runs"
+        with TestClient(create_app(dashboard)) as client:
+            expected = result.model_dump(mode="json")["stage_timings"]
+            assert client.get(path).json()["runs"][0]["stage_timings"] == expected
+            assert client.get(f"{path}/{result.run_id}").json()["stage_timings"] == expected
 
     asyncio.run(run())
 
@@ -2463,6 +2483,9 @@ def test_agent_without_a_valid_finish_never_closes(
 
     async def execute(workspace: Path, prompt: str) -> AgentResult:
         run_id, _ = _run_inputs(prompt)
+        active = service.store(uid).load(run_id)
+        assert active.stage_timings[-1].stage == "testing"
+        assert active.stage_timings[-1].finished_at is None
         if outcome == "stop":
             service.store(uid).stop(run_id)
             await asyncio.Event().wait()
@@ -2477,6 +2500,7 @@ def test_agent_without_a_valid_finish_never_closes(
     assert poll.run_id
     run = service.store(uid).load(poll.run_id)
     assert run.status == ("stopped" if outcome == "stop" else "blocked")
+    assert run.stage_timings[-1].finished_at == run.finished_at is not None
     assert "done" not in jira.transitions and "### 仓库" not in run.model_dump_json()
     if outcome == "stop":
         assert not jira.posts

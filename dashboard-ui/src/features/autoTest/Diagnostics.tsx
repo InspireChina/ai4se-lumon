@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { dashboardApi } from "../../app/api";
 import { useI18n } from "../../shared/i18n";
 import type { AutoTestCaseDetail, AutoTestRun, AutoTestRunDetail } from "../../shared/types";
+import { testTargetLabel } from "../settings/platformLabels";
 import type { Copy } from "./autoTestLabels";
 
 export function Diagnostics({ workspaceId, run, detail, item, copy, error }: {
@@ -23,8 +24,7 @@ export function Diagnostics({ workspaceId, run, detail, item, copy, error }: {
       opener.current?.focus();
     };
   }, [open]);
-  const diagnostics = new Set([error, item ? item.detail : run.detail, run.jira.detail,
-    ...(item?.observations.map(entry => entry.actual) ?? [])]);
+  const diagnostics = new Set([error, item ? item.detail : run.detail, run.jira.detail]);
   return <div className="auto-test-diagnostics">
     <button type="button" className="auto-test-disclosure" ref={opener} aria-haspopup="dialog" onClick={() => setOpen(true)}>
       <Terminal size={15} aria-hidden="true" />{copy.diagnostics}
@@ -41,6 +41,7 @@ export function Diagnostics({ workspaceId, run, detail, item, copy, error }: {
       <div className="auto-test-drawer-body" tabIndex={0}>
         <h3>{item ? item.case_id + " · " + item.title : run.issue_key}</h3>
         {[...diagnostics].map(text => text && <pre key={text}>{text}</pre>)}
+        {item && <CaseDiagnostics item={item} copy={copy} />}
         {detail?.blocked_origins?.length ? <>
           <h3>{copy.blockedOrigins}</h3>
           {detail.blocked_origins.map(origin => <p key={origin}>{origin}</p>)}
@@ -58,6 +59,32 @@ export function Diagnostics({ workspaceId, run, detail, item, copy, error }: {
       </div>
     </dialog>}
   </div>;
+}
+
+function setupText(text: string): string {
+  return /^[-–—]$/.test(text.trim()) ? "" : text.trim();
+}
+
+function CaseDiagnostics({ item, copy }: { item: AutoTestCaseDetail; copy: Copy }): React.JSX.Element {
+  const { locale } = useI18n();
+  const verdict = item.status === "passed" || item.status === "failed";
+  return <>
+    {item.observations.length > 0 && <section className="auto-test-observations">
+      <h3>{copy.observed}</h3>
+      {item.observations.map((entry, i) => <div key={i}>
+        <strong>{testTargetLabel(entry.platform, entry.target, locale)}</strong>
+        {verdict && <span className={entry.matched ? "is-matched" : "is-unmatched"}>
+          {entry.matched ? copy.matched : copy.unmatched}
+        </span>}
+        {entry.expected && entry.expected !== item.expected && <p>{copy.expected} · {entry.expected}</p>}
+        <pre>{entry.actual}</pre>
+      </div>)}
+    </section>}
+    {!!item.capability_checks?.length && <section><h3>{copy.capabilityChecks}</h3>
+      {item.capability_checks.map((check, i) => <p key={i}>{check}</p>)}</section>}
+    {setupText(item.preconditions) && <section><h3>{copy.preconditions}</h3><p>{item.preconditions}</p></section>}
+    {setupText(item.test_data) && <section className="auto-test-case-data"><h3>{copy.testData}</h3><p>{item.test_data}</p></section>}
+  </>;
 }
 
 function RunLog({ workspaceId, runId, active, copy }: {

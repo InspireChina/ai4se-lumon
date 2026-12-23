@@ -9,9 +9,9 @@ import { DashboardIcon, IconTile } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import { describeSchedule } from "../../shared/schedule";
 import type { AutoTestHistory, AutoTestRun, AutoTestSettings } from "../../shared/types";
-import { WorkflowStage, type StageState } from "../../shared/WorkflowStage";
+import { RunStages, runDuration } from "./RunStages";
 import { messages, type Copy } from "./autoTestLabels";
-import { caseStates, caseTotals, stages } from "./reportStatus";
+import { caseStates, caseTotals } from "./reportStatus";
 import { AutoTestReport } from "./AutoTestReport";
 import "./autoTest.css";
 import "./autoTestReport.css";
@@ -26,13 +26,6 @@ const runStatuses = ["running", "awaitingReply", "attention", "blocked", "comple
 
 function issueRowId(run: AutoTestRun): string {
   return `auto-test-open-${run.jira_site.toLowerCase()}-${run.issue_key}`;
-}
-
-function runDuration(run: AutoTestRun, now: number): string {
-  const end = run.status === "running" ? now : Date.parse(run.finished_at ?? "");
-  const seconds = Math.max(0, Math.floor((end - Date.parse(run.started_at)) / 1000));
-  if (!Number.isFinite(seconds)) return "—";
-  return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
 }
 
 function runLabel(run: AutoTestRun): (typeof runStatuses)[number] {
@@ -280,27 +273,10 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
   );
 }
 
-function stageState(run: AutoTestRun | undefined, index: number, current: number): StageState {
-  if (!run) return "pending";
-  if (run.status === "completed") {
-    if (stages[index] !== "testing") return "complete";
-    if (run.counts.failed) return "failed";
-    if (run.pending_questions?.length || run.counts.blocked || run.counts.not_run) return "blocked";
-    return "complete";
-  }
-  // Some terminal receipts only say "finished". Do not guess where the run stopped.
-  if (index < current) return "complete";
-  if (index !== current) return "pending";
-  if (run.status === "blocked") return "blocked";
-  if (run.status !== "running") return "stopped";
-  return run.stopping ? "pending" : "running";
-}
-
 function RunProgress({ run, pending, copy, date, now, onOpen, onStop }: {
   run: AutoTestRun | undefined; pending: boolean; copy: Copy;
   date: Intl.DateTimeFormat; now: number; onOpen: (run: AutoTestRun) => void; onStop: (run: AutoTestRun) => void;
 }): React.JSX.Element {
-  const stageIndex = stages.findIndex(stage => stage === run?.phase);
   const live = run?.status === "running";
   const title = live ? copy.running : run ? copy.latest : copy.workflow;
   return <section className="panel delivery-progress-panel auto-test-progress" aria-labelledby="auto-test-progress-title">
@@ -321,12 +297,7 @@ function RunProgress({ run, pending, copy, date, now, onOpen, onStop }: {
         <div><span>{copy.started}</span><time dateTime={run.started_at}>{date.format(new Date(run.started_at))}</time></div>
         <div><span>{live ? copy.elapsed : copy.duration}</span><strong>{runDuration(run, now)}</strong></div>
       </div>}
-      <ol className="delivery-stages auto-test-stages" aria-label={copy.progress}>
-        {stages.map((stage, index) => (
-          <WorkflowStage key={stage} label={copy[stage]} current={live && index === stageIndex}
-            state={stageState(run, index, stageIndex)} />
-        ))}
-      </ol>
+      <RunStages run={run} copy={copy} now={now} />
       {live && run.phase === "testing" && run.detail && <p role="status">{run.detail}</p>}
     </div>
   </section>;
@@ -392,6 +363,7 @@ function IssueDetail({ run, attempts, workspaceId, copy, date, now, pending, bus
   onReset?: () => void;
 }): React.JSX.Element {
   const [caseId, setCaseId] = useState<string>();
+  const [outcomeSlot, setOutcomeSlot] = useState<HTMLDivElement | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const historyButton = useRef<HTMLButtonElement>(null);
   const showHistory = run.status !== "running" || attempts.length > 1 || run.attempt_count > 1;
@@ -399,7 +371,7 @@ function IssueDetail({ run, attempts, workspaceId, copy, date, now, pending, bus
   const issue = `https://${run.jira_site}/browse/${run.issue_key}`;
 
   return (
-    <article className="auto-test-detail" aria-labelledby={caseId ? "auto-test-case-title" : "auto-test-run-title"}
+    <article className="auto-test-detail" aria-labelledby="auto-test-run-title"
       onKeyDown={event => {
         if (event.key !== "Escape" || caseId || pending || event.defaultPrevented) return;
         if (event.target instanceof Element && event.target.closest("dialog")) return;
@@ -408,7 +380,7 @@ function IssueDetail({ run, attempts, workspaceId, copy, date, now, pending, bus
           historyButton.current?.focus();
         } else onBack();
       }}>
-      <div hidden={Boolean(caseId)}>
+      <div>
         <div className="auto-test-detail-meta">
           <button className="auto-test-back" type="button" disabled={pending} onClick={onBack}>
             <ArrowLeft size={15} aria-hidden="true" />{copy.runs}
@@ -417,7 +389,8 @@ function IssueDetail({ run, attempts, workspaceId, copy, date, now, pending, bus
           <a className="auto-test-issue-link auto-test-issue-key" href={issue} target="_blank" rel="noreferrer">
             {run.issue_key}<ArrowUpRight size={13} aria-hidden="true" />
           </a>
-          <RunStatus run={run} copy={copy} />
+          {(run.status !== "completed" || !!run.pending_questions?.length || !Object.keys(run.counts).length) &&
+            <RunStatus run={run} copy={copy} />}
           {showHistory && <button type="button" id="auto-test-attempts-title" ref={historyButton}
             className="auto-test-disclosure" aria-expanded={historyOpen} aria-controls="auto-test-attempts"
             onClick={() => setHistoryOpen(open => !open)}>
@@ -427,9 +400,12 @@ function IssueDetail({ run, attempts, workspaceId, copy, date, now, pending, bus
           </button>}
         </div>
         <header className="page-heading auto-test-detail-header">
-          <h1 id="auto-test-run-title" tabIndex={-1} className={/^[【「『（]/.test(run.issue_title) ? "has-opening-bracket" : undefined}>
-            {run.issue_title}
-          </h1>
+          <div className="auto-test-title-line">
+            <h1 id="auto-test-run-title" tabIndex={-1} className={/^[【「『（]/.test(run.issue_title) ? "has-opening-bracket" : undefined}>
+              {run.issue_title}
+            </h1>
+            <div ref={setOutcomeSlot} />
+          </div>
           <div className="auto-test-toolbar">
             {run.status === "blocked" && !run.pending_questions?.length && <button type="button" className="button button-secondary" onClick={onSettings}>
               <DashboardIcon name="settings" size={15} />{copy.settings}
@@ -476,8 +452,8 @@ function IssueDetail({ run, attempts, workspaceId, copy, date, now, pending, bus
         </section>}
       </div>
       <AutoTestReport key={run.run_id} run={run} workspaceId={workspaceId} copy={copy}
-        caseId={caseId} onSelectCase={setCaseId} date={date} duration={runDuration(run, now)}
-        pending={pending} busy={busy} perform={perform} />
+        caseId={caseId} onSelectCase={setCaseId} date={date} now={now}
+        pending={pending} busy={busy} perform={perform} outcomeSlot={outcomeSlot} />
     </article>
   );
 }

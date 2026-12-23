@@ -1,4 +1,4 @@
-import { Download, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Download, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { dashboardApi } from "../../app/api";
 import { useI18n } from "../../shared/i18n";
@@ -8,11 +8,12 @@ export type EvidenceFile = {
   kind: AutoTestRun["artifacts"][number]["kind"];
   url: string;
   label: string;
+  images?: { url: string; label: string }[];
 };
 
 export function EvidencePreview({ file, copy, onClose }: {
   file: EvidenceFile;
-  copy: { download: string; previewLoading: string; previewFailed: string };
+  copy: { download: string; previewLoading: string; previewFailed: string; previousImage: string; nextImage: string };
   onClose: () => void;
 }): React.JSX.Element {
   const { t } = useI18n();
@@ -21,6 +22,16 @@ export function EvidencePreview({ file, copy, onClose }: {
   const [sheetIndex, setSheetIndex] = useState(0);
   const [failed, setFailed] = useState(false);
   const sheet = sheets?.[sheetIndex];
+  const images = file.images ?? [file];
+  const [index, setIndex] = useState(() => Math.max(0, images.findIndex(image => image.url === file.url)));
+  const touch = useRef<number | undefined>(undefined);
+
+  function move(offset: number): void {
+    const next = index + offset;
+    if (next < 0 || next >= images.length) return;
+    setFailed(false);
+    setIndex(next);
+  }
 
   useEffect(() => {
     const dialog = dialogRef.current!;
@@ -44,6 +55,36 @@ export function EvidencePreview({ file, copy, onClose }: {
     return () => controller.abort();
   }, [file.kind, file.url]);
 
+  if (file.kind === "screenshot") {
+    const image = images[index];
+    return <dialog className="auto-test-lightbox" ref={dialogRef} aria-label={image.label}
+      onCancel={event => { event.preventDefault(); onClose(); }}
+      onClick={event => { if (event.target === event.currentTarget) onClose(); }}
+      onTouchStart={event => { touch.current = event.touches.length === 1 ? event.touches[0].clientX : undefined; }}
+      onTouchEnd={event => {
+        if (touch.current === undefined) return;
+        const distance = touch.current - event.changedTouches[0].clientX;
+        touch.current = undefined;
+        if (Math.abs(distance) > 60) move(Math.sign(distance));
+      }}
+      onKeyDown={event => {
+        if (event.key === "ArrowLeft") move(-1);
+        if (event.key === "ArrowRight") move(1);
+      }}>
+      <button type="button" aria-label={t("app.close")} onClick={onClose} autoFocus><X /></button>
+      {images.length > 1 && <>
+        <button type="button" aria-label={copy.previousImage} disabled={!index} onClick={() => move(-1)}>
+          <ChevronLeft />
+        </button>
+        <button type="button" aria-label={copy.nextImage} disabled={index === images.length - 1} onClick={() => move(1)}>
+          <ChevronRight />
+        </button>
+      </>}
+      {failed ? <p role="alert">{copy.previewFailed}</p> :
+        <img key={image.url} src={image.url + "?inline=true"} alt={image.label} onError={() => setFailed(true)} />}
+    </dialog>;
+  }
+
   const src = file.url + "?inline=true";
   return <dialog ref={dialogRef} className="auto-test-preview" aria-labelledby="auto-test-preview-title"
     onCancel={(event) => { event.preventDefault(); onClose(); }}
@@ -57,9 +98,7 @@ export function EvidencePreview({ file, copy, onClose }: {
         onClick={onClose} autoFocus><X size={19} aria-hidden="true" /></button>
     </header>
     {failed ? <p className="auto-test-preview-message" role="alert">{copy.previewFailed}</p>
-      : file.kind === "screenshot" ? (
-        <img className="auto-test-preview-media" src={src} alt={file.label} onError={() => setFailed(true)} />
-      ) : file.kind === "video" ? (
+      : file.kind === "video" ? (
         <video className="auto-test-preview-media" src={src} aria-label={file.label} controls playsInline
           preload="metadata" onError={() => setFailed(true)} />
       ) : sheet ? (

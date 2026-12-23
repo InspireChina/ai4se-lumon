@@ -170,6 +170,15 @@ class StorySummary(Record):
     preview_case: Annotated[str, Field(pattern=r"^TC-[0-9]{3}$")] | None = None
 
 
+RunStage = Literal["preflight", "claiming", "preparing", "testing"]
+
+
+class StageTiming(Record):
+    stage: RunStage
+    started_at: datetime
+    finished_at: datetime | None = None
+
+
 class TestRun(Record):
     run_id: UUID
     workspace_id: UUID
@@ -181,6 +190,7 @@ class TestRun(Record):
     finished_at: datetime | None = None
     status: RunStatus = "running"
     phase: str = "preflight"
+    stage_timings: tuple[StageTiming, ...] = ()
     pilot: bool = False
     clarification_run_id: UUID | None = None
     inquiry: JiraInquiry | None = None

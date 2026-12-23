@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from typing import Literal
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
@@ -29,7 +30,14 @@ from lumon.auto_test.jira import (
     allow_status_retest,
 )
 from lumon.auto_test.jira_media import prepare_recording
-from lumon.auto_test.model import ISSUE_PATTERN, PollResult, PreflightReport, TestRun
+from lumon.auto_test.model import (
+    ISSUE_PATTERN,
+    PollResult,
+    PreflightReport,
+    RunStage,
+    StageTiming,
+    TestRun,
+)
 from lumon.auto_test.platforms import platform_profiles, platform_targets
 from lumon.auto_test.preflight import inspect_preflight
 from lumon.auto_test.prompts import test_prompt
@@ -242,6 +250,7 @@ class AutoTestService:
             return store.save_poll(PollResult(status="idle", detail=detail))
         issue = candidate.issue
         answered = candidate.answered
+        started_at = datetime.now(UTC)
         run = TestRun(
             answered_run_id=answered.run.run_id if answered else None,
             answers=issue.answers,
@@ -252,7 +261,8 @@ class AutoTestService:
             issue_key=issue.key,
             issue_title=issue.title,
             pilot=candidate.pilot,
-            phase="preflight",
+            started_at=started_at,
+            stage_timings=(StageTiming(stage="preflight", started_at=started_at),),
         )
         store.save(run)
         store.save_poll(PollResult(status="ran", run_id=run.run_id))
@@ -283,7 +293,7 @@ class AutoTestService:
             codex = self._runner(agent)
             if not codex.is_available() or not await asyncio.to_thread(codex.is_authenticated):
                 raise PreflightError("Install and sign in to Codex CLI.")
-            run = _update(
+            run = _transition(
                 store,
                 run,
                 model_name=agent.agent_model,
@@ -300,17 +310,16 @@ class AutoTestService:
         except LumonError as exc:
             rejected = isinstance(exc, JiraError) and exc.rejected
             claim_status = "none" if rejected else run.jira.qa_claim_status
-            run = _update(
+            run = _transition(
                 store,
                 run,
                 status="blocked",
                 phase="finished",
-                finished_at=datetime.now(UTC),
                 detail=redact_diagnostic(str(exc), redact),
                 jira=run.jira.model_copy(update={"qa_claim_status": claim_status}),
             )
         else:
-            run = _update(
+            run = _transition(
                 store,
                 run,
                 phase="preparing",
@@ -431,11 +440,10 @@ class AutoTestService:
             )
         finally:
             await sources.close()
-        return _update(
+        return _transition(
             store,
             run,
             revisions=sources.revisions,
-            finished_at=datetime.now(UTC),
             phase="finished",
             current_case_id=None,
             current_step=None,
@@ -506,7 +514,9 @@ async def _execute(
         await sources.pin(repo.name)
     if any(profile.repository not in sources.pinned for profile in platform_profiles(settings)):
         raise PreflightError("Select registered Workspace repositories.")
-    control.run = _update(control.store, control.run, phase="testing", revisions=sources.revisions)
+    control.run = _transition(
+        control.store, control.run, phase="testing", revisions=sources.revisions
+    )
     prompt = test_prompt(
         control.run,
         control.issue,
@@ -558,8 +568,20 @@ async def _until_stopped(
             await asyncio.gather(task, return_exceptions=True)
 
 
-def _update(store: RunStore, run: TestRun, **changes: object) -> TestRun:
-    updated = run.model_copy(update=changes)
+def _transition(
+    store: RunStore, run: TestRun, *, phase: RunStage | Literal["finished"], **changes: object
+) -> TestRun:
+    # Close the previous stage and open its successor in the same persisted snapshot.
+    now = datetime.now(UTC)
+    timings = run.stage_timings
+    if timings:
+        completed = timings[-1].model_copy(update={"finished_at": now})
+        timings = (*timings[:-1], completed)
+    if phase == "finished":
+        changes["finished_at"] = now
+    else:
+        timings = (*timings, StageTiming(stage=phase, started_at=now))
+    updated = run.model_copy(update={**changes, "phase": phase, "stage_timings": timings})
     store.save(updated)
     return updated
 

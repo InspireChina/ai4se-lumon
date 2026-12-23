@@ -85,6 +85,11 @@ export interface AutoTestWorkflow {
 }
 
 export interface AutoTestRun {
+  stage_timings?: {
+    stage: "preflight" | "claiming" | "preparing" | "testing";
+    started_at: string;
+    finished_at: string | null;
+  }[];
   run_id: string;
   issue_key: string;
   issue_title: string;

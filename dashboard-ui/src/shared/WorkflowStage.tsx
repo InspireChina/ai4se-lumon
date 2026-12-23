@@ -14,11 +14,12 @@ const markers = {
 
 export type StageState = keyof typeof markers;
 
-export function WorkflowStage({ label, state, current = false, hint }: {
+export function WorkflowStage({ label, state, current = false, hint, duration }: {
   label: string;
   state: StageState;
   current?: boolean;
   hint?: string;
+  duration?: string;
 }): React.JSX.Element {
   const Icon = markers[state];
   return <li className={`is-${state}${current ? " is-active" : ""}`} aria-current={current ? "step" : undefined} title={hint}>
@@ -26,5 +27,6 @@ export function WorkflowStage({ label, state, current = false, hint }: {
       {Icon ? <Icon size={13} className={state === "running" ? "spin" : undefined} /> : <span className="delivery-stage-dot" />}
     </span>
     <span>{label}{hint && <span className="sr-only"> {hint}</span>}</span>
+    {duration && <span className="delivery-stage-duration">{duration}</span>}
   </li>;
 }
