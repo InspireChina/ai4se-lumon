@@ -17,6 +17,17 @@ An occupied port produces an error instead of silently changing the address.
 The installed Wheel contains the compiled frontend, so Node is only needed
 when developing or building the package.
 
+## Changelog
+
+Select the version number at the bottom of the sidebar, or the book icon when
+the sidebar is collapsed. On narrow screens, select **Changelog** beside the
+Lumon logo. Jump to a version or scroll
+through the highlights. The date marks the first release in each series.
+
+The Dashboard bundles these highlights for offline use. When a feature ships,
+update the matching major.minor entry in `dashboard-ui/src/app/changelogEntries.ts`
+in all three languages. Add an entry only for a new series.
+
 ## Workspace registry
 
 Lumon keeps the machine-local Workspace list outside the Workspace directory:

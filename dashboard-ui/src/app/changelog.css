@@ -1,0 +1,114 @@
+.changelog {
+  width: min(740px, calc(100vw - 32px));
+  max-width: none;
+  max-height: min(720px, 88dvh);
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  color: var(--ink);
+  background: var(--panel);
+  box-shadow: 0 18px 64px #121b3426;
+}
+
+.changelog[open] { display: flex; flex-direction: column; }
+.changelog::backdrop { background: #141d395c; }
+
+.changelog > header {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 18px 24px;
+  border-bottom: 1px solid var(--line);
+}
+
+.changelog h2 { margin: 0 auto 0 0; font-size: 19px; font-weight: 500; }
+.changelog select {
+  width: auto;
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 13px;
+}
+
+.changelog-list {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 26px 30px 30px 34px;
+  scroll-padding-top: 26px;
+}
+
+.changelog-list section { position: relative; padding-left: 25px; }
+.changelog-list section:not(:last-child) { padding-bottom: 30px; }
+.changelog-list section:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  top: 15px;
+  bottom: -15px;
+  left: 0;
+  border-left: 1px solid var(--line);
+}
+
+.changelog h3 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 14px;
+  font-size: 20px;
+  font-weight: 500;
+  line-height: 30px;
+}
+
+.changelog h3::before {
+  content: "";
+  position: absolute;
+  left: -5px;
+  top: 10px;
+  width: 7px;
+  height: 7px;
+  border: 2px solid var(--muted-light);
+  border-radius: 50%;
+  background: white;
+  box-shadow: 0 0 0 4px white;
+}
+
+.changelog h3:has([aria-current])::before {
+  background: var(--accent);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 4px var(--accent-soft);
+}
+
+.changelog h3:focus-visible { outline: 2px solid var(--accent-line); outline-offset: 3px; }
+.changelog h3 span {
+  padding: 0 8px;
+  border-radius: 6px;
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+  font-size: 12px;
+  line-height: 22px;
+}
+
+.changelog time { margin-left: auto; color: var(--muted); font-size: 13px; font-weight: 400; }
+.changelog ul {
+  margin: 0;
+  padding-inline-start: 1.3em;
+  list-style-type: "–  ";
+  color: #424e64;
+  font-size: 14px;
+  line-height: 1.65;
+}
+
+.changelog li::marker { color: var(--muted); }
+.changelog li + li { margin-top: 8px; }
+
+@media (max-width: 600px) {
+  .changelog { width: calc(100vw - 20px); max-height: calc(100dvh - 24px); }
+  .changelog > header { padding: 14px; gap: 8px; }
+  .changelog h2 { font-size: 17px; }
+  .changelog-list { padding: 20px 16px 24px 20px; }
+  .changelog-list section { padding-left: 17px; }
+  .changelog h3 { gap: 6px; font-size: 18px; }
+  .changelog time { font-size: 12px; }
+}

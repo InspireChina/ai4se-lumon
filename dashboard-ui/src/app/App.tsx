@@ -1,6 +1,7 @@
 import { AlertTriangle, ChevronLeft, CheckCircle2, LoaderCircle, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, dashboardApi } from "./api";
+import { Changelog } from "./Changelog";
 import { DashboardHeader } from "./DashboardHeader";
 import { readNavigation, writeNavigation } from "./navigation";
 import { AgentSettingsPage } from "../features/agent/AgentSettingsPage";
@@ -344,7 +345,7 @@ export function App(): React.JSX.Element {
         </nav>
         <div className="sidebar-footer">
           <img className="company-logo" src="/inspire-group-logo-white.png" alt={t("app.companyLogoAlt")} />
-          <span className="sidebar-version">v{appVersion ?? "—"}</span>
+          <Changelog version={appVersion} />
         </div>
       </aside>
       <button

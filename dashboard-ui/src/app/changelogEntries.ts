@@ -1,0 +1,220 @@
+import type { Locale } from "../shared/i18n";
+
+// One entry per major.minor series, newest first. Fold later features into the same entry.
+interface Series {
+  version: string;
+  firstReleased: string;
+  highlights: Record<Locale, string>[];
+}
+
+export const changelog: Series[] = [
+  {
+    version: "2.9", firstReleased: "2026-12-17",
+    highlights: [
+      { en: "Continue long Feishu conversations without reloading the full chat history into Lumon",
+        "zh-CN": "在飞书继续长对话时，Lumon 无需重新加载完整聊天记录",
+        "zh-TW": "在飛書繼續長對話時，Lumon 無需重新載入完整聊天紀錄" },
+      { en: "Open the changelog from the sidebar to see what changed in each version series",
+        "zh-CN": "从侧栏打开更新日志，按版本系列查看新功能",
+        "zh-TW": "從側欄開啟更新日誌，按版本系列查看新功能" },
+      { en: "Review screenshots and recordings for each test step in the Auto Test drawer",
+        "zh-CN": "在 Auto Test 复核抽屉中按步骤查看截图与录屏",
+        "zh-TW": "在 Auto Test 複核抽屜中按步驟查看截圖與錄影" },
+      { en: "See how long each workflow stage took in the test report",
+        "zh-CN": "测试报告显示工作流各阶段的实际耗时",
+        "zh-TW": "測試報告顯示工作流程各階段的實際耗時" },
+      { en: "Preview matching Jira issues before saving a JQL query",
+        "zh-CN": "保存 JQL 前可预览匹配的 Jira 卡片",
+        "zh-TW": "儲存 JQL 前可預覽符合條件的 Jira 卡片" },
+      { en: "Reply to Auto Test questions in Jira in one or more messages to trigger a scheduled retest",
+        "zh-CN": "启用排程后，可在 Jira 分次回复 Auto Test 的阻塞问题，触发自动重测",
+        "zh-TW": "啟用排程後，可在 Jira 分次回覆 Auto Test 的阻塞問題，觸發自動重測" },
+      { en: "Review Auto Test screenshots in Jira comments by test case and step",
+        "zh-CN": "在 Jira 评论中按用例和步骤查看 Auto Test 验收截图",
+        "zh-TW": "在 Jira 留言中依用例和步驟查看 Auto Test 驗收截圖" },
+      { en: "Edit Story Planning and Technical Planning workflows, including for projects without Jira",
+        "zh-CN": "可编辑需求与技术规划工作流，也支持没有 Jira 的项目",
+        "zh-TW": "可編輯需求與技術規劃工作流程，也支援沒有 Jira 的專案" },
+      { en: "Control which Feishu members and groups can use the Agent",
+        "zh-CN": "分别审批可以使用 Agent 的飞书成员和群组",
+        "zh-TW": "分別核准可以使用 Agent 的飛書成員和群組" },
+      { en: "The Feishu Agent tells you when you need administrator approval",
+        "zh-CN": "飞书 Agent 会在权限不足时提示你联系管理员",
+        "zh-TW": "飛書 Agent 會在權限不足時提示你聯絡管理員" },
+      { en: "Expand an Auto Scan finding in Feishu to see its impact, cause and suggested fix",
+        "zh-CN": "在飞书的 Auto Scan 报告中展开问题，查看影响、原因和修复建议",
+        "zh-TW": "在飛書的 Auto Scan 報告中展開問題，查看影響、原因和修正建議" },
+    ],
+  },
+  {
+    version: "2.8", firstReleased: "2026-12-16",
+    highlights: [
+      { en: "Recheck unexpected results on the current screen without repeating a submission",
+        "zh-CN": "结果与预期不符时，在当前画面再次核对，避免重复提交",
+        "zh-TW": "結果與預期不符時，在目前畫面再次核對，避免重複提交" },
+      { en: "See all clarification questions and choices in Feishu replies and conversation history",
+        "zh-CN": "飞书回复与对话记录保留完整的澄清问题和选项",
+        "zh-TW": "飛書回覆與對話紀錄保留完整的澄清問題和選項" },
+    ],
+  },
+  {
+    version: "2.7", firstReleased: "2026-12-13",
+    highlights: [
+      { en: "Run Story Planning and Technical Planning on demand or on a schedule",
+        "zh-CN": "支持手动或定时运行需求与技术规划",
+        "zh-TW": "支援手動或定時執行需求與技術規劃" },
+      { en: "Read each full draft in Feishu",
+        "zh-CN": "在飞书中修改草稿后，可直接阅读完整新版",
+        "zh-TW": "在飛書中修改草稿後，可直接閱讀完整新版" },
+      { en: "Distinguish mock evidence from real acceptance results in test reports",
+        "zh-CN": "测试报告分开展示模拟证据与真实验收结果",
+        "zh-TW": "測試報告分開顯示模擬證據與真實驗收結果" },
+    ],
+  },
+  {
+    version: "2.6", firstReleased: "2026-12-09",
+    highlights: [
+      { en: "Test one story across Web, iOS and Android",
+        "zh-CN": "同一张 Story 可跨 Web、iOS 和 Android 验收",
+        "zh-TW": "同一張 Story 可跨 Web、iOS 和 Android 驗收" },
+      { en: "Choose a model and reasoning effort for each task type",
+        "zh-CN": "按任务类型设置模型与推理强度",
+        "zh-TW": "按任務類型設定模型與推理強度" },
+      { en: "Track token usage and estimated cost per run",
+        "zh-CN": "查看每次执行的 Token 用量和预估费用",
+        "zh-TW": "查看每次執行的 Token 用量和預估費用" },
+    ],
+  },
+  {
+    version: "2.5", firstReleased: "2026-12-08",
+    highlights: [
+      { en: "Check the test environment, run a specific Jira issue and follow live diagnostics",
+        "zh-CN": "检查测试环境，指定 Jira 卡片试跑并查看实时诊断日志",
+        "zh-TW": "檢查測試環境，指定 Jira 卡片試跑並查看即時診斷日誌" },
+      { en: "Resumed conversations pick up changes to workflows and capabilities",
+        "zh-CN": "继续对话时，Agent 会读取最新的工作流和能力设置",
+        "zh-TW": "繼續對話時，Agent 會讀取最新的工作流程和能力設定" },
+    ],
+  },
+  {
+    version: "2.4", firstReleased: "2026-12-08",
+    highlights: [
+      { en: "Automatically create Jira bugs for scan findings in the active sprint",
+        "zh-CN": "可将扫描发现的问题自动建为 Jira Bug，加入当前 Sprint",
+        "zh-TW": "可將掃描發現的問題自動建立為 Jira Bug，加入目前的 Sprint" },
+    ],
+  },
+  {
+    version: "2.3", firstReleased: "2026-11-27",
+    highlights: [
+      { en: "Run tests on iOS, choose a saved account per case and view run history by issue",
+        "zh-CN": "支持 iOS 测试、为用例选择已保存的账号，并按卡片查看执行历史",
+        "zh-TW": "支援 iOS 測試、為用例選擇已儲存的帳號，並按卡片查看執行紀錄" },
+      { en: "View test screenshots directly in Jira comments and configure target statuses",
+        "zh-CN": "在 Jira 评论中直接查看测试截图，并可配置卡片流转的目标状态",
+        "zh-TW": "在 Jira 留言中直接查看測試截圖，並可設定卡片流轉的目標狀態" },
+    ],
+  },
+  {
+    version: "2.2", firstReleased: "2026-11-19",
+    highlights: [
+      { en: "Run Auto Test from Jira issues and share Jira settings across automations",
+        "zh-CN": "Auto Test 可根据 Jira 卡片自动验收，各自动化流程共用工作区的 Jira 设置",
+        "zh-TW": "Auto Test 可根據 Jira 卡片自動驗收，各自動化流程共用工作區的 Jira 設定" },
+      { en: "Read Feishu documents, email threads and attachments in a conversation",
+        "zh-CN": "可在对话中读取飞书文档、完整邮件往来和附件",
+        "zh-TW": "可在對話中讀取飛書文件、完整郵件往來和附件" },
+      { en: "Resume blocked delivery work from replies in Jira",
+        "zh-CN": "可根据 Jira 回复继续处理被阻塞的交付任务",
+        "zh-TW": "可根據 Jira 回覆繼續處理被阻塞的交付任務" },
+    ],
+  },
+  {
+    version: "2.1", firstReleased: "2026-11-04",
+    highlights: [
+      { en: "Manage skills per workspace",
+        "zh-CN": "可按工作区管理技能",
+        "zh-TW": "可按工作區管理技能" },
+      { en: "Workflows and capabilities each have their own page",
+        "zh-CN": "工作流和能力各有独立页面",
+        "zh-TW": "工作流程和能力各有獨立頁面" },
+      { en: "Stop a scan in progress from the Dashboard",
+        "zh-CN": "可在控制台停止正在进行的扫描",
+        "zh-TW": "可在控制台停止正在執行的掃描" },
+    ],
+  },
+  {
+    version: "2.0", firstReleased: "2026-10-31",
+    highlights: [
+      { en: "Search personal, shared and organization repositories on GitHub by owner or name",
+        "zh-CN": "在 GitHub 按所有者或名称搜索个人、共享和组织仓库",
+        "zh-TW": "在 GitHub 按擁有者或名稱搜尋個人、共用和組織儲存庫" },
+      { en: "Fetch changes for the selected time window and include a baseline for comparison",
+        "zh-CN": "按选定的时间范围获取代码变更，并保留用于对比的基准版本",
+        "zh-TW": "按選定的時間範圍取得程式碼變更，並保留用於比對的基準版本" },
+    ],
+  },
+  {
+    version: "1.5", firstReleased: "2026-10-22",
+    highlights: [
+      { en: "Set up a workspace with guided onboarding and check Web, iOS and Android tools",
+        "zh-CN": "通过引导创建工作区，检查 Web、iOS 和 Android 测试工具",
+        "zh-TW": "透過引導建立工作區，檢查 Web、iOS 和 Android 測試工具" },
+      { en: "Manage MCP servers and limit GitHub access to selected repositories",
+        "zh-CN": "管理 MCP 服务器，将 GitHub 访问范围限定在选定的仓库",
+        "zh-TW": "管理 MCP 伺服器，將 GitHub 存取範圍限定在選定的儲存庫" },
+    ],
+  },
+  {
+    version: "1.4", firstReleased: "2026-09-23",
+    highlights: [
+      { en: "Schedule workflows, see upcoming runs in Overview and send results through workspace webhooks",
+        "zh-CN": "为工作流设置定时任务，在总览中查看排程，通过工作区 Webhook 发送结果",
+        "zh-TW": "為工作流程設定定時任務，在總覽中查看排程，透過工作區 Webhook 傳送結果" },
+      { en: "Browse conversation history and switch models without restarting the Agent",
+        "zh-CN": "可浏览历史对话，无需重启 Agent 即可切换模型",
+        "zh-TW": "可瀏覽歷史對話，無需重新啟動 Agent 即可切換模型" },
+    ],
+  },
+  {
+    version: "1.3", firstReleased: "2026-09-23",
+    highlights: [
+      { en: "Use Auto Scan to check code quality and security on demand or on a schedule",
+        "zh-CN": "Auto Scan 支持手动或定时扫描代码质量与安全问题，并查看扫描报告",
+        "zh-TW": "Auto Scan 支援手動或定時掃描程式碼品質與安全問題，並查看掃描報告" },
+    ],
+  },
+  {
+    version: "1.2", firstReleased: "2026-09-17",
+    highlights: [
+      { en: "Send images and quote messages in Feishu",
+        "zh-CN": "飞书对话支持图片和引用消息",
+        "zh-TW": "飛書對話支援圖片和引用訊息" },
+      { en: "Group replies stay in the original thread",
+        "zh-CN": "群聊回复保留在原话题中",
+        "zh-TW": "群組回覆保留在原討論串中" },
+      { en: "Describe the tools and resources the Agent can use in each workspace",
+        "zh-CN": "可为每个工作区说明 Agent 能使用的工具和资源",
+        "zh-TW": "可為每個工作區說明 Agent 能使用的工具和資源" },
+    ],
+  },
+  {
+    version: "1.1", firstReleased: "2026-09-17",
+    highlights: [
+      { en: "Edit and keep separate workflows for each workspace",
+        "zh-CN": "各工作区可独立编辑和保存自己的工作流",
+        "zh-TW": "各工作區可獨立編輯和儲存自己的工作流程" },
+    ],
+  },
+  {
+    version: "1.0", firstReleased: "2026-09-06",
+    highlights: [
+      { en: "Create a workspace from the CLI and manage its settings in the local Dashboard",
+        "zh-CN": "通过命令行创建工作区，在本地控制台管理设置",
+        "zh-TW": "透過命令列建立工作區，在本機控制台管理設定" },
+      { en: "Connect the workspace to Feishu and follow the Agent’s progress in chat",
+        "zh-CN": "将工作区接入飞书，在对话中跟踪 Agent 的执行进度",
+        "zh-TW": "將工作區接入飛書，在對話中追蹤 Agent 的執行進度" },
+    ],
+  },
+];
