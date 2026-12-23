@@ -282,7 +282,9 @@ Agent 的 Session 边界是稳定的：
 4. 当前用户消息以及执行约束。
 
 当同一个 Session 收到后续消息时，Lumon 用 `thread/resume` 恢复原生会话，再用
-`turn/start` 发送增量输入。后续轮次会载入当前 Flow 和 Capability 摘要。Repository 清单有变更时才重发。
+`turn/start` 发送增量输入。恢复会话或因会话被占用而调用 `thread/fork` 时，Lumon 设置
+`excludeTurns: true`。Codex 保留会话上下文，响应中省略历史轮次，避免长对话超出单条 RPC 消息的大小限制。
+后续轮次会载入当前 Flow 和 Capability 摘要。Repository 清单有变更时才重发。
 如果该会话已有执行中的轮次，追加消息改用 `turn/steer` 注入同一个轮次。
 Run 的 `prompt_text` 保存初始输入；追加输入单独保存在该 Session 的消息历史中。
 

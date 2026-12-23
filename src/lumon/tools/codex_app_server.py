@@ -111,6 +111,8 @@ class _Execution:
             params["model"] = self.tool.model
         if self.request.resume_session_id:
             params["threadId"] = self.request.resume_session_id
+            # Codex keeps the context. Returning all turns can exceed the RPC line limit.
+            params["excludeTurns"] = True
             try:
                 response = await self.rpc.request("thread/resume", params)
             except CodexRpcError as exc:

@@ -223,6 +223,7 @@ def test_busy_conversation_forks_history_before_the_first_turn(
     assert methods == ["initialize", "initialized", "thread/resume", "thread/fork", "turn/start"]
     expected = {
         "threadId": "previous-session",
+        "excludeTurns": True,
         "cwd": str(tmp_path),
         "approvalPolicy": "never",
         "model": "fixture-model",
@@ -496,7 +497,9 @@ def test_paused_session_resume_preserves_permissions_in_protocol(tmp_path: Path)
     assert result.status == "succeeded"
     calls = requests(tmp_path)
     resume = next(c for c in calls if c["method"] == "thread/resume")
-    assert cast(dict[str, object], resume["params"])["threadId"] == "thread-1"
+    resume_params = cast(dict[str, object], resume["params"])
+    assert resume_params["threadId"] == "thread-1"
+    assert resume_params["excludeTurns"] is True
     turn = next(c for c in calls if c["method"] == "turn/start")
     assert cast(dict[str, object], turn["params"])["sandboxPolicy"] == {
         "type": "readOnly",
