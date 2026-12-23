@@ -963,7 +963,7 @@ def test_access_checked_before_loading_quotes_and_when_recovering_history(
     )
     channel = AgentFeishuChannel(AgentConfig(feishu_app_id="app", feishu_app_secret="fake"))
     access = AgentSessionStore(tmp_path).access
-    channel.admit = lambda message: access.admit("app", message)
+    channel.check_access = lambda message: access.evaluate("app", message)
     received: list[InboundMessage] = []
     fetched: list[str] = []
     raw = {**_raw("p2p", "question"), "reply": {"message_id": "parent"}, "create_time": 1}
@@ -982,12 +982,63 @@ def test_access_checked_before_loading_quotes_and_when_recovering_history(
         monkeypatch.setattr(sdk, "fetch_inbound_message", fetch)
         await sdk.handlers["message"](raw)
         assert not received and not fetched
+        assert len(sdk.sent) == 1
+        assert sdk.sent[0][0] == "oc_1" and sdk.sent[0][2] == {}
+        assert "沒有使用 Lumon Agent 的權限" in str(sdk.sent[0][1])
+        assert await channel.fetch_direct_history_message("oc_1", "om_1") is None
+        assert len(sdk.sent) == 1
+        fetched.clear()
         assert access.update("app", "user", "ou_1", "allowed")
         assert await channel.fetch_direct_history_message("oc_1", "om_1") is None
         assert fetched == ["om_1"]
         await sdk.handlers["message"]({**raw, "create_time": 4102444800000})
         assert fetched == ["om_1", "parent"]
         assert len(received) == 1 and access.permits("app", received[0])
+        assert len(sdk.sent) == 1
+        await channel.disconnect()
+
+    asyncio.run(run())
+
+
+def test_group_access_notice_only_replies_to_direct_mentions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        feishu_module,
+        "_sdk_module",
+        SimpleNamespace(
+            FeishuChannel=_FakeSdkChannel, PolicyConfig=_FakePolicy, InboundConfig=_FakeInbound
+        ),
+    )
+    channel = AgentFeishuChannel(AgentConfig(feishu_app_id="app", feishu_app_secret="fake"))
+    access = AgentSessionStore(tmp_path).access
+    channel.check_access = lambda message: access.evaluate("app", message)
+
+    async def handler(message: InboundMessage) -> None:
+        pytest.fail("Denied messages must not reach the agent.")
+
+    async def run() -> None:
+        await channel.connect(handler)
+        sdk = _FakeSdkChannel.instance
+        assert sdk is not None
+        send = sdk.handlers["message"]
+        await send(_raw("group", "ordinary chat"))
+        await send(_raw("group", "bot reply", sender_type="bot", mentioned_bot=True))
+        assert not sdk.sent and not access.entries("app")
+        mention = _raw("group", "private content", mentioned_bot=True)
+        await send(mention)
+        await send(mention)
+        assert len(sdk.sent) == 1
+        chat, body, options = sdk.sent[0]
+        assert chat == "oc_1" and options == {"reply_to": "om_1", "reply_in_thread": True}
+        assert "尚未獲得授權" in str(body) and "private content" not in str(body)
+        assert access.update("app", "group", "oc_1", "allowed")
+        await send({**mention, "id": "om_2"})
+        assert len(sdk.sent) == 2
+        assert access.update("app", "group", "oc_1", "pending")
+        assert access.update("app", "user", "ou_1", "allowed")
+        await send({**mention, "id": "om_3"})
+        assert len(sdk.sent) == 3
         await channel.disconnect()
 
     asyncio.run(run())

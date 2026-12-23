@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import logging
 import re
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from lumon.agents.agent.access import Admission
 from lumon.agents.agent.config import AgentConfig
 from lumon.agents.agent.model import (
     InboundFile,
@@ -47,7 +50,8 @@ class AgentFeishuChannel:
 
     def __init__(self, config: AgentConfig) -> None:
         self.config = config
-        self.admit: Callable[[InboundMessage], InboundMessage | None] | None = None
+        self.check_access: Callable[[InboundMessage], Admission] | None = None
+        self._notified_ids: deque[str] = deque(maxlen=256)
         self._channel: Any = None
         self._handler: MessageHandler | None = None
         self._recall_handler: RecallHandler | None = None
@@ -183,8 +187,8 @@ class AgentFeishuChannel:
             return None
         # The history endpoints omit chat_type. The caller lists only known DMs.
         direct_message = replace(message, chat_type="p2p")
-        if self.admit is not None:
-            approved = self.admit(direct_message)
+        if self.check_access is not None:
+            approved = self.check_access(direct_message).approved
             if approved is None:
                 return None
             direct_message = approved
@@ -312,17 +316,31 @@ class AgentFeishuChannel:
         if getattr(result, "success", True) is False:
             raise AgentRuntimeError("Feishu message send failed.")
 
+    async def admit_live(self, message: InboundMessage) -> InboundMessage | None:
+        """Only live requests can trigger a notice. Never fetch denied content."""
+        if self.check_access is None:
+            return message
+        decision = self.check_access(message)
+        if decision.missing_access and message.message_id not in self._notified_ids:
+            self._notified_ids.append(message.message_id)
+            notice = "你目前沒有使用 Lumon Agent 的權限。請聯絡管理員，獲准後再傳送訊息。"
+            if message.is_group:
+                notice = "你或此群組尚未獲得授權。請聯絡管理員，獲准後再 @ 我。"
+            try:
+                await self.reply(message, notice)
+            except AgentRuntimeError:
+                logging.getLogger(__name__).warning("Could not send Feishu access notice.")
+        return decision.approved
+
     async def _on_sdk_message(self, raw_message: Any) -> None:
         handler, loop = self._handler, self._loop
         if handler is None or loop is None:
             return
         for message, source in _inbound_sources(raw_message):
-            if self.admit is not None:
-                approved = self.admit(message)
-                if approved is None:
-                    continue
-                message = approved
-            message = await self._attach_quoted_message(message, source)
+            approved = await self.admit_live(message)
+            if approved is None:
+                continue
+            message = await self._attach_quoted_message(approved, source)
             await _dispatch_to_agent(loop, handler(message))
 
     async def _attach_quoted_message(

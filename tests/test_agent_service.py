@@ -2285,17 +2285,36 @@ def test_unknown_user_requires_approval_and_a_new_request(reload_runtime: Reload
         assert store.event_status(request.event_id) is None
         assert not reload_runtime.channel.attachment_requests
         assert not reload_runtime.channel.typing_added
-        assert not reload_runtime.channel.replies
+        assert len(reload_runtime.channel.replies) == 1
+        assert "沒有使用 Lumon Agent 的權限" in reload_runtime.channel.replies[0]
         assert not reload_runtime.telemetry.traces
         candidates = [item for item in store.access.entries("cli_test") if item.status == "pending"]
         assert [entry.subject_id for entry in candidates] == ["ou_new"]
         assert store.access.update("cli_test", "user", "ou_new", "allowed")
         await service.handle_message(request)
+        await service.handle_message(replace(request, message_id="another-old-message"))
+        assert len(reload_runtime.channel.replies) == 1
         assert store.event_status(request.event_id) is None
         await service.handle_message(replace(reload_message("fresh"), sender_id="ou_new"))
         await service.wait_for_idle()
         assert len(reload_runtime.runners[0][1].prompts) == 1
         assert store.event_status("fresh") == "succeeded"
+        await service.stop()
+
+    asyncio.run(run())
+
+
+def test_failed_denial_notice_never_starts_a_turn(reload_runtime: ReloadRuntime) -> None:
+    service = reload_runtime.service
+    request = replace(reload_message("denied"), sender_id="ou_new")
+    reload_runtime.channel.fail_replies = True
+
+    async def run() -> None:
+        await service.handle_message(request)
+        await service.wait_for_idle()
+        assert service.session_store.event_status(request.event_id) is None
+        assert not reload_runtime.runners[0][1].prompts
+        assert not reload_runtime.channel.typing_added
         await service.stop()
 
     asyncio.run(run())

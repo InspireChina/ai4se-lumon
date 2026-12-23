@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from lumon.agents.agent.access import Admission
 from lumon.agents.agent.config import AgentConfig, AgentConfigStore
 from lumon.agents.agent.feishu import AgentFeishuChannel
 from lumon.agents.agent.model import (
@@ -243,8 +244,8 @@ class AgentService:
             return ""
         return saved.feishu_app_id
 
-    def _admit(self, message: InboundMessage) -> InboundMessage | None:
-        return self.session_store.access.admit(self._access_app_id(), message)
+    def _check_access(self, message: InboundMessage) -> Admission:
+        return self.session_store.access.evaluate(self._access_app_id(), message)
 
     def _can_execute(self, message: InboundMessage) -> bool:
         if self.session_store.access.permits(self._access_app_id(), message):
@@ -259,8 +260,9 @@ class AgentService:
             return
         self._ensure_runtime()
         if message.access_key is None:
-            approved = self._admit(message)
-            if approved is None:
+            assert self._channel is not None
+            approved = await self._channel.admit_live(message)
+            if approved is None or not approved.access_key:
                 return
             message = approved
         elif not self.session_store.access.permits(self._access_app_id(), message):
@@ -324,7 +326,7 @@ class AgentService:
             self.agent_runner = create_agent_runner(config, codex_home=self._codex_home)
         if self._channel is None:
             self._channel = AgentFeishuChannel(config)
-        self._channel.admit = self._admit
+        self._channel.check_access = self._check_access
 
     @staticmethod
     def _new_telemetry(config: AgentConfig) -> AgentTelemetry:

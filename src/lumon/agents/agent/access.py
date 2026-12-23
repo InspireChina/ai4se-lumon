@@ -25,6 +25,12 @@ class AccessEntry:
     name: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class Admission:
+    approved: InboundMessage | None = None
+    missing_access: bool = False
+
+
 class AgentAccess:
     """Only observed identities can be approved. A new grant never revives old work."""
 
@@ -72,9 +78,12 @@ class AgentAccess:
             return cursor.rowcount == 1
 
     def admit(self, app_id: str, message: InboundMessage) -> InboundMessage | None:
+        return self.evaluate(app_id, message).approved
+
+    def evaluate(self, app_id: str, message: InboundMessage) -> Admission:
         """Register candidates before loading quoted content. Never retain denied payloads."""
         if not app_id or not message.admitted or not message.sender_id or not message.chat_id:
-            return None
+            return Admission()
         subjects: list[tuple[AccessKind, str]] = [("user", message.sender_id)]
         if message.is_group:
             subjects.append(("group", message.chat_id))
@@ -87,19 +96,17 @@ class AgentAccess:
                    SET last_seen = excluded.last_seen""",
                 [(app_id, kind, subject, seen) for kind, subject in subjects],
             )
-            grant = _grant(connection, app_id, message)
-        if grant is None:
-            return None
-        return replace(message, access_key=grant)
+            return _decision(connection, app_id, message)
 
     def permits(self, app_id: str, message: InboundMessage) -> bool:
         if not message.access_key or not message.admitted:
             return False
         with self._connect() as connection:
-            return _grant(connection, app_id, message) == message.access_key
+            approved = _decision(connection, app_id, message).approved
+            return approved is not None and approved.access_key == message.access_key
 
 
-def _grant(connection: sqlite3.Connection, app_id: str, message: InboundMessage) -> str | None:
+def _decision(connection: sqlite3.Connection, app_id: str, message: InboundMessage) -> Admission:
     # Read both grants in one snapshot. A group grant never implies membership.
     rows = connection.execute(
         """SELECT grant_id, granted_ms FROM agent_access
@@ -109,7 +116,8 @@ def _grant(connection: sqlite3.Connection, app_id: str, message: InboundMessage)
         (app_id, message.sender_id, message.chat_id if message.is_group else None),
     ).fetchall()
     if len(rows) != (2 if message.is_group else 1):
-        return None
+        return Admission(missing_access=True)
     if message.sent_ms is not None and message.sent_ms <= max(row["granted_ms"] for row in rows):
-        return None
-    return ".".join(row["grant_id"] for row in rows)
+        return Admission()
+    key = ".".join(row["grant_id"] for row in rows)
+    return Admission(approved=replace(message, access_key=key))
