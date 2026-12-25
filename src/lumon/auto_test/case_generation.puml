@@ -6,30 +6,32 @@ participant "測試 Agent" as Agent
 participant "測試環境" as QA
 Lumon -> Jira: 認領並確認狀態
 Lumon -> Agent: 提供需求、固定版本、平台、流程與 Capabilities
-Agent -> Agent: 依驗收條件選擇平台和規劃情境
+Agent -> Agent: 依驗收條件設計完整用例並選擇 UI 或後端驗收方式
 opt 需要行動應用
   Agent -> Agent: 有下載網址時取得成品，否則在本機建置
   Agent -> QA: 選擇裝置、安裝並啟動應用
 end
 loop 每個情境
-  Agent -> QA: 確認版本、角色與資料
+  Agent -> QA: 確認環境、角色、登入態與資料
   opt 工具、裝置或資料不可用
-    Agent -> Agent: 查閱可用能力，排除問題並記錄結果
+    Agent -> Agent: 組合可用能力排除問題並記錄結果
   end
-  alt 真實測試
-    Agent -> QA: 操作應用，按需核對後端
+  alt 真實 UI 測試
+    Agent -> QA: 操作應用並保留原貌完整截圖與紅框重點
+  else 真實後端／API 測試
+    Agent -> QA: 複用登入態與 Capabilities 驗證 API、資料、日誌或任務
   else 獨立 Mock
     Agent -> QA: 僅驗介面，保留驗收缺口
   else 無法安全執行
     Agent --> Lumon: 回報阻塞，繼續其他情境
   end
-  Agent -> Agent: 複核截圖與錄影關鍵幀，必要時重新取證
+  Agent -> Agent: 複核截圖、錄影關鍵幀或後端結構化證據
   Agent -> Lumon: 依用例、平台、目標、步驟與執行次數掛載驗收或診斷證據
-  Agent -> QA: 清理本輪建立的資料與資源
+  Agent -> QA: 清理本輪建立的資料與資源並確認還原
 end
 Agent -> Agent: 複核驗收條件，按需補測
-Agent --> Lumon: 提交報告、缺口與問題
-Lumon -> Jira: 校驗並回寫結果
+Agent --> Lumon: 提交完整報告、缺口與問題
+Lumon -> Jira: 校驗、發布逐案評論並流轉 Done 或 Block
 Jira --> Lumon: 排程讀取回覆
 opt 最新一輪阻塞留言下有新的人工回覆
   Lumon -> Lumon: 複核阻塞狀態、觸發條件與回覆

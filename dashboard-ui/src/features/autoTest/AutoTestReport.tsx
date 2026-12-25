@@ -1,6 +1,6 @@
 import {
   ChevronDown, ChevronRight, CircleAlert, CircleCheck, Download, Eye,
-  Clock3, FileSpreadsheet, Image, LoaderCircle, Maximize2, Video, Workflow, X,
+  Clock3, FileJson, FileSpreadsheet, Image, LoaderCircle, Maximize2, Video, Workflow, X,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -136,7 +136,11 @@ function caseMedia(item: AutoTestCaseDetail, copy: Copy, fileBase: string, onPre
   const multipleTargets = caseTargets(item).length > 1;
   const files = item.artifacts.filter(file => file.kind !== "workbook" && file.case_id === item.case_id)
     .map(file => {
-      const action = file.kind === "screenshot" ? copy.previewImage : copy.previewVideo;
+      const action = file.kind === "screenshot"
+        ? copy.previewImage
+        : file.kind === "record"
+          ? copy.previewRecord
+          : copy.previewVideo;
       const target = [file.platform && platformNames[file.platform], file.target].filter(Boolean).join(" · ");
       const diagnostic = file.purpose === "diagnostic" || ["blocked", "not_run"].includes(item.status);
       const context = [file.step && copy.step + " " + file.step, file.attempt && file.attempt > 1 && "#" + file.attempt,
@@ -145,7 +149,9 @@ function caseMedia(item: AutoTestCaseDetail, copy: Copy, fileBase: string, onPre
       const source = file.step ? item.steps[file.step - 1] : undefined;
       const assigned = source && source.platform === file.platform && (source.target ?? null) === (file.target ?? null)
         ? file.step : 0;
-      const caption = [action, (multipleTargets || !assigned) && target, ...context].filter(Boolean).join(" · ");
+      const caption = file.kind === "record" && file.summary
+        ? file.summary
+        : [action, (multipleTargets || !assigned) && target, ...context].filter(Boolean).join(" · ");
       return { kind: file.kind, label, caption, diagnostic, assigned, url: fileBase + encodeURIComponent(file.filename) };
     });
   const images = files.filter(file => file.kind === "screenshot").sort((a, b) =>
@@ -153,13 +159,13 @@ function caseMedia(item: AutoTestCaseDetail, copy: Copy, fileBase: string, onPre
   // The list has one shortcut to the gallery. Keep unassigned files outside numbered steps.
   return function renderMedia(step?: number): React.JSX.Element | null {
     const visible = files.filter(file => step === undefined
-      ? file.kind === "video" || file === images[0] : file.assigned === step);
+      ? file.kind === "video" || file.kind === "record" || file === images[0] : file.assigned === step);
     if (!visible.length) return null;
     return <div className="auto-test-media">
       {visible.map(file => {
         const screenshot = file.kind === "screenshot";
         const thumbnail = step !== undefined && screenshot;
-        const Icon = screenshot ? Image : Video;
+        const Icon = screenshot ? Image : file.kind === "record" ? FileJson : Video;
         return <button key={file.url} type="button"
           className={thumbnail ? "auto-test-thumbnail" : "auto-test-file-action auto-test-file-preview"}
           aria-label={file.label} title={file.label} aria-haspopup="dialog"

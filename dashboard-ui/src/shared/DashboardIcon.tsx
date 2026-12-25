@@ -1,6 +1,6 @@
 import {
   BookOpenCheck, createLucideIcon, FlaskConical, FolderGit2, GitBranch, KeyRound, Layers,
-  LayoutDashboard, Monitor, MonitorCheck, Plug, Puzzle, Rocket, ScanSearch, Settings,
+  LayoutDashboard, Monitor, MonitorCheck, Plug, Puzzle, Rocket, ScanSearch, Server, Settings,
 } from "lucide-react";
 import "./DashboardIcon.css";
 
@@ -68,7 +68,7 @@ export const dashboardIcons = {
   flows: WorkflowSteps, capabilities: Puzzle, skills: BookOpenCheck,
   workspace: Layers, map: WorkspaceMap, branch: GitBranch,
   jira: Jira, feishu: Feishu, mcp: Plug, langfuse: Trace, environment: MonitorCheck,
-  web: Monitor, ios: Ios, android: Android, docker: Docker, accounts: KeyRound,
+  web: Monitor, ios: Ios, android: Android, backend: Server, docker: Docker, accounts: KeyRound,
 };
 
 type IconName = keyof typeof dashboardIcons;

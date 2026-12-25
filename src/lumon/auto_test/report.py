@@ -1,9 +1,9 @@
 """Validate the Agent's final claims against Jira and the worker's evidence receipts."""
 
 import re
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from lumon.auto_test.config import Platform
 from lumon.auto_test.jira import JiraIssue
@@ -13,6 +13,7 @@ from lumon.auto_test.model import (
     AcceptanceReport,
     Artifact,
     Case,
+    CasePlatform,
     CaseResult,
     CaseStatus,
     JiraInquiry,
@@ -27,6 +28,7 @@ from lumon.auto_test.model import (
 from lumon.errors import PreflightError
 
 Mode = Literal["real", "mock"]
+_PLACEHOLDER_PRECONDITION = re.compile(r"^[-–—]+$")
 
 
 class ReportedCase(Case):
@@ -34,6 +36,15 @@ class ReportedCase(Case):
     mode: Mode
     status: CaseStatus
     actual: Text
+
+    @model_validator(mode="after")
+    def _reject_placeholder_preconditions(self) -> Self:
+        if _PLACEHOLDER_PRECONDITION.fullmatch(self.preconditions.strip()):
+            raise ValueError(
+                "Describe concrete preconditions (role, environment, data state) "
+                "instead of a placeholder."
+            )
+        return self
 
 
 class Submission(Record):
@@ -86,8 +97,10 @@ def _traceability(report: Submission, issue: JiraIssue) -> None:
 
 
 def resolve_target(
-    platform: Platform, name: str | None, targets: frozenset[PlatformTarget]
+    platform: CasePlatform, name: str | None, targets: frozenset[PlatformTarget]
 ) -> str | None:
+    if platform == "backend":
+        return name
     if not targets or (platform, name) in targets:
         return name
     choices = [target for kind, target in targets if kind == platform]
@@ -124,9 +137,8 @@ def _result(
     simulated = case.mode == "mock"
     if simulated and case.status == "passed":
         raise PreflightError("Mock cannot pass acceptance. Use review, failed or blocked.")
-    if case.primary_platform not in case.platforms or (
-        platforms and not set(case.platforms) <= platforms
-    ):
+    ui_platforms = {platform for platform in case.platforms if platform != "backend"}
+    if case.primary_platform not in case.platforms or (platforms and not ui_platforms <= platforms):
         raise PreflightError("Check the primary platform and configured test platforms.")
     attempt = max((file.attempt or 1 for file in artifacts), default=1)
     artifacts = tuple(_bind_file(case, file, attempt) for file in artifacts)
@@ -156,7 +168,7 @@ def _result(
         expected=case.expected,
         actual=case.actual,
         matched=case.status == "passed",
-        visible=primary is not None,
+        visible=primary is not None and primary.kind in {"screenshot", "video"},
         target=primary.target if primary else None,
         video_seconds=None,
         recording=recording,

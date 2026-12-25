@@ -11,6 +11,18 @@ export const changelog: Series[] = [
   {
     version: "2.9", firstReleased: "2026-12-17",
     highlights: [
+      { en: "Accept backend-only Stories and Bugs in Auto Test with structured backend evidence and platform login reuse",
+        "zh-CN": "Auto Test 支持纯后端 Story 与 Bug 验收，可复用现有平台登录态并提交结构化后端证据",
+        "zh-TW": "Auto Test 支援純後端 Story 與 Bug 驗收，可複用現有平台登入態並提交結構化後端證據" },
+      { en: "Show complete test cases, preconditions, test data, actual results and backend evidence in Jira comments and the Dashboard",
+        "zh-CN": "在 Jira 评论与 Dashboard 用例详情中完整展示前置条件、测试数据、步骤、实际结果与后端证据",
+        "zh-TW": "在 Jira 留言與 Dashboard 用例詳情中完整顯示前置條件、測試資料、步驟、實際結果與後端證據" },
+      { en: "Move Jira issues with pending manual checks to Block instead of closing them as Done",
+        "zh-CN": "存在待人工核验项的 Jira 卡片统一转至阻塞状态，避免误转为完成",
+        "zh-TW": "存在待人工核驗項目的 Jira 卡片統一轉至阻塞狀態，避免誤轉為完成" },
+      { en: "Keep full-frame Auto Test screenshots with red highlight boxes instead of blurring business screens",
+        "zh-CN": "Auto Test 保留完整测试画面并用细红框标示重点，取消一般业务画面打码",
+        "zh-TW": "Auto Test 保留完整測試畫面並用細紅框標示重點，取消一般業務畫面打碼" },
       { en: "Continue long Feishu conversations without reloading the full chat history into Lumon",
         "zh-CN": "在飞书继续长对话时，Lumon 无需重新加载完整聊天记录",
         "zh-TW": "在飛書繼續長對話時，Lumon 無需重新載入完整聊天紀錄" },

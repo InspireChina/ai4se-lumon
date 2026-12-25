@@ -47,6 +47,7 @@ from lumon.auto_test.model import (
     CaseResult,
     JiraInquiry,
     JiraReceipt,
+    ManualCheck,
     Observation,
     PollResult,
     Step,
@@ -372,7 +373,9 @@ def _fixture_agent(
 
 def _run_inputs(prompt: str) -> tuple[UUID, Path]:
     identity = re.search(r"--run-id ([0-9a-f-]{36})", prompt)
-    location = re.search(r"将媒体(?:文件)?直接放入 `?([^`（，]+?)`?[（，]", prompt)
+    location = re.search(
+        r"将媒体(?:文件|或后端证据 JSON)?\s*直接放入 `?([^`（，]+?)`?[（，]", prompt
+    )
     assert identity and location
     return UUID(identity[1]), Path(location[1])
 
@@ -437,7 +440,9 @@ def test_text_report_prioritizes_mismatches_and_uses_only_current_safe_evidence(
     assert text.index("TC-002") < text.index("TC-001") < text.index("TC-003")
     rich = json.dumps(jira_media.document(rendered, {}, blocker_root=False), ensure_ascii=False)
     for view in (text, rich):
-        assert "預期 已儲存 → 實際 草稿" in view and "模擬畫面（Mock）" in view
+        assert "預期結果" in view and "已儲存" in view
+        assert "實際結果" in view and "草稿" in view
+        assert "模擬畫面（Mock）" in view
         assert "old splash" not in view and "internal" not in view and "Excel" not in view
 
 
@@ -963,9 +968,149 @@ def test_nonblocking_results_do_not_reply_to_old_blockers_or_move_to_block(
     )
     service.store(workspace_id).save(receipt)
     result = asyncio.run(service.retry_publication(workspace_id, receipt.run_id))
-    assert result.jira.status == "published" and not result.jira.block_confirmed
-    assert jira.status == "IN QA" and not jira.transitions
+    assert result.jira.status == "published" and result.jira.block_confirmed
+    assert jira.status == "Block (migrated)" and jira.transitions == ["block"]
     assert jira.comment_writes == ["create"] and jira.parents["102"] is None
+    assert not result.waiting_for_reply
+
+
+@pytest.mark.parametrize("manual_only", [True, False])
+def test_manual_checks_transition_to_block_without_waiting_for_reply(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    manual_only: bool,
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    jira = FakeJira()
+    jira.status = "IN QA"
+    service = _service(registry, workspace_id, jira)
+    cases = () if manual_only else (_case("Save draft"),)
+    results = (
+        ()
+        if manual_only
+        else (CaseResult(case_id="TC-001", status="passed", simulated=False, detail="Saved"),)
+    )
+    criteria = [AcceptanceCriterion(id="AC-2", quote="Check inbox email receipt.")]
+    if not manual_only:
+        criteria.insert(0, AcceptanceCriterion(id="AC-1", quote=_REQUIREMENT))
+    receipt = RunReceipt(
+        run_id=uuid4(),
+        workspace_id=workspace_id,
+        jira_site=_JIRA,
+        issue_key=_KEY,
+        issue_title="Save draft",
+        status="completed",
+        report=AcceptanceReport(
+            criteria=tuple(criteria),
+            cases=cases,
+            gaps=(),
+            manual_checks=(
+                ManualCheck(
+                    ac_refs=("AC-2",),
+                    action="Open the test inbox",
+                    expected="Confirmation email arrived",
+                ),
+            ),
+        ),
+        results=results,
+        jira=JiraReceipt(qa_claim_status="confirmed"),
+    )
+    service.store(workspace_id).save(receipt)
+    saved = asyncio.run(service.retry_publication(workspace_id, receipt.run_id))
+    assert saved.jira.status == "published"
+    assert saved.jira.block_confirmed and not saved.jira.done_confirmed
+    assert not saved.waiting_for_reply
+    assert jira.status == "Block (migrated)" and jira.transitions == ["block"]
+
+
+def test_backend_record_artifact_skips_jira_upload_and_renders_inline_summary(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    jira = FakeJira()
+    jira.status = "IN QA"
+    service = _service(registry, workspace_id, jira)
+    store = service.store(workspace_id)
+    run_id = uuid4()
+    folder = store.directory(run_id) / "evidence"
+    folder.mkdir(parents=True)
+    record_file = folder / "TC-001-sync.json"
+    record_bytes = json.dumps(
+        {
+            "environment": "DEV",
+            "service": "order-service",
+            "source": "api",
+            "action": "Call POST /api/v1/orders/sync",
+            "observed": "HTTP 200 returned synced=12.",
+        }
+    ).encode()
+    record_file.write_bytes(record_bytes)
+    artifact = Artifact(
+        filename=record_file.name,
+        kind="record",
+        size=len(record_bytes),
+        case_id="TC-001",
+        platform="backend",
+        target="order-service",
+        step=1,
+        attempt=1,
+        purpose="acceptance",
+        ac_refs=("AC-1",),
+        simulated=False,
+        sha256=sha256(record_bytes).hexdigest(),
+        summary="[API · DEV · order-service] HTTP 200 returned synced=12.",
+    )
+    case = Case(
+        title="Verify order sync endpoint",
+        ac_refs=("AC-1",),
+        primary_platform="backend",
+        path="Happy",
+        preconditions="DEV admin session ready.",
+        steps=(Step(platform="backend", target="order-service", action="Call sync API"),),
+        expected="HTTP 200 returned synced=12.",
+    )
+    receipt = RunReceipt(
+        run_id=run_id,
+        workspace_id=workspace_id,
+        jira_site=_JIRA,
+        issue_key=_KEY,
+        issue_title="Order sync",
+        status="completed",
+        report=AcceptanceReport(
+            criteria=(AcceptanceCriterion(id="AC-1", quote=_REQUIREMENT),),
+            cases=(case,),
+            gaps=(),
+        ),
+        results=(
+            CaseResult(
+                case_id="TC-001",
+                status="passed",
+                simulated=False,
+                detail="Passed",
+                observations=(
+                    Observation(
+                        platform="backend",
+                        target="order-service",
+                        expected="HTTP 200 returned synced=12.",
+                        actual="HTTP 200 returned synced=12.",
+                        matched=True,
+                        visible=False,
+                        video_seconds=None,
+                        attempt=1,
+                        recording=None,
+                    ),
+                ),
+                artifacts=(artifact,),
+            ),
+        ),
+        jira=JiraReceipt(qa_claim_status="confirmed"),
+    )
+    store.save(receipt)
+    saved = asyncio.run(service.retry_publication(workspace_id, run_id))
+    assert saved.jira.status == "published" and saved.jira.done_confirmed
+    assert not jira.uploads
+    assert "HTTP 200 returned synced=12." in jira.posts["100"]
+    loaded, path = store.artifact(run_id, record_file.name)
+    assert loaded.kind == "record" and path == record_file
 
 
 def test_done_waits_for_publication_and_does_not_repeat(
@@ -2439,9 +2584,10 @@ def test_single_agent_cli_and_private_context(
         assert sha in prompt and "npm run dev" in prompt and "Check draft $price" in prompt
         assert "### 可用 Capabilities" in prompt and "id: drafts; name: Draft tools" in prompt
         assert "禁止向真实用户发送" in prompt and "manual_checks" in prompt
-        assert "不因此阻塞或提问" in prompt
-        assert "Web 截取完整页面" in prompt and "iOS 和 Android 截取设备整屏" in prompt
-        assert "细红色空心矩形" in prompt and "对照原图检查标注图" in prompt
+        assert "卡片将转至阻塞待人工核验" in prompt
+        assert "Web 截取完整页面" in prompt and "iOS / Android 截取设备整屏" in prompt
+        assert "细红色空心矩形" in prompt and "保持画面原貌" in prompt
+        assert 'platform: "backend"' in prompt and "复用已配置平台" in prompt
         assert "lumon/capabilities/drafts.md" in prompt and "hidden-cap" not in prompt
         assert "Private comment" not in prompt and "Private full text" not in prompt
         assert secret not in prompt and other not in prompt and "tester@example.test" not in prompt
@@ -2748,10 +2894,10 @@ def test_agent_prepares_selected_platform_and_submits_evidence(
         assert "fetch_url_file" not in targets[1]
         assert targets[2]["build_command"] == "yarn build:android"
         assert "fetch_url_file" not in targets[3] and not targets[3]["build_command"]
-        assert "Web → iOS 和 Web → Android" in prompt and "同一条业务记录" in prompt
+        assert "同一条业务记录" in prompt and "独立取证" in prompt
         assert "步骤序号" in prompt and "自行安装依赖" in prompt
-        assert "JAVA_HOME" in prompt and "ADB" in prompt
-        assert "同一构建的临时链接" in prompt and "测试界面或 API" in prompt
+        assert "兼容 JDK" in prompt and "Android SDK" in prompt
+        assert "授权界面或 API" in prompt and "后端与 API 验收" in prompt
         reference = Path(targets[2]["fetch_url_file"])
         files.append(reference)
         assert reference.parent != inbox and reference.stat().st_mode & 0o077 == 0

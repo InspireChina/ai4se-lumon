@@ -84,6 +84,8 @@ export interface AutoTestWorkflow {
   saved: boolean;
 }
 
+export type CasePlatform = TestPlatform | "backend";
+
 export interface AutoTestRun {
   stage_timings?: {
     stage: "preflight" | "claiming" | "preparing" | "testing";
@@ -110,9 +112,9 @@ export interface AutoTestRun {
   counts: Partial<Record<"passed" | "failed" | "review" | "blocked" | "not_run", number>>;
   artifacts: {
     filename: string;
-    kind: "workbook" | "screenshot" | "video";
+    kind: "workbook" | "screenshot" | "video" | "record";
     case_id: string | null;
-    platform: TestPlatform | null;
+    platform: CasePlatform | null;
     target?: string | null;
     step?: number | null;
     purpose?: "acceptance" | "diagnostic" | null;
@@ -120,20 +122,21 @@ export interface AutoTestRun {
     ac_refs?: string[];
     simulated?: boolean | null;
     sha256?: string | null;
+    summary?: string | null;
   }[];
   jira: { status: "pending" | "published" | "partial" | "failed"; detail: string; comment_id: string | null };
 }
 
 export interface AutoTestCaseDetail {
   superseded_by?: string | null;
-  case_id: string; title: string; path: string; primary_platform: TestPlatform;
-  platforms: TestPlatform[]; ac_refs: string[]; preconditions: string; test_data: string;
-  targets?: [TestPlatform, string | null][];
-  steps: { platform: TestPlatform; action: string; target?: string | null }[]; expected: string;
+  case_id: string; title: string; path: string; primary_platform: CasePlatform;
+  platforms: CasePlatform[]; ac_refs: string[]; preconditions: string; test_data: string;
+  targets?: [CasePlatform, string | null][];
+  steps: { platform: CasePlatform; action: string; target?: string | null }[]; expected: string;
   capability_checks?: string[];
   simulated?: boolean;
   status: "passed" | "failed" | "review" | "blocked" | "not_run"; detail: string;
-  observations: { platform: TestPlatform | "capability"; target?: string | null; expected: string; actual: string; matched: boolean }[];
+  observations: { platform: CasePlatform | "capability"; target?: string | null; expected: string; actual: string; matched: boolean }[];
   artifacts: AutoTestRun["artifacts"];
 }
 

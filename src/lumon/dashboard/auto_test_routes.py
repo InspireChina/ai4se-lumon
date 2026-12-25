@@ -26,7 +26,6 @@ from lumon.auto_test.config import (
     AutoTestControls,
     AutoTestPlatformSettings,
     AutoTestSettings,
-    Platform,
     TestEnvironment,
     jira_status_matches,
 )
@@ -36,6 +35,7 @@ from lumon.auto_test.model import (
     ISSUE_PATTERN,
     AcceptanceCriterion,
     Artifact,
+    CasePlatform,
     CaseResult,
     CaseStatus,
     JiraReceipt,
@@ -139,9 +139,9 @@ class RunCaseDetail(Record):
     superseded_by: str | None
     title: str
     path: Literal["Happy", "Alternative", "Sad", "Sad(Edge)"]
-    primary_platform: Platform
-    platforms: tuple[Platform, ...]
-    targets: tuple[tuple[Platform, str | None], ...]
+    primary_platform: CasePlatform
+    platforms: tuple[CasePlatform, ...]
+    targets: tuple[tuple[CasePlatform, str | None], ...]
     ac_refs: tuple[str, ...]
     preconditions: str
     test_data: str
@@ -609,6 +609,8 @@ def add_auto_test_routes(
             media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         elif file.kind == "screenshot":
             media = "image/png"
+        elif file.kind == "record":
+            media = "application/json; charset=utf-8"
         else:
             media = "video/webm" if location.suffix == ".webm" else "video/mp4"
         return FileResponse(

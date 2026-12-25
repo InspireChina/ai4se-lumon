@@ -77,6 +77,20 @@ body:has(.auto-test-case-view[open], .auto-test-lightbox[open]) { overflow: hidd
   font-size: 12px;
 }
 .auto-test-case-outcome .auto-test-feedback { margin-top: 12px; font-size: 13px; padding: 10px; }
+.auto-test-case-observed { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--line-soft); }
+.auto-test-case-observed h3 { margin: 0; font-size: 14px; font-weight: 500; color: var(--muted); }
+.auto-test-case-context { display: flex; flex-direction: column; gap: 14px; }
+.auto-test-record-json {
+  margin: 0;
+  padding: 18px 22px;
+  overflow: auto;
+  max-height: 70dvh;
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
 .auto-test-case-steps ol { padding: 0; margin: 14px 0 0; list-style: none; counter-reset: step; }
 .auto-test-case-steps li { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 11px; margin-top: 12px; }
 .auto-test-case-steps li::before {

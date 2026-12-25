@@ -14,7 +14,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from lumon.auto_test.control import LIMIT, Progress, Submit, send
 from lumon.auto_test.evidence import Attachment
-from lumon.auto_test.model import PollResult
+from lumon.auto_test.model import BackendEvidenceRecord, PollResult
 from lumon.auto_test.report import Submission
 from lumon.auto_test.service import AutoTestService
 from lumon.errors import LumonError, PreflightError
@@ -157,7 +157,7 @@ def attach(
         str, typer.Option("--purpose", help="acceptance or diagnostic")
     ] = "acceptance",
 ) -> None:
-    """Archive an inbox PNG, MP4 or WebM. Repeat --ac for multiple criteria."""
+    """Archive an inbox PNG, MP4, WebM or backend JSON. Repeat --ac for multiple criteria."""
     try:
         _send(
             run_id,
@@ -198,6 +198,16 @@ def submit(run_id: RunId) -> None:
 
 
 @test_app.command("schema")
-def schema() -> None:
-    """Show the JSON schema accepted by submit."""
-    typer.echo(json.dumps(Submission.model_json_schema(), ensure_ascii=False))
+def schema(
+    backend_evidence: Annotated[
+        bool,
+        typer.Option("--backend-evidence", help="Show the JSON schema for backend evidence files."),
+    ] = False,
+) -> None:
+    """Show the JSON schema accepted by submit (or backend attach files)."""
+    model_schema = (
+        BackendEvidenceRecord.model_json_schema()
+        if backend_evidence
+        else Submission.model_json_schema()
+    )
+    typer.echo(json.dumps(model_schema, ensure_ascii=False))

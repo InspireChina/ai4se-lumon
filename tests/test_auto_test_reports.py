@@ -65,6 +65,7 @@ def _submit(*, quote: str = "Draft is visible.", **changes: object) -> Submit:
     case: dict[str, object] = dict(
         title="Save draft",
         case_id="TC-001",
+        preconditions="Signed in to DEV with a QA account.",
         mode="real",
         status="passed",
         expected="Draft shown",
@@ -146,9 +147,265 @@ def test_manual_receipt_is_reported_without_blocking_or_passing_it(
 
     asyncio.run(check())
     run = worker.store.load(worker.run.run_id).model_copy(update={"status": "completed"})
-    assert not run.needs_block_transition
-    assert run.acceptance_passed is with_preview
+    assert run.needs_block_transition
+    assert not run.acceptance_passed
+    assert not run.waiting_for_reply
     assert "Check the inbox → Subject matches" in comment_body(run, "marker")
+
+
+def test_pure_backend_case_passes_with_structured_json_evidence_and_no_ui_platform(
+    tmp_path: Path,
+) -> None:
+    store = RunStore(tmp_path)
+    receipt = Receipt(
+        run_id=uuid4(),
+        workspace_id=uuid4(),
+        jira_site="qa.atlassian.net",
+        issue_key="BUG-42",
+        issue_title="Order sync job",
+        phase="testing",
+    )
+    store.save(receipt)
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    (store.directory(receipt.run_id) / "evidence").mkdir()
+    valid_json = {
+        "environment": "DEV",
+        "service": "order-service",
+        "version": "2.14.0",
+        "source": "api",
+        "action": "Invoke POST /api/v1/orders/sync with Admin Portal DEV session",
+        "observed": "HTTP 200 returned synced=12 and order_sync_logs recorded COMPLETED.",
+        "cleanup": "Deleted batch_qa_42 and verified 0 remaining rows.",
+    }
+    (inbox / "api-sync.json").write_text(json.dumps(valid_json), encoding="utf-8")
+    (inbox / "bad.json").write_text('{"environment": "DEV"}', encoding="utf-8")
+    (inbox / "secret.json").write_text(
+        json.dumps({**valid_json, "observed": f"leaked {_SECRET}"}), encoding="utf-8"
+    )
+    Image.new("RGB", (32, 20)).save(inbox / "wrong.png")
+    control = RunControl(
+        store,
+        receipt,
+        JiraIssue("BUG-42", "Order sync job", "POST /api/v1/orders/sync writes COMPLETED log."),
+        frozenset(),
+        inbox,
+        Redactor(passwords=(_SECRET,)),
+    )
+    case_payload = {
+        "case_id": "TC-001",
+        "ac_refs": ["AC-1"],
+        "title": "Trigger order sync API in DEV and verify COMPLETED log",
+        "path": "Happy",
+        "primary_platform": "backend",
+        "preconditions": "Valid DEV admin session from Admin Portal; order-service healthy.",
+        "test_data": "Created batch_qa_42 with 12 test orders; cleaned up after verification.",
+        "steps": [
+            {
+                "platform": "backend",
+                "target": "order-service",
+                "action": "Call POST /api/v1/orders/sync and query order_sync_logs",
+            }
+        ],
+        "expected": "API returns HTTP 200 with synced=12 and writes COMPLETED log.",
+        "actual": "API returned HTTP 200 (synced=12) and DB showed COMPLETED log.",
+        "mode": "real",
+        "status": "passed",
+    }
+    report_payload = {
+        "criteria": [{"id": "AC-1", "quote": "POST /api/v1/orders/sync writes COMPLETED log."}],
+        "cases": [case_payload],
+        "summary": {"language": "en", "finding": "Backend order sync verified in DEV."},
+    }
+
+    async def check() -> None:
+        uid = control.run.run_id
+        async with control.listen():
+            with pytest.raises(PreflightError, match="Backend evidence must be a .json file"):
+                await asyncio.to_thread(
+                    send,
+                    uid,
+                    Attachment(
+                        file="wrong.png",
+                        case_id="TC-001",
+                        ac=("AC-1",),
+                        platform="backend",
+                        target="order-service",
+                        step=1,
+                        mode="real",
+                    ),
+                )
+            with pytest.raises(PreflightError, match="Invalid backend acceptance JSON"):
+                await asyncio.to_thread(
+                    send,
+                    uid,
+                    Attachment(
+                        file="bad.json",
+                        case_id="TC-001",
+                        ac=("AC-1",),
+                        platform="backend",
+                        target="order-service",
+                        step=1,
+                        mode="real",
+                    ),
+                )
+            with pytest.raises(PreflightError, match="credentials"):
+                await asyncio.to_thread(
+                    send,
+                    uid,
+                    Attachment(
+                        file="secret.json",
+                        case_id="TC-001",
+                        ac=("AC-1",),
+                        platform="backend",
+                        target="order-service",
+                        step=1,
+                        mode="real",
+                    ),
+                )
+            await asyncio.to_thread(
+                send,
+                uid,
+                Attachment(
+                    file="api-sync.json",
+                    case_id="TC-001",
+                    ac=("AC-1",),
+                    platform="backend",
+                    target="order-service",
+                    step=1,
+                    mode="real",
+                ),
+            )
+            with pytest.raises(PreflightError, match="Mock cannot pass"):
+                await asyncio.to_thread(
+                    send,
+                    uid,
+                    Submit.model_validate(
+                        {
+                            "report": {
+                                **report_payload,
+                                "cases": [{**case_payload, "mode": "mock"}],
+                            }
+                        }
+                    ),
+                )
+            await asyncio.to_thread(send, uid, Submit.model_validate({"report": report_payload}))
+
+    asyncio.run(check())
+    saved = store.load(receipt.run_id).model_copy(update={"status": "completed"})
+    assert saved.acceptance_passed and not saved.needs_block_transition
+    assert saved.results[0].artifacts[0].kind == "record"
+    assert saved.results[0].artifacts[0].summary and "API · DEV · order-service" in (
+        saved.results[0].artifacts[0].summary
+    )
+    body = comment_body(saved, "marker")
+    assert "Backend · order-service" in body and "HTTP 200 returned synced=12" in body
+
+
+def test_mixed_ui_and_backend_case_requires_both_evidences(worker: RunControl) -> None:
+    (worker.inbox / "db-check.json").write_text(
+        json.dumps(
+            {
+                "environment": "DEV",
+                "service": "draft-db",
+                "source": "database",
+                "action": "Query drafts table for saved row",
+                "observed": "Row draft_1 exists with status=DRAFT.",
+            }
+        ),
+        encoding="utf-8",
+    )
+    payload = {
+        "criteria": [{"id": "AC-1", "quote": "Draft is visible."}],
+        "cases": [
+            {
+                "case_id": "TC-001",
+                "ac_refs": ["AC-1"],
+                "title": "Save draft in Web UI and confirm persisted row in database",
+                "path": "Happy",
+                "primary_platform": "web",
+                "preconditions": "Signed in to DEV Web portal with editor role.",
+                "steps": [
+                    {"platform": "web", "action": "Click Save on the draft editor"},
+                    {
+                        "platform": "backend",
+                        "target": "draft-db",
+                        "action": "Verify persisted row in drafts table",
+                    },
+                ],
+                "expected": "UI confirms save and database persists status=DRAFT.",
+                "actual": "UI showed Saved and database confirmed row draft_1 with status=DRAFT.",
+                "mode": "real",
+                "status": "passed",
+            }
+        ],
+        "summary": {"language": "en", "finding": "Web save and DB persistence verified."},
+    }
+
+    async def check() -> None:
+        uid = worker.run.run_id
+        async with worker.listen():
+            await asyncio.to_thread(send, uid, _FILE.model_copy(update={"step": 1}))
+            with pytest.raises(PreflightError, match="evidence"):
+                await asyncio.to_thread(send, uid, Submit.model_validate({"report": payload}))
+            await asyncio.to_thread(
+                send,
+                uid,
+                Attachment(
+                    file="db-check.json",
+                    case_id="TC-001",
+                    ac=("AC-1",),
+                    platform="backend",
+                    target="draft-db",
+                    step=2,
+                    mode="real",
+                ),
+            )
+            await asyncio.to_thread(send, uid, Submit.model_validate({"report": payload}))
+
+    asyncio.run(check())
+    saved = worker.store.load(worker.run.run_id).model_copy(update={"status": "completed"})
+    assert saved.acceptance_passed
+    assert [a.kind for a in saved.results[0].artifacts] == ["screenshot", "record"]
+
+
+def test_reported_case_rejects_placeholder_preconditions_while_legacy_case_reads(
+    worker: RunControl,
+) -> None:
+    async def check() -> None:
+        uid = worker.run.run_id
+        async with worker.listen():
+            await asyncio.to_thread(send, uid, _FILE)
+            for placeholder in ("—", "-", "--"):
+                with pytest.raises(PreflightError, match="Invalid report at cases.0"):
+                    await asyncio.to_thread(send, uid, _submit(preconditions=placeholder))
+
+    asyncio.run(check())
+    legacy = Receipt.model_validate(
+        {
+            "run_id": str(uuid4()),
+            "workspace_id": str(uuid4()),
+            "jira_site": "qa.atlassian.net",
+            "issue_key": "QA-9",
+            "issue_title": "Legacy",
+            "report": {
+                "criteria": [{"id": "AC-1", "quote": "Draft"}],
+                "cases": [
+                    {
+                        "title": "Old",
+                        "ac_refs": ["AC-1"],
+                        "primary_platform": "web",
+                        "path": "Happy",
+                        "preconditions": "—",
+                        "steps": [{"platform": "web", "action": "Save"}],
+                        "expected": "Saved",
+                    }
+                ],
+                "gaps": [],
+            },
+        }
+    )
+    assert legacy.report and legacy.report.cases[0].preconditions == "—"
 
 
 def test_clarification_can_supply_an_ac_but_cannot_replace_evidence(worker: RunControl) -> None:

@@ -9,23 +9,31 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 from PIL import Image
-from pydantic import Field
+from pydantic import Field, JsonValue, TypeAdapter, ValidationError
 
-from lumon.auto_test.config import Platform, ProfileName
-from lumon.auto_test.diagnostics import TestRedactor
-from lumon.auto_test.model import Artifact, EvidencePurpose, Record, TestRun
+from lumon.auto_test.config import ProfileName
+from lumon.auto_test.diagnostics import TestRedactor, redact_diagnostic
+from lumon.auto_test.model import (
+    Artifact,
+    BackendEvidenceRecord,
+    CasePlatform,
+    EvidencePurpose,
+    Record,
+    TestRun,
+)
 from lumon.auto_test.process import command
 from lumon.auto_test.report import Mode
 from lumon.errors import PreflightError
 
 _MIB = 1024 * 1024
+_JSON = TypeAdapter[JsonValue](JsonValue)
 
 
 class Attachment(Record):
     action: Literal["attach"] = "attach"
-    file: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,140}\.(png|mp4|webm)$")
+    file: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,140}\.(png|mp4|webm|json)$")
     case_id: str = Field(pattern=r"^TC-0(?:0[1-9]|[1-7][0-9]|80)$")
-    platform: Platform
+    platform: CasePlatform
     mode: Mode
     target: ProfileName | None = None
     step: int | None = Field(default=None, ge=1, le=12)
@@ -77,6 +85,26 @@ def _check_png(path: Path) -> None:
         raise PreflightError("Invalid PNG screenshot.") from exc
 
 
+def _check_backend_json(path: Path, purpose: EvidencePurpose, redact: TestRedactor) -> str | None:
+    try:
+        raw = path.read_bytes().decode("utf-8")
+        if purpose == "acceptance":
+            record = BackendEvidenceRecord.model_validate_json(raw)
+            return redact_diagnostic(record.summary_line(), redact)[:500]
+        _JSON.validate_json(raw)
+        try:
+            record = BackendEvidenceRecord.model_validate_json(raw)
+        except ValidationError:
+            return None
+        return redact_diagnostic(record.summary_line(), redact)[:500]
+    except (OSError, UnicodeDecodeError, ValueError, ValidationError) as exc:
+        if purpose == "acceptance":
+            raise PreflightError(
+                "Invalid backend acceptance JSON. Include environment, source, action and observed."
+            ) from exc
+        raise PreflightError("Invalid JSON backend evidence.") from exc
+
+
 async def archive(
     run: TestRun, request: Attachment, inbox: Path, evidence: Path, redact: TestRedactor
 ) -> Artifact:
@@ -86,12 +114,19 @@ async def archive(
             raise PreflightError("Keep real and mock evidence in separate cases.")
     suffix = Path(request.file).suffix
     screenshot = suffix == ".png"
+    backend_record = suffix == ".json"
+    if backend_record and request.platform != "backend":
+        raise PreflightError("Attach JSON evidence with --platform backend.")
+    if not backend_record and request.platform == "backend":
+        raise PreflightError("Backend evidence must be a .json file.")
     available = 1024 * _MIB - sum(item.size for item in run.pending_evidence)
-    limit = min(available, (16 if screenshot else 100) * _MIB)
+    file_limit = (1 if backend_record else (16 if screenshot else 100)) * _MIB
+    limit = min(available, file_limit)
     if len(run.pending_evidence) >= 240 or limit <= 0:
         raise PreflightError("Auto Test evidence quota reached.")
     path = evidence / f"{request.case_id}-{uuid4().hex}{suffix}"
     saved = False
+    summary: str | None = None
     try:
         digest = await asyncio.to_thread(_copy, inbox / request.file, path, limit, redact)
         for item in run.pending_evidence:
@@ -112,7 +147,9 @@ async def archive(
             raise PreflightError(
                 "Evidence already attached. Capture a new file for this case and step."
             )
-        if screenshot:
+        if backend_record:
+            summary = await asyncio.to_thread(_check_backend_json, path, request.purpose, redact)
+        elif screenshot:
             await asyncio.to_thread(_check_png, path)
         else:
             format_name = "mov" if suffix == ".mp4" else "matroska"
@@ -139,9 +176,12 @@ async def archive(
                 ),
                 label="Validate video",
             )
+        kind: Literal["screenshot", "video", "record"] = (
+            "record" if backend_record else ("screenshot" if screenshot else "video")
+        )
         receipt = Artifact(
             filename=path.name,
-            kind="screenshot" if screenshot else "video",
+            kind=kind,
             size=path.stat().st_size,
             case_id=request.case_id,
             platform=request.platform,
@@ -152,6 +192,7 @@ async def archive(
             ac_refs=request.ac,
             simulated=simulated,
             sha256=digest,
+            summary=summary,
         )
         saved = True
         return receipt

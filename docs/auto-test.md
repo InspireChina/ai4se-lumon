@@ -53,37 +53,43 @@ Agent 只读固定版本，在临时副本中构建。提交代码不能证明�
 `RUN` 是本轮 UUID。只在该会话运行时接收更新。控制命令使用本机私有管道，只有工作进程写入收据。
 
 ```bash
-lumon auto-test progress --run-id "$RUN" --case-id TC-001 --detail "已保存草稿"
-lumon auto-test attach --run-id "$RUN" --file screen.png --case-id TC-001 --ac AC-1 --platform web --target "Portal" --step 1 --attempt 1 --purpose acceptance --mode real
+lumon auto-test progress --run-id "$RUN" --case-id TC-001 --detail "已验证草稿弹窗关闭"
+lumon auto-test attach --run-id "$RUN" --file screen.png --case-id TC-001 --ac AC-1 --platform web --target "Admin Portal" --step 1 --attempt 1 --purpose acceptance --mode real
+lumon auto-test attach --run-id "$RUN" --file api-sync.json --case-id TC-002 --ac AC-2 --platform backend --target "order-service" --step 1 --attempt 1 --purpose acceptance --mode real
 lumon auto-test schema
+lumon auto-test schema --backend-evidence
 lumon auto-test submit --run-id "$RUN" < report.json
 ```
 
-- 进度可省略 `--case-id`。挂载前，把文件放在提示词指定的临时目录。只传文件名，禁止路径、符号链接和硬链接。可重复 `--ac`。平台可选 `web`、`ios`、`android`。模式可选 `real` 或 `mock`。
-- `--target` 使用平台配置名。`--step` 是用例步骤序号，从 1 开始。仅在目标和步骤能唯一确定时可省略。重跑同一用例时递增 `--attempt`，同次跨端执行共用一个序号。
-- Web 截取完整页面，长页面可分屏保留完整可视区。iOS 和 Android 截取设备整屏。在截图副本上用细红框标出本步的实际结果，保留上下文，不遮挡文字。对照原图检查后只挂载标注图。
-- 挂载前检查截图和录屏关键帧。画面须能说明该步骤的结果。无关画面应重新采集。启动或登录受阻时，用 `--purpose diagnostic` 附上诊断画面。单色或全透明截图会被拒绝。同一文件不能在本轮内重复用于不同用例或步骤。
-- 每轮最多 240 个文件，共 1 GiB。静态 PNG 最大 16 MiB、3200 万像素。MP4 和 WebM 最大 100 MiB。Lumon 解码图片或视频首帧，检查已知凭据字节并保存 SHA-256。Agent 仍须检查画面和声音，移除敏感信息。文件校验无法判定画面内容和操作真实性。
-- 最终 JSON 由标准输入提交，最多 1 MiB。字段以 `schema` 为准。校验失败可在同一会话修正。成功后拒绝后续更新。Agent 退出前未成功提交则阻塞。
+- 进度可省略 `--case-id`。挂载前，把文件放在提示词指定的临时目录。只传文件名，禁止路径、符号链接和硬链接。可重复 `--ac`。平台可选 `web`、`ios`、`android` 或 `backend`（纯后端与混合用例的后端步骤无需在设置页单独配置平台）。模式可选 `real` 或 `mock`。
+- UI 步骤的 `--target` 使用平台配置名；`backend` 步骤的 `--target` 可填服务或任务名或省略。`--step` 是用例步骤序号，从 1 开始。仅在目标和步骤能唯一确定时可省略。重跑同一用例时递增 `--attempt`，同次跨端执行共用一个序号。
+- Web 截取完整页面，长页面可分屏保留完整可视区。iOS 和 Android 截取设备整屏。在截图副本上用细红框标出本步的实际结果，保留上下文，不遮挡文字；保持画面原貌，不进行模糊、马赛克或人工遮盖，避开密码输入与有效凭据画面。对照原图检查后只挂载标注图。
+- 挂载前检查截图、录屏关键帧或后端 JSON 证据。画面或数据须能说明该步骤的结果。无关画面应重新采集。启动或登录受阻时，用 `--purpose diagnostic` 附上诊断证据。单色或全透明截图会被拒绝。同一文件不能在本轮内重复用于不同用例或步骤。
+- 每轮最多 240 个文件，共 1 GiB。静态 PNG 最大 16 MiB、3200 万像素。MP4 和 WebM 最大 100 MiB。后端 JSON 证据最大 1 MiB（验收用途须含 `environment`、`source`、`action`、`observed`）。Lumon 解码图片/视频首帧或校验后端 JSON，检查已知凭据字节并保存 SHA-256。文件校验无法判定画面内容和操作真实性。
+- 最终 JSON 由标准输入提交，最多 1 MiB。字段以 `schema` 为准；`preconditions` 须填写具体前置条件，不得留孤立短横线占位。校验失败可在同一会话修正。成功后拒绝后续更新。Agent 退出前未成功提交则阻塞。
 
-以下示例要求 Jira 原文包含“保存草稿”，且已经挂载对应的真实证据。
+以下示例要求 Jira 原文包含对应 AC 原文，且已经挂载对应的真实证据。
 
 ```json
 {
-  "criteria": [{"id": "AC-1", "quote": "保存草稿"}],
+  "criteria": [{"id": "AC-1", "quote": "取消送审时关闭确认弹窗后应保留已填写表单内容且不提交审批"}],
   "cases": [{
-    "case_id": "TC-001", "ac_refs": ["AC-1"], "title": "保存草稿",
+    "case_id": "TC-001", "ac_refs": ["AC-1"],
+    "title": "取消送审时点击返回修改关闭弹窗应保留表单内容且不提交审批",
     "path": "Happy", "primary_platform": "web",
-    "steps": [{"platform": "web", "target": "Portal", "action": "选择保存"}],
-    "expected": "显示已保存", "actual": "显示已保存", "mode": "real", "status": "passed"
+    "preconditions": "已使用 DEV 管理员账号登录 Admin Portal，并打开送审确认弹窗。",
+    "steps": [{"platform": "web", "target": "Admin Portal", "action": "点击确认弹窗中的「返回修改」"}],
+    "expected": "弹窗关闭，表单内容保持不变，未提交审批。",
+    "actual": "点击「返回修改」后弹窗关闭，表单内容与操作前一致，未新增送审记录。",
+    "mode": "real", "status": "passed"
   }],
-  "summary": {"language": "zh-Hans", "finding": "草稿保存成功。"}
+  "summary": {"language": "zh-Hans", "finding": "取消送审弹窗关闭行为在 DEV 环境实测通过。"}
 }
 ```
 
 从 TC-001 连续编号，最多 80 条用例。每条 AC 需有 Jira 原文或已核对的回复，并关联用例、人工检查或明确缺口。通过和失败都要由最后一次执行的验收证据覆盖各目标和 AC。之前尝试、阻塞和未执行用例的附件只供诊断。Mock 只供界面复核，不能通过真实验收。无法执行时记录 `blocked` 或 `not_run`。待复核时用 `review`。
 
-邮件、短信和推播先验证发送前的步骤。仅在隔离的测试接收端验证实收。没有隔离接收端时，Agent 将实收列入 Jira 评论的人工检查项。人工检查不影响自动测试结果，也不要求回复或修改卡片状态。
+邮件、短信和推播先验证发送前的步骤。仅在隔离的测试接收端验证实收。没有隔离接收端时，Agent 将实收列入 Jira 评论的人工检查项，卡片统一转至阻塞待人工核验（不触发自动回复重测）。
 
 ## 回复 Jira 问题后自动重测
 
@@ -97,7 +103,7 @@ lumon auto-test submit --run-id "$RUN" < report.json
 
 ## 报告和历史
 
-Jira 评论按用例和步骤顺序展示每个有效用例最后一次执行的全部验收截图。诊断图不混入验收截图。用例只有诊断证据时，评论单独标明诊断用途。截图与录屏须来自同一用例、平台、目标、步骤、执行次数和用途才能配对。其余证据和历史 Excel 报告仍可在 Dashboard 查看和下载。
+Jira 评论完整展示每个有效用例的标题、状态、前置条件、测试数据、操作步骤、预期与实际结果、后端证据摘要，以及最后一次执行的验收截图与录屏（按用例和步骤嵌入）。诊断图不混入验收截图；极端超长时截断尾部用例并指引在 Dashboard 查看完整报告。其余证据和历史 Excel 报告仍可在 Dashboard 查看和下载。
 
 在卡片详情选择 **重置** 并确认。Lumon 会将这张卡片的所有本地执行记录、日志和证据移到工作区的 `lumon/runs/test-archive/<卡片编号>/`。重置不会修改 Jira 或启动测试。原有定时计划仍然有效，符合条件的卡片可再次被领取。
 
@@ -105,9 +111,9 @@ Lumon 在原卡写入测试结果并附上产物。整轮或任一未被替代�
 
 Lumon 只为最新一轮已确认认领、仍处于测试中状态的 Jira 卡片执行流转。流转后会再次读取状态确认结果。
 
-- **完成**。正式测试中所有用例通过真实验证，覆盖全部自动验收标准，没有未解决的自动测试覆盖缺口，且附件和评论均已确认发布。
-- **阻塞**。整轮或任一未被替代的用例阻塞、真实测试确认失败，或只有 Mock 结果。
-- **保留测试中状态**。只有手动验收项、自动测试结果仍需复核、覆盖不完整或无法确认测试结果。已通过的测试若发布不完整，也会先保留原状态。
+- **完成**。正式测试中全部验收标准均经真实自动化测试（UI、后端或混合）通过，无人工核验项、无缺口、无待回答问题，且附件和评论均已确认发布。
+- **阻塞**。存在待人工核验项（含部分自动通过+人工项）、结果需复核（`review`）、缺少必要证据、覆盖缺口、仅 Mock 结果、真实测试失败，或整轮/任一未被替代的用例阻塞。仅有人工核验项且无提问时，不触发自动回复重测。
+- **保留测试中状态**。仅当已全部通过但发布/流转本身尚未确认完成时先保留原状态，待重试发布后流转。
 
 附件、评论或状态流转失败时，可用 **重试 Jira 发布**。重试会先检查 Jira 上的结果。停止后的证据仍可从本机下载。
 

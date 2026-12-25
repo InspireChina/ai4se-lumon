@@ -102,7 +102,7 @@ it("preserves the filter across tabs and only navigates between matching test ca
     expect(mount.querySelectorAll(".auto-test-case-pager option")).toHaveLength(2);
     expect(mount.querySelector("dialog.auto-test-case-view[open]")).not.toBeNull();
     expect(mount.querySelector(".auto-test-case-outcome")?.textContent).toContain("ExpectedFailedSaved");
-    expect(mount.textContent).not.toContain("Saved twice");
+    expect(mount.querySelector(".auto-test-case-observed")?.textContent).toContain("Saved twice");
     const criteria = mount.querySelector(".auto-test-case-criteria")!;
     expect(criteria.querySelector("h2")?.textContent).toBe(messages.en.criteria);
     expect(mount.querySelector(".auto-test-case-info details")).toBeNull();
@@ -844,5 +844,113 @@ it("keeps only measured stages when a worker exits or a Jira claim fails", async
   } finally {
     await act(async () => root.unmount());
     vi.unstubAllGlobals();
+  }
+});
+
+it("displays preconditions, test data, actual results and backend JSON evidence in case view", async () => {
+  const backendArtifact: AutoTestRun["artifacts"][number] = {
+    filename: "TC-001-sync.json",
+    kind: "record",
+    case_id: "TC-001",
+    platform: "backend",
+    target: "order-service",
+    step: 1,
+    attempt: 1,
+    purpose: "acceptance",
+    ac_refs: ["AC-1"],
+    simulated: false,
+    sha256: "a".repeat(64),
+    summary: "[API · DEV · order-service] HTTP 200 returned synced=12.",
+  };
+  const backendCase: AutoTestCaseDetail = {
+    case_id: "TC-001",
+    title: "Trigger order sync API in DEV and verify COMPLETED log",
+    path: "Happy",
+    primary_platform: "backend",
+    platforms: ["backend"],
+    targets: [["backend", "order-service"]],
+    ac_refs: ["AC-1"],
+    preconditions: "Valid DEV admin session obtained from Admin Portal.",
+    test_data: "batch_qa_1225 cleaned up after run.",
+    steps: [{ platform: "backend", target: "order-service", action: "POST /api/v1/orders/sync" }],
+    expected: "HTTP 200 with synced=12 and COMPLETED log.",
+    status: "passed",
+    simulated: false,
+    detail: "Passed",
+    observations: [{
+      platform: "backend",
+      target: "order-service",
+      expected: "HTTP 200 with synced=12 and COMPLETED log.",
+      actual: "HTTP 200 returned synced=12; DB row COMPLETED.",
+      matched: true,
+    }],
+    artifacts: [backendArtifact],
+  };
+  const run: AutoTestRunDetail = {
+    run_id: "backend-run",
+    issue_key: "MBPAS-1729",
+    issue_title: "Order sync backend bug",
+    jira_site: "qa.test",
+    started_at: "2026-12-25T00:00:00Z",
+    finished_at: "2026-12-25T00:02:00Z",
+    status: "completed",
+    phase: "finished",
+    attempt_count: 1,
+    stopping: false,
+    publishable: false,
+    artifacts: [backendArtifact],
+    model_name: "gpt-6.3-astra",
+    pilot: false,
+    jira: { status: "published", detail: "", comment_id: "300" },
+    revisions: [],
+    builds: {},
+    detail: "",
+    counts: { passed: 1 },
+    cases: [backendCase],
+    criteria: [{ id: "AC-1", quote: "Order sync writes COMPLETED log.", gap: null }],
+    gaps: [],
+  };
+  vi.spyOn(dashboardApi, "autoTestRun").mockResolvedValue(run);
+  const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+    new Response(JSON.stringify({ environment: "DEV", source: "api", observed: "synced=12" }), { status: 200 })
+  );
+  const mount = document.createElement("div");
+  document.body.append(mount);
+  const root = createRoot(mount);
+  try {
+    await act(async () => {
+      root.render(
+        <I18nProvider>
+          <AutoTestReport
+            run={run}
+            workspaceId="ws-1"
+            copy={messages.en}
+            date={new Intl.DateTimeFormat("en")}
+            now={Date.parse("2026-12-25T00:02:00Z")}
+            pending={false}
+            busy={false}
+            perform={async fn => { await fn(); return true; }}
+            caseId="TC-001"
+            onSelectCase={() => {}}
+          />
+        </I18nProvider>
+      );
+    });
+    expect(mount.textContent).toContain("Backend · order-service");
+    expect(mount.textContent).toContain("Valid DEV admin session obtained from Admin Portal.");
+    expect(mount.textContent).toContain("batch_qa_1225 cleaned up after run.");
+    expect(mount.textContent).toContain("HTTP 200 returned synced=12; DB row COMPLETED.");
+    const recordBtn = mount.querySelector<HTMLButtonElement>(
+      'dialog.auto-test-case-view button[aria-label*="View backend evidence"]'
+    )!;
+    expect(recordBtn).not.toBeNull();
+    expect(recordBtn.textContent).toContain("[API · DEV · order-service] HTTP 200 returned synced=12.");
+    await act(async () => recordBtn.click());
+    expect(fetchSpy).toHaveBeenCalledWith(expect.stringContaining("TC-001-sync.json?inline=true"), expect.any(Object));
+    expect(mount.querySelector(".auto-test-record-json")?.textContent).toContain('"observed": "synced=12"');
+  } finally {
+    fetchSpy.mockRestore();
+    await act(async () => root.unmount());
+    mount.remove();
   }
 });

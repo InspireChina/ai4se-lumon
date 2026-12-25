@@ -1,4 +1,4 @@
-import type { TestPlatform } from "../../shared/types";
+import type { CasePlatform } from "../../shared/types";
 import type { Locale } from "../../shared/i18n";
 
 const en = {
@@ -66,10 +66,12 @@ const zhCN: PlatformLabels = {
 };
 export const platformLabels: Record<Locale, PlatformLabels> = { en, "zh-TW": zhTW, "zh-CN": zhCN };
 
-export const platformNames: Record<TestPlatform, string> = { web: "Web", ios: "iOS", android: "Android" };
+export const platformNames: Record<CasePlatform, string> = {
+  web: "Web", ios: "iOS", android: "Android", backend: "Backend",
+};
 
 export function testTargetLabel(
-  platform: TestPlatform | "capability" | null,
+  platform: CasePlatform | "capability" | null,
   target: string | null | undefined,
   locale: Locale,
 ): string {

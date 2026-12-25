@@ -165,9 +165,12 @@ class RunControl:
                 update={"detail": detail, "current_case_id": request.case_id, "has_log": True}
             )
         elif isinstance(request, Attachment):
-            if self.platforms and request.platform not in self.platforms:
-                raise PreflightError("Use a configured test platform.")
-            target = resolve_target(request.platform, request.target, self.targets)
+            if request.platform != "backend":
+                if self.platforms and request.platform not in self.platforms:
+                    raise PreflightError("Use a configured test platform.")
+                target = resolve_target(request.platform, request.target, self.targets)
+            else:
+                target = request.target
             if target and self.redact(target) != target:
                 raise PreflightError("Use a credential-free platform name.")
             request = request.model_copy(update={"target": target})

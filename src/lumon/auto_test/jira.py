@@ -425,8 +425,8 @@ class JiraPublisher:
         for artifact in run.artifacts:
             if artifact in run.pending_evidence:
                 continue
-            # Older local receipts may still include an Excel file.
-            if artifact.kind == "workbook":
+            # Skip legacy Excel files; backend JSON records are summarized inline.
+            if artifact.kind in {"workbook", "record"}:
                 continue
             if (
                 artifact.kind == "screenshot" or artifact.purpose == "diagnostic"

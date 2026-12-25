@@ -33,6 +33,19 @@ export function caseTargets(item: AutoTestCaseDetail): string[] {
   return item.targets.map(([platform, name]) => [platformNames[platform], name].filter(Boolean).join(" · "));
 }
 
+function cleanText(text: string | undefined): string {
+  const value = (text ?? "").trim();
+  return /^[-–—]+$/.test(value) ? "" : value;
+}
+
+function observedText(item: AutoTestCaseDetail): string {
+  for (let i = item.observations.length - 1; i >= 0; i--) {
+    const text = item.observations[i].actual.trim();
+    if (text) return text;
+  }
+  return "";
+}
+
 export function AutoTestCasePage({ item, cases, detail, run, copy, date, onSelectCase, children, evidence, diagnostics }: {
   item: AutoTestCaseDetail; cases: AutoTestCaseDetail[]; detail: AutoTestRunDetail; run: AutoTestRun; copy: Copy;
   date: Intl.DateTimeFormat; onSelectCase: (id?: string) => void; children: ReactNode;
@@ -44,6 +57,9 @@ export function AutoTestCasePage({ item, cases, detail, run, copy, date, onSelec
   const index = cases.indexOf(item);
   const targets = caseTargets(item);
   const steps = activeSteps(run, item);
+  const preconditions = cleanText(item.preconditions);
+  const testData = cleanText(item.test_data);
+  const observed = observedText(item);
 
   useLayoutEffect(() => {
     const panel = dialog.current!;
@@ -95,8 +111,16 @@ export function AutoTestCasePage({ item, cases, detail, run, copy, date, onSelec
       <section className="auto-test-case-outcome">
         <div><h2>{copy.expected}</h2><CaseStatus run={run} item={item} copy={copy} verdict /></div>
         <p>{item.expected}</p>
+        {observed && <div className="auto-test-case-observed">
+          <h3>{copy.observed}</h3>
+          <p>{observed}</p>
+        </div>}
         {children}
       </section>
+      {(preconditions || testData) && <section className="auto-test-case-context">
+        {preconditions && <div><h2>{copy.preconditions}</h2><p>{preconditions}</p></div>}
+        {testData && <div><h2>{copy.testData}</h2><p>{testData}</p></div>}
+      </section>}
       {item.steps.length > 0 && <section className="auto-test-case-steps">
         <h2>{copy.steps}</h2>
         <ol>{item.steps.map((step, i) => <li key={i}

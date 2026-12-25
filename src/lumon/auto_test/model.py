@@ -11,11 +11,13 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 from lumon.auto_test.config import Platform, ProfileName
 
 ISSUE_PATTERN = r"^[A-Z][A-Z0-9_]*-[1-9][0-9]*$"
+CasePlatform = Platform | Literal["backend"]
+BackendEvidenceSource = Literal["api", "database", "log", "job", "k8s", "jenkins", "other"]
 CaseStatus = Literal["passed", "failed", "review", "blocked", "not_run"]
 VisualStatus = Literal["passed", "failed", "review"]
 RunStatus = Literal["running", "completed", "blocked", "stopped", "interrupted"]
 Text = Annotated[str, Field(min_length=1, max_length=1200)]
-PlatformTarget = tuple[Platform, str | None]
+PlatformTarget = tuple[CasePlatform, str | None]
 
 
 class Record(BaseModel):
@@ -29,7 +31,7 @@ class AcceptanceCriterion(Record):
 
 
 class Step(Record):
-    platform: Platform
+    platform: CasePlatform
     action: Text
     target: ProfileName | None = None
 
@@ -37,7 +39,7 @@ class Step(Record):
 class Case(Record):
     title: Text
     ac_refs: tuple[str, ...] = Field(min_length=1, max_length=12)
-    primary_platform: Platform
+    primary_platform: CasePlatform
     path: Literal["Happy", "Alternative", "Sad", "Sad(Edge)"]
     preconditions: Text = "—"
     test_data: str = Field(default="", max_length=1200)
@@ -46,7 +48,7 @@ class Case(Record):
     capability_checks: tuple[Text, ...] = Field(default=(), max_length=8)
 
     @property
-    def platforms(self) -> tuple[Platform, ...]:
+    def platforms(self) -> tuple[CasePlatform, ...]:
         return tuple(dict.fromkeys(step.platform for step in self.steps))
 
     def targets(self) -> tuple[PlatformTarget, ...]:
@@ -114,12 +116,35 @@ class Revision(Record):
 EvidencePurpose = Literal["acceptance", "diagnostic"]
 
 
+class BackendEvidenceRecord(Record):
+    environment: Annotated[str, Field(min_length=1, max_length=120)]
+    source: BackendEvidenceSource
+    action: Text
+    observed: Text
+    service: Annotated[str, Field(min_length=1, max_length=160)] | None = None
+    version: Annotated[str, Field(min_length=1, max_length=160)] | None = None
+    cleanup: Annotated[str, Field(min_length=1, max_length=600)] | None = None
+    details: JsonValue | None = None
+
+    def summary_line(self) -> str:
+        header = [self.source.upper(), self.environment]
+        if self.service:
+            header.append(f"{self.service} ({self.version})" if self.version else self.service)
+        elif self.version:
+            header.append(self.version)
+        parts = [f"[{' · '.join(header)}] {self.observed}"]
+        if self.cleanup:
+            parts.append(f"Cleanup: {self.cleanup}")
+        text = " ".join(" ".join(parts).split())
+        return text if len(text) <= 500 else text[:499].rstrip() + "…"
+
+
 class Artifact(Record):
     filename: Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,160}$")]
-    kind: Literal["workbook", "screenshot", "video"]
+    kind: Literal["workbook", "screenshot", "video", "record"]
     size: int = Field(gt=0)
     case_id: str | None = None
-    platform: Platform | None = None
+    platform: CasePlatform | None = None
     step: int | None = Field(default=None, ge=1, le=12)
     purpose: EvidencePurpose | None = None
     attempt: int | None = None
@@ -127,10 +152,11 @@ class Artifact(Record):
     ac_refs: tuple[str, ...] = ()
     simulated: bool | None = None
     sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
+    summary: str | None = None
 
 
 class Observation(Record):
-    platform: Platform | Literal["capability"]
+    platform: CasePlatform | Literal["capability"]
     expected: str
     actual: str
     matched: bool
@@ -274,12 +300,19 @@ class TestRun(Record):
     def needs_block_transition(self) -> bool:
         if self.has_blockers:
             return True
-        if any(
-            case.status == "failed" and case.simulated is False for case in self.primary_results
+        if self.report and (
+            self.report.manual_checks
+            or self.report.gaps
+            or self.report.legacy_questions
+            or any(ac.gap for ac in self.report.criteria)
         ):
             return True
+        if any(case.status in {"failed", "review", "not_run"} for case in self.primary_results):
+            return True
         # UI previews alone cannot verify the real entry path.
-        return bool(self.results) and all(case.simulated is True for case in self.primary_results)
+        if bool(self.results) and all(case.simulated is True for case in self.primary_results):
+            return True
+        return self.status == "completed" and not self.acceptance_passed
 
     @property
     def acceptance_passed(self) -> bool:
@@ -289,6 +322,7 @@ class TestRun(Record):
         if (
             self.inquiry
             or report.gaps
+            or report.manual_checks
             or report.legacy_questions
             or len(report.cases) != len(self.results)
         ):
@@ -302,8 +336,7 @@ class TestRun(Record):
             if outcome.status != "passed" or outcome.simulated is not False:
                 return False
             covered.update(case.ac_refs)
-        criteria = report.automatic_criteria
-        return bool(criteria) and all(not ac.gap and ac.id in covered for ac in criteria)
+        return all(not ac.gap and ac.id in covered for ac in report.criteria)
 
     @property
     def awaiting_legacy_clarification(self) -> bool:

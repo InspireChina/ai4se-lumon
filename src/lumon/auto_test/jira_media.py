@@ -215,6 +215,24 @@ def document(report: Report, media: dict[str, Media], *, blocker_root: bool) -> 
         content.append(_paragraph(_text(report.finding)))
     for label, text in report.lines:
         content.append(_paragraph(_text(label, {"type": "strong"}), _text("  " + text)))
+    for case in report.cases:
+        content.append({"type": "heading", "attrs": {"level": 4}, "content": [_text(case.heading)]})
+        if case.meta:
+            content.append(_paragraph(_text(case.meta)))
+        for label, value in case.fields:
+            content.append(_paragraph(_text(label, {"type": "strong"}), _text("  " + value)))
+        if case.steps:
+            content.append(_paragraph(_text(report.steps_label, {"type": "strong"})))
+            step_items = [
+                {"type": "listItem", "content": [_paragraph(_text(step))]} for step in case.steps
+            ]
+            content.append({"type": "orderedList", "content": step_items})
+        if case.records:
+            content.append(_paragraph(_text(report.backend_evidence_label, {"type": "strong"})))
+            record_items = [
+                {"type": "listItem", "content": [_paragraph(_text(rec))]} for rec in case.records
+            ]
+            content.append({"type": "bulletList", "content": record_items})
     for section in report.sections:
         content.append(_paragraph(_text(section.heading, {"type": "strong"})))
         if section.note:

@@ -20,6 +20,7 @@ export function EvidencePreview({ file, copy, onClose }: {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [sheets, setSheets] = useState<AutoTestWorkbookSheet[]>();
   const [sheetIndex, setSheetIndex] = useState(0);
+  const [recordText, setRecordText] = useState<string>();
   const [failed, setFailed] = useState(false);
   const sheet = sheets?.[sheetIndex];
   const images = file.images ?? [file];
@@ -49,6 +50,25 @@ export function EvidencePreview({ file, copy, onClose }: {
     const controller = new AbortController();
     void dashboardApi.autoTestWorkbookPreview(file.url, controller.signal).then((next) => {
       if (!controller.signal.aborted) setSheets(next);
+    }).catch(() => {
+      if (!controller.signal.aborted) setFailed(true);
+    });
+    return () => controller.abort();
+  }, [file.kind, file.url]);
+
+  useEffect(() => {
+    if (file.kind !== "record") return;
+    const controller = new AbortController();
+    void fetch(file.url + "?inline=true", { signal: controller.signal }).then(async (res) => {
+      if (!res.ok) throw new Error(String(res.status));
+      const text = await res.text();
+      let formatted = text;
+      try {
+        formatted = JSON.stringify(JSON.parse(text), null, 2);
+      } catch {
+        // Keep raw UTF-8 text when formatting fails.
+      }
+      if (!controller.signal.aborted) setRecordText(formatted);
     }).catch(() => {
       if (!controller.signal.aborted) setFailed(true);
     });
@@ -101,6 +121,10 @@ export function EvidencePreview({ file, copy, onClose }: {
       : file.kind === "video" ? (
         <video className="auto-test-preview-media" src={src} aria-label={file.label} controls playsInline
           preload="metadata" onError={() => setFailed(true)} />
+      ) : file.kind === "record" ? (
+        recordText !== undefined
+          ? <pre className="auto-test-record-json" tabIndex={0}>{recordText}</pre>
+          : <p className="auto-test-preview-message" role="status">{copy.previewLoading}</p>
       ) : sheet ? (
         <>
           <div className="auto-test-sheet-switch">
