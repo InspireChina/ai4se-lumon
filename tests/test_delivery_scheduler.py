@@ -158,10 +158,10 @@ def test_scheduled_poll_runs_saved_statuses_and_loads_edits_on_next_poll(
         exit_code = main(["delivery", "poll", "--workspace", str(workspace), "--json"])
         output = capsys.readouterr()
         mapping = statuses.model_dump_json() if statuses else "null"
-        assert f"Configured Jira destinations (JSON): {mapping}" in prompts[-1]
+        assert f"Jira 目标状态（JSON）：{mapping}" in prompts[-1]
         assert "lumon delivery start" in prompts[-1]
         assert "AUTO_DELIVERY_IDLE" in prompts[-1]
-        assert "exactly one terminal command" in prompts[-1]
+        assert "只调用一次终态命令" in prompts[-1]
         polls = DeliveryRunStore().list_polls(workspace)
         latest = polls[0]
         assert latest.state == ("idle" if status == "succeeded" else "failed")

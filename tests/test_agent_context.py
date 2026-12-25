@@ -111,13 +111,15 @@ def test_unique_workspace_is_resolved_and_prompt_contains_local_rules(
     assert context.workspace_id == registration.workspace_id
     assert "Inspect the README" in prompt
     assert "AGENTS.md" in prompt
+    assert "仅处理与当前 Workspace 及已登记项目相关的工作任务" in prompt
+    assert "宿主机（Server）" in prompt
     assert prompt.count("禁止读取、复制或泄露凭证") == 1
     assert "<agent-soul>" not in prompt
     assert "<capability-routing>" not in prompt
     assert "<lumon-webhook>" not in prompt
     assert "lumon webhook send" in prompt
     assert "<lumon-progress>" in prompt
-    assert "Scope `search_code` to `repo:owner/name`." in prompt
+    assert "`search_code` 限定为 `repo:owner/name`" in prompt
     assert "--task <task-key> --mode read|work --json" in prompt
     assert "--history-days" not in prompt and "history_covered" not in prompt
     assert (
@@ -126,7 +128,7 @@ def test_unique_workspace_is_resolved_and_prompt_contains_local_rules(
         "</conversation-history>" in prompt
     )
     assert context.flow_briefs[0].flow_id == "test-case-generation"
-    assert "<available-flows>\nSelect at most one Flow by intent" in prompt
+    assert "<available-flows>\n按意图最多选择一个 Flow" in prompt
     assert _FLOW_MARKER in prompt
     assert "<flow-routing>" not in prompt
     assert "id: test-case-generation; brief:" in prompt
@@ -198,12 +200,13 @@ def test_resumed_and_steered_prompts_include_current_capabilities(tmp_path: Path
 
     for text in (prompt, steering):
         assert _REMINDER in text
+        assert "宿主机（Server）" in text
         assert "<pinned-rules>" not in text
         assert "<lumon-channel-context>" in text
         assert "<available-capabilities>\n- id: aws-cli; brief: Inspect AWS resources." in text
         assert "Use the local AWS CLI guidance." not in text
         assert "`lark-cli mail +thread`" not in text
-    assert "<available-flows>\nSelect at most one Flow by intent" in prompt
+    assert "<available-flows>\n按意图最多选择一个 Flow" in prompt
     assert _FLOW_MARKER in prompt
     assert "full detail: lumon/flows/test-case-generation.md" in prompt
     sync_block = (
@@ -221,7 +224,7 @@ def test_resumed_and_steered_prompts_include_current_capabilities(tmp_path: Path
 def test_resume_prompt_refreshes_the_repository_list() -> None:
     renderer = PromptRenderer()
     prompt = renderer.render_resume(user_message="check", repositories=("app (branch main)",))
-    assert "Current registered repositories:\n- app (branch main)" in prompt
+    assert "当前已注册仓库：\n- app (branch main)" in prompt
     assert "lumon workspace prepare-repository" in prompt
     steering = renderer.render_resume(
         user_message="stop",
@@ -229,7 +232,7 @@ def test_resume_prompt_refreshes_the_repository_list() -> None:
         repositories=("app",),
         visual_environment="old environment snapshot",
     )
-    assert "Current registered repositories" not in steering
+    assert "当前已注册仓库" not in steering
     assert "old environment snapshot" not in steering
 
 
@@ -308,10 +311,10 @@ def test_scheduled_flow_prompt_contains_only_the_explicitly_selected_flow(
     assert f"Selected Flow ID: {selected.flow_id}" in scheduled
     assert "request_user_input_async" not in prompt
     assert selected.content in scheduled
-    assert "Run the selected Flow only." in scheduled
+    assert "仅执行下方指定 Flow" in scheduled
     assert f"Selected Flow ID: {other.flow_id}" not in prompt
     assert _FLOW_MARKER not in prompt
-    assert "Select at most one Flow by intent" not in prompt
+    assert "按意图最多选择一个 Flow" not in prompt
 
 
 def test_source_rules_and_grouped_repositories_render_only_when_needed(tmp_path: Path) -> None:
@@ -384,78 +387,43 @@ def test_source_rules_and_grouped_repositories_render_only_when_needed(tmp_path:
     assert "`lark-cli mail +thread`" not in unchanged_resume
 
 
-def test_planning_skills_are_interactive_and_respect_workspace_choices(
+def test_workspace_prompt_exposes_jira_target_without_seeding_planning_workflows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from lumon.skills.settings import WorkspaceSkillSettings
     from lumon.workspace.settings import JiraSettings, WorkspaceSettingsStore
 
     monkeypatch.setenv("HOME", str(tmp_path))
     state_root = tmp_path / "state"
     target = _workspace(tmp_path, state_root, "planning")
     builder = WorkspaceContextBuilder(_config(), WorkspaceRegistry(state_root))
-    assert not builder.resolve_workspace(interactive=True).flow_briefs
-    installer = SkillInstaller()
-    installer.install()
+
     context = builder.resolve_workspace(interactive=True)
-    assert {item.flow_id for item in context.flow_briefs} == {
-        "lumon-story-planning",
-        "lumon-technical-planning",
-    }
-    assert not builder.resolve_workspace(automation="delivery").flow_briefs
-    assert not builder.resolve_workspace().flow_briefs
+    assert context.flow_briefs == ()
+    assert context.jira_target is None
+    assert not list((target / "lumon" / "flows").glob("*.md"))
     prompt = builder.build_prompt(context, (), "Create a story")
-    for request in (
-        prompt,
-        builder.build_resume_prompt("Approve the story", flow_briefs=context.flow_briefs),
-    ):
-        assert "No default Jira target" in request
-        assert "确认后在会话中返回完整定稿" in request
-        assert "仅在用户要求发布时才确认写入目标" in request
-        assert "活跃 Sprint" not in request and "Backlog" not in request
-    assert "SKILL.md" in prompt and "Repository Mapping" in prompt
-    assert "最新完整 Markdown" in prompt and "重新等待用户明确批准" in prompt
-    assert "## 基于 Code Base" not in prompt
-    assert "lumon/flows/lumon-story-planning.md" in prompt
-    assert "lumon/flows/lumon-technical-planning.md" in prompt
+    assert "jira:" not in prompt
+    assert "活跃 Sprint" not in prompt
+    assert "仅按发送者本人的规划请求" not in prompt
 
     store = WorkspaceSettingsStore(state_root)
     store.save(store.load(context.workspace_id).with_jira(JiraSettings("qa.atlassian.net", "QA")))
     context = builder.resolve_workspace(interactive=True)
-    for request in (
-        builder.build_prompt(context, (), "Create a story"),
-        builder.build_resume_prompt("I approve the draft", flow_briefs=context.flow_briefs),
-    ):
-        assert "qa.atlassian.net / QA" in request
-        assert "不用 Jira 时优先于工作区默认设置" in request
-        assert "后续改稿沿用此选择" in request
-        assert "多个活跃 Sprint 时请用户选择" in request
-        assert "无法核实目标时不建单" in request
-        assert "不得退回 Backlog" in request
-        assert "用户明确批准后再查重并复核 Sprint" in request
-        assert "回读核对活跃 Sprint ID" in request
-        assert "更新已有 Story 时保留原 Sprint" in request
-        assert "无活跃 Sprint 或查询失败时停止" in request
-        assert "仅限已核实不使用 Sprint 的 Kanban 项目" in request
-        assert "用户明确批准无 Sprint 建单" in request
-    skill = installer.skills_root / "lumon-story-planning" / "SKILL.md"
-    WorkspaceSkillSettings(state_root).set_enabled(context.workspace_id, str(skill), False)
-    context = builder.resolve_workspace(interactive=True)
-    resumed = builder.build_resume_prompt("Revise the plan", flow_briefs=context.flow_briefs)
-    assert "lumon-story-planning" not in resumed
-    assert "Story 默认只确认内容" not in resumed
-    assert "活跃 Sprint" not in resumed
-    assert "lumon-technical-planning" in resumed
-    assert "qa.atlassian.net / QA" in resumed
-    for request in (prompt, resumed):
-        assert "在飞书消息中直接" in request
-        assert "<lumon-draft>" not in request
+    assert context.jira_target == "qa.atlassian.net / QA"
+    prompt_with_jira = builder.build_prompt(context, (), "Create a story")
+    assert "jira: qa.atlassian.net / QA" in prompt_with_jira
+    assert "活跃 Sprint" not in prompt_with_jira
+    assert "仅按发送者本人的规划请求" not in prompt_with_jira
 
-    custom = FlowCatalog(target).save(
-        _flow_content().replace("test-case-generation", "lumon-technical-planning")
-    )
-    context = builder.resolve_workspace(interactive=True)
-    assert context.flow_briefs == (custom.flow_brief,)
-    assert "在飞书消息中直接" not in builder.build_prompt(context, (), "hello")
-    FlowCatalog(target).save(custom.content.replace("enabled = true", "enabled = false"))
-    assert not builder.resolve_workspace(interactive=True).flow_briefs
+
+def test_prompt_renderer_loads_resume_template_and_blocks_from_markdown() -> None:
+    from lumon.agents.agent.prompt import parse_prompt_blocks
+    from lumon.errors import AgentConfigError
+
+    renderer = PromptRenderer(resume_template_text="${resume_reminder}\nmsg=${user_message}")
+    rendered = renderer.render_resume(user_message="ping")
+    assert rendered.endswith("\nmsg=ping")
+    assert "宿主机（Server）" in rendered
+
+    with pytest.raises(AgentConfigError, match="missing required sections"):
+        parse_prompt_blocks("## repository_guidance\nonly one section\n")

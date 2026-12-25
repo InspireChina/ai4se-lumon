@@ -8,21 +8,19 @@ from urllib.parse import urlsplit
 
 from lumon.agents.agent.config import AgentConfig
 from lumon.agents.agent.model import AgentChannelContext, Message, WorkspaceContext
-from lumon.agents.agent.planning import planning_briefs
 from lumon.agents.agent.prompt import PromptRenderer
 from lumon.agents.agent.soul import SoulLoader
 from lumon.capabilities.catalog import CapabilityCatalog
 from lumon.capabilities.model import CapabilityBrief
-from lumon.errors import AgentRuntimeError, WorkspaceNotFoundError
+from lumon.errors import AgentRuntimeError, PreflightError, WorkspaceNotFoundError
 from lumon.flows.catalog import FlowCatalog
-from lumon.flows.defaults import ensure_planning_workflows
 from lumon.flows.model import FlowBrief, FlowDefinition
-from lumon.skills.installer import SkillInstaller
 from lumon.workspace.config import load_workspace_config
 from lumon.workspace.layout import WorkspaceLayout
 from lumon.workspace.manifest import load_manifest
 from lumon.workspace.model import RepositoryRecord
 from lumon.workspace.registry import WorkspaceRegistration, WorkspaceRegistry
+from lumon.workspace.settings import WorkspaceSettingsStore
 
 
 class WorkspaceContextBuilder:
@@ -69,18 +67,11 @@ class WorkspaceContextBuilder:
             )
 
         agents_text = _read_agents(layout.agents_instructions)
-        if interactive and automation is None:
-            ensure_planning_workflows(layout.root)
+        del interactive
         flow_snapshot = FlowCatalog(layout.root).discover()
-        flows = tuple(flow.flow_brief for flow in flow_snapshot.enabled if not flow.planning_skill)
-        if interactive and automation is None:
-            flows += planning_briefs(
-                flow_snapshot,
-                skills_root=SkillInstaller().skills_root,
-                state_root=self.registry.layout.root,
-                workspace_id=manifest.workspace_id,
-            )
+        flows = flow_snapshot.briefs
         capability_snapshot = CapabilityCatalog(layout.root).discover()
+        jira_target = _jira_target(self.registry.layout.root, manifest.workspace_id)
         records = workspace_config.repositories
         if automation == "scan":
             records = tuple(record for record in records if record.auto_scan)
@@ -98,6 +89,7 @@ class WorkspaceContextBuilder:
             repositories=repositories,
             flow_briefs=flows,
             capability_briefs=capability_snapshot.briefs,
+            jira_target=jira_target,
         )
 
     def build_prompt(
@@ -175,6 +167,22 @@ def _repository_context(record: RepositoryRecord) -> str:
         remote = urlsplit(record.url).path.strip("/").removesuffix(".git")
         text += f"; MCP: {record.mcp_server}; remote: {remote}"
     return text
+
+
+def _jira_target(state_root: Path, workspace_id: object) -> str | None:
+    """Expose only the validated Jira site/project, never the rest of Workspace settings."""
+
+    from uuid import UUID
+
+    if not isinstance(workspace_id, UUID):
+        return None
+    try:
+        jira = WorkspaceSettingsStore(state_root).load(workspace_id).jira
+    except PreflightError:
+        return None
+    if jira is None:
+        return None
+    return f"{jira.site} / {jira.project}"
 
 
 def _read_agents(path: Path) -> str:

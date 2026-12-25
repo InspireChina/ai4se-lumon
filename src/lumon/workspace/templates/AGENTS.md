@@ -1,6 +1,6 @@
 # Lumon Workspace
 
-本文件适用于飞书 Agent 任务。Auto Scan、Auto Delivery 和 Auto Patch 以各自的 Flow 为准。
+本文件适用于飞书 Agent 任务。Auto Scan、Auto Delivery 和 Auto Test 以各自的工作流规则为准。
 
 ## Workspace 结构
 

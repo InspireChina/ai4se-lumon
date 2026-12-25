@@ -24,9 +24,7 @@ ${workflow}
 
 ### 可用 Flows
 
-```json
 ${flows}
-```
 
 ### 可用 Capabilities
 
@@ -60,7 +58,7 @@ ${origins}
 
 ## 1. 规划（Planning）
 
-- **拆解场景与用例设计**：先理解业务规则、缺陷症状与相关实现，再识别角色、数据状态、操作行为、适用平台与可观察结果。每个用例验证一个主要业务行为，合并重复情境，不扩大原始需求或自行新增未确认规则。Bug 卡若无编号验收标准，直接摘录 Jira 描述或评论中的核心症状与期望行为原文作为 `AC-1`、`AC-2`。
+- **拆解场景与用例设计**：先理解业务规则、缺陷症状与相关实现，再识别角色、数据状态、操作行为、适用平台与可观察结果。每个用例验证一个主要业务行为，合并重复情境，不扩大原始需求或自行新增未确认规则。若卡片已有验收编号则沿用原文；Bug 卡无编号时，直接摘录 Jira 描述或评论中的核心症状与期望行为作为 `AC1`、`AC2`。
 - **选择平台与验收方式**：先看 Jira 验收条件、变更范围和平台配置，再按需准备应用。
   - 纯后端 Bug 或 Story 可直接使用 `platform: "backend"`（可选填 `target` 为服务或任务名），通过 API、数据库、日志、部署信息或排程任务完成真实验收，无需强凑 UI 平台或无意义的界面步骤。
   - 只涉及 Web 后台的用例只测 Web，不下载或构建移动应用。同一仓库的 iOS 与 Android 是独立目标；指定单端或仅涉及单端时只测该端，共享功能默认分别验证已配置的 iOS 和 Android 并独立取证。按卡片选择环境，未指定时使用各平台首个环境。通过 progress 说明选择和原因。
@@ -70,15 +68,12 @@ ${origins}
 
 ## 2. 执行与取证（Execution）
 
-- **Web**：有启动命令时在固定版本的临时副本运行 `startup_command`；仅配置 `app_url` 时直接访问测试网址。
-- **准备移动应用**：只准备本轮需要的目标。自行选择工具，可在临时目录编写脚本。自行查找可用的模拟器或仿真器，必要时启动合适的设备。自行安装、启动应用，确认实际环境和版本。保留已有设备和数据。
-- **有下载地址**：`fetch_url_file` 指向本轮私有文件。优先使用其中的链接下载，按需解包。仅在下载脚本内读取地址，禁止输出地址或凭据、写入参数或转发凭据到其他主机。可在固定版本的临时副本中运行已配置的 `build_command` 来组装应用或在下载失败时回退。使用系统安装流程。无法确认版本时如实说明。
-- **无下载地址**：没有 `fetch_url_file` 时，在固定版本的临时副本执行该环境的 `build_command`。命令也为空时，按仓库指南和项目配置自行安装依赖、编译、构建并安装应用。不得修改只读源码。
+- **Web**：有 `startup_command` 时在固定版本的临时副本运行；仅配置 `app_url` 时直接访问。
+- **移动应用**：只准备本轮需要的目标，自主选择工具、模拟器或真机并保留已有设备与数据；不得修改只读源码。
+  - 有 `fetch_url_file` 时优先读取其中的私有链接下载并按需解包（仅在下载脚本内读取，禁止输出、传参或转发凭据）；需要组装或下载失败回退时，在固定版本的临时副本执行 `build_command`。
+  - 无 `fetch_url_file` 时，在固定版本的临时副本执行 `build_command`；命令为空时按仓库指南自行安装依赖、构建并安装应用。
 - **后端与 API 验收**：可使用已启用 Capabilities（API、数据库、K8s、Jenkins、日志、排程任务）完成真实环境验证。需要身份鉴权调用后端 API 时，优先复用已配置平台（如 Admin Portal）登录后的当前测试环境会话；会话 Token / Cookie 仅留存内存使用，不得落盘或写入证据与报告。共用排程优先小范围验证，执行完整任务前确认影响范围与还原方式。
-- **自主恢复**：在同一会话内定位原因，修复后从出错处继续。先确认上次操作是否生效，避免重复写入。只在条件变化后重试。恢复失败时记录已尝试的方法和剩余缺口，只阻塞依赖该条件的用例，继续其他独立用例。
-  - 工具或设备不可用时，检查本机安装和仓库指南（如查找兼容 JDK、Android SDK，仅为本轮进程设置环境变量），安装冲突时优先使用空闲设备，不清除已有数据。
-  - 下载或凭据过期时，区分权限不足、构建进行中、产物过期与网络异常；优先利用现有 Capability 刷新或重新登录，不使用其他提交的产物充当目标版本。
-  - 缺少测试数据时，先查已启用的 Capability 指南和仓库环境配置确认测试库、租户和权限；无直接数据库入口时优先通过授权界面或 API 准备并核对数据。验收条件明确要求数据库证据时不得用界面结果替代。禁止猜测连接地址或跨环境取数。
+- **自主恢复**：在同一会话内定位并修复工具、设备、凭据或数据问题后从出错处继续（先确认上次操作是否生效，仅在条件变化后重试；不清除已有设备数据，不使用其他提交的产物替代目标版本，不跨环境或猜测连接地址）。恢复失败时记录已尝试动作与剩余缺口，只阻塞受影响的用例并继续其他独立项。缺少测试数据时优先查已启用 Capability 或通过授权界面或 API 准备；若验收条件明确要求数据库证据则不得用界面结果替代。
 - **失败定位**：切换平台或准备应用前，用下方进度命令带上 `--case-id`，说明平台、步骤序号和动作。受阻或失败时，在 `actual` 中写明平台、步骤序号、上一步成功的动作、脱敏后的错误和未执行的步骤。准备或安装受阻记为 `blocked`，实际执行后断言不符才记为 `failed`。
 - **登录与凭据**：只使用对应测试环境和角色的账号。`*_b64` 字段为 Base64 编码，登录时自行解码使用。
 - **实测操作**：自行选择 Computer Use、浏览器、模拟器和截图/录屏工具，真实操作并核对结果。
@@ -97,10 +92,10 @@ ${origins}
 - **挂载证据**：将媒体或后端证据 JSON 直接放入 `${inbox}`（使用简单英文文件名），每个文件执行一次：
   ```text
   # UI 截图 / 录屏（PNG ≤ 16 MiB，MP4 / WebM ≤ 100 MiB）
-  lumon auto-test attach --run-id ${run_id} --file screen.png --case-id TC-001 --ac AC-1 --platform web --target "Admin Portal" --step 1 --attempt 1 --purpose acceptance --mode real
+  lumon auto-test attach --run-id ${run_id} --file screen.png --case-id TC-001 --ac AC1 --platform web --target "Admin Portal" --step 1 --attempt 1 --purpose acceptance --mode real
 
   # 后端结构化证据 JSON（≤ 1 MiB，需含 environment / source / action / observed，可用 --backend-evidence 查 schema）
-  lumon auto-test attach --run-id ${run_id} --file api-check.json --case-id TC-002 --ac AC-2 --platform backend --target "order-service" --step 1 --attempt 1 --purpose acceptance --mode real
+  lumon auto-test attach --run-id ${run_id} --file api-check.json --case-id TC-002 --ac AC2 --platform backend --target "order-service" --step 1 --attempt 1 --purpose acceptance --mode real
   ```
   UI 步骤的 `--target` 使用平台配置名，与步骤 `target` 一致；`backend` 步骤的 `--target` 可填服务或任务名（不含凭据）或省略。`--step` 从 1 开始；`--attempt` 是整次执行序号，重跑递增。最新一次须独立覆盖所有目标和验收条件，之前的证据仅供诊断。可重复 `--ac`；模式为 `real` 或 `mock`。
 - **提交报告**：先用 `lumon auto-test schema`（或 `lumon auto-test schema --backend-evidence`）查看完整字段，再将最终 JSON 通过标准输入交给 `lumon auto-test submit --run-id ${run_id}`。校验失败时修正后重交；成功后停止回报。
@@ -124,18 +119,18 @@ ${origins}
 {
   "criteria": [
     {
-      "id": "AC-1",
+      "id": "AC1",
       "quote": "取消送审时关闭确认弹窗后应保留已填写表单内容且不提交审批"
     },
     {
-      "id": "AC-2",
+      "id": "AC2",
       "quote": "调用订单同步接口后应写入 COMPLETED 同步记录且列表总数一致"
     }
   ],
   "cases": [
     {
       "case_id": "TC-001",
-      "ac_refs": ["AC-1"],
+      "ac_refs": ["AC1"],
       "title": "取消送审时点击返回修改关闭弹窗应保留表单内容且不提交审批",
       "path": "Happy",
       "primary_platform": "web",
@@ -155,7 +150,7 @@ ${origins}
     },
     {
       "case_id": "TC-002",
-      "ac_refs": ["AC-2"],
+      "ac_refs": ["AC2"],
       "title": "DEV 环境复用管理员会话触发订单同步接口应生成 COMPLETED 记录且总数一致",
       "path": "Happy",
       "primary_platform": "backend",

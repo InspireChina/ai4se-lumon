@@ -300,3 +300,4 @@ class WorkspaceContext:
     repositories: tuple[str, ...]
     flow_briefs: tuple[FlowBrief, ...] = ()
     capability_briefs: tuple[CapabilityBrief, ...] = ()
+    jira_target: str | None = None

@@ -45,8 +45,11 @@ artifacts = ["src/lumon/dashboard/static"]
 "src/lumon/auto_test/case_generation.puml" = "lumon/auto_test/case_generation.puml"
 "src/lumon/agents/agent/templates/SOUL.md" = "lumon/agents/agent/templates/SOUL.md"
 "src/lumon/agents/agent/templates/workspace_prompt.md" = "lumon/agents/agent/templates/workspace_prompt.md"
+"src/lumon/agents/agent/templates/workspace_resume_prompt.md" = "lumon/agents/agent/templates/workspace_resume_prompt.md"
+"src/lumon/agents/agent/templates/workspace_blocks.md" = "lumon/agents/agent/templates/workspace_blocks.md"
 "src/lumon/agents/agent/templates/auto_scan.md" = "lumon/agents/agent/templates/auto_scan.md"
 "src/lumon/agents/agent/templates/auto_delivery.md" = "lumon/agents/agent/templates/auto_delivery.md"
+"src/lumon/agents/agent/templates/auto_delivery_resume.md" = "lumon/agents/agent/templates/auto_delivery_resume.md"
 "src/lumon/agents/agent/templates/auto_test.md" = "lumon/agents/agent/templates/auto_test.md"
 
 [tool.hatch.build.targets.sdist]
@@ -56,8 +59,11 @@ artifacts = ["src/lumon/dashboard/static"]
 "src/lumon/auto_test/case_generation.puml" = "src/lumon/auto_test/case_generation.puml"
 "src/lumon/agents/agent/templates/SOUL.md" = "src/lumon/agents/agent/templates/SOUL.md"
 "src/lumon/agents/agent/templates/workspace_prompt.md" = "src/lumon/agents/agent/templates/workspace_prompt.md"
+"src/lumon/agents/agent/templates/workspace_resume_prompt.md" = "src/lumon/agents/agent/templates/workspace_resume_prompt.md"
+"src/lumon/agents/agent/templates/workspace_blocks.md" = "src/lumon/agents/agent/templates/workspace_blocks.md"
 "src/lumon/agents/agent/templates/auto_scan.md" = "src/lumon/agents/agent/templates/auto_scan.md"
 "src/lumon/agents/agent/templates/auto_delivery.md" = "src/lumon/agents/agent/templates/auto_delivery.md"
+"src/lumon/agents/agent/templates/auto_delivery_resume.md" = "src/lumon/agents/agent/templates/auto_delivery_resume.md"
 "src/lumon/agents/agent/templates/auto_test.md" = "src/lumon/agents/agent/templates/auto_test.md"
 
 [tool.hatch.version]

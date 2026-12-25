@@ -70,10 +70,7 @@ def test_initialize_missing_workspace_and_install_missing_skill(
     assert "允许舍弃本地改动" not in agents
     assert "阻塞与任务续接" in agents
     assert (target / ".gitignore").is_file()
-    assert sorted(path.stem for path in (target / "lumon" / "flows").glob("*.md")) == [
-        "lumon-story-planning",
-        "lumon-technical-planning",
-    ]
+    assert tuple((target / "lumon" / "flows").glob("*.md")) == ()
     assert tuple((target / "lumon" / "capabilities").glob("*.md")) == ()
     assert (target / "lumon" / "workspace.toml").read_text(encoding="utf-8") == (
         'schema_version = 1\nname = "lumon-lab"\n'

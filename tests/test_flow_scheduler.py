@@ -12,10 +12,8 @@ import pytest
 
 import lumon.tools.launchd as scheduler_module
 from lumon.errors import PreflightError
-from lumon.flows.catalog import FlowCatalog, FlowValidationError
-from lumon.flows.defaults import ensure_planning_workflows
+from lumon.flows.catalog import FlowCatalog
 from lumon.flows.scheduler import LaunchdFlowScheduler
-from lumon.skills.installer import SkillInstaller
 from lumon.workspace.settings import FlowScheduleSettings
 
 
@@ -31,12 +29,11 @@ def _flow(enabled: bool = True) -> str:
     )
 
 
-@pytest.mark.parametrize("flow_id", ["auto-guard", "lumon-technical-planning"])
 def test_scheduler_installs_private_plist_for_the_exact_flow(
-    flow_id: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    flow_id = "auto-guard"
     workspace = tmp_path / "workspace"
     FlowCatalog(workspace).create(_flow())
     launch_agents = tmp_path / "LaunchAgents"
@@ -56,22 +53,13 @@ def test_scheduler_installs_private_plist_for_the_exact_flow(
         SimpleNamespace(platform="darwin", executable="/usr/bin/python3"),
     )
     monkeypatch.setattr(scheduler_module.subprocess, "run", run)
-    skills_root = tmp_path / "skills"
-    skill_backed = flow_id == "lumon-technical-planning"
-    if skill_backed:
-        SkillInstaller(skills_root).install()
-        ensure_planning_workflows(workspace)
-    scheduler = LaunchdFlowScheduler(state_root, launch_agents, skills_root=skills_root)
-    schedule = FlowScheduleSettings(flow_id, True, "0 8 * * 1-5", skill_backed=skill_backed)
+    scheduler = LaunchdFlowScheduler(state_root, launch_agents)
+    schedule = FlowScheduleSettings(flow_id, True, "0 8 * * 1-5")
     scheduler.apply(workspace, workspace_id, schedule)
 
     plist_path = scheduler.plist_path(workspace_id, flow_id)
     payload = plistlib.loads(plist_path.read_bytes())
     assert payload["ProgramArguments"][-3:] == ["--flow-id", flow_id, "--json"]
-    if skill_backed:
-        FlowCatalog(workspace).save(_flow().replace("auto-guard", flow_id))
-        with pytest.raises(FlowValidationError):
-            scheduler.apply(workspace, workspace_id, schedule)
     assert payload["StartCalendarInterval"] == [
         {"Hour": 8, "Minute": 0, "Weekday": day} for day in range(1, 6)
     ]

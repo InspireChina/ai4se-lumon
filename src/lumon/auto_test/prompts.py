@@ -17,6 +17,23 @@ from lumon.auto_test.workflow import read_workflow, validate_workflow
 from lumon.capabilities.catalog import CapabilityCatalog
 from lumon.capabilities.model import CapabilityDefinition
 from lumon.flows.catalog import FlowCatalog
+from lumon.flows.model import FlowDefinition
+
+
+def render_available_flows(
+    flows: tuple[FlowDefinition, ...],
+    redact: Redact,
+) -> str:
+    if not flows:
+        return "(当前无已启用的 Workspace Flow)"
+    lines: list[str] = []
+    for item in flows:
+        flow_id = " ".join(redact(item.flow_id).split())
+        brief = " ".join(redact_diagnostic(item.brief, redact)[:1200].split())
+        lines.append(
+            f"- id: {flow_id}; brief: {brief}; full detail: {redact(item.path.as_posix())}"
+        )
+    return "\n".join(lines)
 
 
 def render_available_capabilities(
@@ -129,11 +146,7 @@ def test_prompt(
 ) -> str:
     workspace = sources.workspace
     capabilities = CapabilityCatalog(workspace).discover().enabled
-    flows = [
-        asdict(item.flow_brief)
-        for item in FlowCatalog(workspace).discover().enabled
-        if not item.planning_skill
-    ]
+    flows = FlowCatalog(workspace).discover().enabled
     repositories = [
         {**item.revision.model_dump(), "path": item.path} for item in sources.pinned.values()
     ]
@@ -153,7 +166,7 @@ def test_prompt(
         repositories=_json(repositories),
         platforms=_json(_targets(settings, variables, redact, fetch_url_files)),
         origins=redact(_json(settings.qa_environments)),
-        flows=redact(_json(flows)),
+        flows=render_available_flows(flows, redact),
         capabilities=render_available_capabilities(capabilities, redact),
         questions="不可提问" if run.pilot else "最多 3 个问题",
     )

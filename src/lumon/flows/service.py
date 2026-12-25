@@ -9,16 +9,13 @@ from uuid import UUID
 
 from lumon.agents.agent.config import AgentConfigStore
 from lumon.agents.agent.model import AgentResult
-from lumon.agents.agent.runner import AgentRunner, agent_codex_environment, create_agent_runner
+from lumon.agents.agent.runner import AgentRunner, create_agent_runner
 from lumon.agents.agent.workspace_context import WorkspaceContextBuilder
 from lumon.errors import AgentRuntimeError, LumonError, PreflightError
-from lumon.flows.planning import resolve_workflow, scheduled_definition
+from lumon.flows.catalog import FlowCatalog
 from lumon.flows.scheduler import flow_lock, flow_lock_path
 from lumon.flows.store import FlowRun, FlowRunStore
 from lumon.observability import redact_text
-from lumon.skills.installer import SkillInstaller
-from lumon.skills.manager import CodexSkillManager
-from lumon.skills.settings import WorkspaceSkillSettings
 from lumon.tools.safety import sanitize_output
 from lumon.tools.storage import file_lock
 from lumon.tools.worker import start_worker
@@ -34,29 +31,14 @@ class FlowService:
         registry: WorkspaceRegistry | None = None,
         agent_config_store: AgentConfigStore | None = None,
         runner: AgentRunner | None = None,
-        *,
-        skills_root: Path | None = None,
-        skill_manager: CodexSkillManager | None = None,
     ) -> None:
         self.registry = registry or WorkspaceRegistry()
         self.agent_config_store = agent_config_store or AgentConfigStore(self.registry.layout.root)
         self.runner = runner
-        self.skills_root = skills_root or SkillInstaller().skills_root
-        self.skill_manager = skill_manager or CodexSkillManager(
-            environment=agent_codex_environment(self.agent_config_store.codex_home),
-            settings=WorkspaceSkillSettings(self.registry.layout.root),
-        )
 
     def start(self, workspace: Path, workspace_id: UUID, flow_id: str) -> FlowRun:
         root = self.registry.layout.root
-        flow = scheduled_definition(
-            workspace,
-            workspace_id,
-            flow_id,
-            skills_root=self.skills_root,
-            state_root=root,
-            skill_backed=False,
-        )
+        flow = FlowCatalog(workspace).read(flow_id)
         if not flow.enabled:
             raise PreflightError("Enable this Workflow before running it.")
         if not self.agent_config_store.load().enabled:
@@ -96,7 +78,6 @@ class FlowService:
         workspace_id: UUID,
         flow_id: str,
         *,
-        skill_backed: bool | None = None,
         run_id: str | None = None,
         lock_fd: int | None = None,
     ) -> AgentResult:
@@ -110,9 +91,7 @@ class FlowService:
             if run is None or (run_id and run.run_id != run_id) or run.status != "running":
                 raise PreflightError("This Workflow run is no longer active.")
             try:
-                result = await self._execute(
-                    workspace, workspace_id, flow_id, skill_backed, run.run_id
-                )
+                result = await self._execute(workspace, workspace_id, flow_id, run.run_id)
             except (asyncio.CancelledError, KeyboardInterrupt):
                 store.finish(run, diagnostic="Workflow interrupted.")
                 raise
@@ -130,18 +109,9 @@ class FlowService:
         workspace: Path,
         workspace_id: UUID,
         flow_id: str,
-        skill_backed: bool | None,
         run_id: str,
     ) -> AgentResult:
-        flow = await resolve_workflow(
-            workspace,
-            workspace_id,
-            flow_id,
-            skills_root=self.skills_root,
-            state_root=self.registry.layout.root,
-            manager=self.skill_manager,
-            skill_backed=skill_backed,
-        )
+        flow = FlowCatalog(workspace).read(flow_id)
         if not flow.enabled:
             raise PreflightError("Enable this Workflow before running it.")
         config = self.agent_config_store.load().for_scenario("workflow")
@@ -152,15 +122,6 @@ class FlowService:
         )
         context = builder.resolve_workspace()
         message = f"Run the Workspace Flow '{flow.flow_id}' now."
-        if flow.planning_skill:
-            message += (
-                f" Read the enabled {flow.planning_skill} Skill for this workflow."
-                " This is an unattended draft only. Use only a planning task explicitly "
-                "assigned to this workflow in the workspace instructions. If none is "
-                "specified, report missing input and stop. Do not infer a task from chat "
-                "history or the backlog. Never write to Jira, send messages, change code "
-                "or start delivery. Return the full Markdown draft for human approval."
-            )
         prompt = builder.build_prompt(context, (), message, scheduled_flow=flow)
         runner = self.runner or create_agent_runner(
             config, codex_home=self.agent_config_store.codex_home, ephemeral=True

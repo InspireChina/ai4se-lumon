@@ -32,7 +32,6 @@ from lumon.agents.agent.model import (
     RecalledMessage,
     WorkspaceContext,
 )
-from lumon.agents.agent.planning import PlanningBrief, strip_draft_tags
 from lumon.agents.agent.prompt import feishu_source_rules_text, has_feishu_source_markers
 from lumon.agents.agent.reference_context import (
     ChatAttachmentEvidence,
@@ -74,6 +73,7 @@ _CODEX_TRACE_CONTENT_LIMIT = 4096
 _AGENT_ERROR_LOG_LIMIT = 16 * 1024
 _STARTUP_HISTORY_WINDOW = timedelta(hours=24)
 _STARTUP_HISTORY_TIMEOUT_SECONDS = 15
+_DEFAULT_PROMPT_REFRESH_INTERVAL = 10
 
 
 class _AccessRevoked(asyncio.CancelledError):
@@ -104,6 +104,7 @@ class AgentService:
         channel: AgentFeishuChannel | None = None,
         now: Callable[[], datetime] | None = None,
         telemetry: AgentTelemetry | None = None,
+        prompt_refresh_interval: int = _DEFAULT_PROMPT_REFRESH_INTERVAL,
     ) -> None:
         self.config_store = config_store or AgentConfigStore(
             registry.layout.root if registry else None
@@ -130,6 +131,7 @@ class AgentService:
         self._steered_parents: dict[str, InboundMessage] = {}
         self._waiting_messages: dict[str, InboundMessage] = {}
         self._thread_repositories: dict[str, tuple[str, ...]] = {}
+        self._prompt_refresh_interval = max(0, prompt_refresh_interval)
         self._stopping = False
 
     async def run_forever(self) -> None:
@@ -511,6 +513,17 @@ class AgentService:
                 ):
                     # The prior thread belongs to a different Codex process profile.
                     resume_session_id = None
+                prior_runs = (
+                    self.session_store.count_session_runs(session_id, workspace_id=workspace_id)
+                    if resume_session_id is not None and self._prompt_refresh_interval > 0
+                    else 0
+                )
+                refresh_initial_prompt = (
+                    resume_session_id is not None
+                    and self._prompt_refresh_interval > 0
+                    and prior_runs > 0
+                    and prior_runs % self._prompt_refresh_interval == 0
+                )
                 if resume_session_id is None:
                     stage = "load_history"
                     async with trace.span("history.load") as history_span:
@@ -535,6 +548,22 @@ class AgentService:
                             channel_context=message.channel_context,
                         )
                         prompt_span.update(metadata={"prompt_length": len(prompt)})
+                elif refresh_initial_prompt:
+                    stage = "build_prompt"
+                    async with trace.span("prompt.build") as prompt_span:
+                        prompt = await asyncio.to_thread(
+                            context_builder.build_prompt,
+                            context,
+                            (),
+                            message.text,
+                            channel_context=message.channel_context,
+                        )
+                        prompt_span.update(
+                            metadata={
+                                "prompt_length": len(prompt),
+                                "periodic_refresh": True,
+                            }
+                        )
                 else:
                     previous_repositories = self._thread_repositories.get(resume_session_id)
                     repos_changed = (
@@ -683,9 +712,7 @@ class AgentService:
                 error_code = result.error_code.value if result.error_code is not None else None
                 if result.status == "succeeded" and result.final_text:
                     stage = "sanitize_final_text"
-                    final_text = sanitize_output(result.final_text)
-                    if any(isinstance(brief, PlanningBrief) for brief in context.flow_briefs):
-                        final_text = strip_draft_tags(final_text)
+                    final_text = _strip_draft_tags(sanitize_output(result.final_text))
                 if status == "succeeded" and final_text:
                     stage = "send_final_reply"
                     async with trace.span(
@@ -1434,22 +1461,21 @@ def _append_reference_context(
     return f"{prompt}\n\n{references.text}" if references.text else prompt
 
 
+def _strip_draft_tags(text: str) -> str:
+    """Hide legacy draft delimiters in conversations resumed from 2.7.2."""
+
+    if "<lumon-draft>" not in text and "</lumon-draft>" not in text:
+        return text
+    return text.replace("<lumon-draft>", "").replace("</lumon-draft>", "").strip()
+
+
 def _validated_flow(flow_id: str | None, context: WorkspaceContext) -> FlowBrief | None:
-    """Recognize offered planning Skills and currently enabled Workspace flows."""
+    """Recognize currently enabled Workspace flows."""
 
     if not isinstance(flow_id, str) or not flow_id.strip():
         return None
     normalized = flow_id.strip()
     for flow in FlowCatalog(context.path).discover().enabled:
-        if flow.flow_id != normalized:
-            continue
-        if not flow.planning_skill:
+        if flow.flow_id == normalized:
             return flow.flow_brief
-        for brief in context.flow_briefs:
-            if (
-                isinstance(brief, PlanningBrief)
-                and brief.flow_id == normalized
-                and brief.skill_name == flow.planning_skill
-            ):
-                return brief
     return None

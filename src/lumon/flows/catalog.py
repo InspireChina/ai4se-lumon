@@ -9,7 +9,7 @@ import tomllib
 from pathlib import Path
 
 from lumon.errors import PreflightError
-from lumon.flows.model import PLANNING_SKILLS, FlowCatalogSnapshot, FlowDefinition, FlowDiagnostic
+from lumon.flows.model import FlowCatalogSnapshot, FlowDefinition, FlowDiagnostic
 
 _FLOW_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _FLOW_SUFFIX = ".md"
@@ -306,11 +306,6 @@ def _parse_flow(content: str, path: Path | None) -> FlowDefinition:
         raise FlowValidationError("Flow id must use lowercase letters, numbers, '.', '_' or '-'.")
     name = _required_text(payload.get("name"), "name")
     brief = _required_text(payload.get("brief"), "brief")
-    planning_skill = payload.get("planning_skill")
-    if planning_skill is not None and (
-        not isinstance(planning_skill, str) or planning_skill not in PLANNING_SKILLS
-    ):
-        raise FlowValidationError("Unknown planning Skill.")
     enabled = payload.get("enabled", True)
     if not isinstance(enabled, bool):
         raise FlowValidationError("Flow enabled must be boolean.")
@@ -326,7 +321,6 @@ def _parse_flow(content: str, path: Path | None) -> FlowDefinition:
         path=path,
         content=content,
         body=body,
-        planning_skill=planning_skill,
     )
 
 

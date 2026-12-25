@@ -11,6 +11,12 @@ export const changelog: Series[] = [
   {
     version: "2.9", firstReleased: "2026-12-17",
     highlights: [
+      { en: "Restrict Feishu Agent requests to Workspace work and periodically refresh the initial rules prompt every 10 turns",
+        "zh-CN": "飞书 Agent 明确限定仅处理当前 Workspace 工作并拒绝宿主机探测，长对话每 10 轮自动重发初始化规则以防遗忘",
+        "zh-TW": "飛書 Agent 明確限定僅處理目前 Workspace 工作並拒絕宿主機探測，長對話每 10 輪自動重發初始化規則以防遺忘" },
+      { en: "Run Story Planning and Technical Planning directly through built-in Skills without duplicate Workspace Workflows",
+        "zh-CN": "Story Planning 与 Technical Planning 直接由内置 Skill 提供，移除重复的默认 Workspace Workflow 与常驻规划提示词",
+        "zh-TW": "Story Planning 與 Technical Planning 直接由內建 Skill 提供，移除重複的預設 Workspace Workflow 與常駐規劃提示詞" },
       { en: "Accept backend-only Stories and Bugs in Auto Test with structured backend evidence and platform login reuse",
         "zh-CN": "Auto Test 支持纯后端 Story 与 Bug 验收，可复用现有平台登录态并提交结构化后端证据",
         "zh-TW": "Auto Test 支援純後端 Story 與 Bug 驗收，可複用現有平台登入態並提交結構化後端證據" },

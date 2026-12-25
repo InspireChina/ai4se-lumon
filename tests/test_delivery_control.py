@@ -256,13 +256,13 @@ def test_dashboard_task_resumes_session_and_acknowledges_stop_only_after_cancell
             on_event: AgentEventCallback | None = None,
         ) -> AgentResult:
             assert agent_session_id == run.agent_session_id
-            assert "Do not call `lumon delivery start`" in " ".join(prompt.split())
-            assert "Write one final comment" in prompt
-            assert "Apply this rule on resume and when updating a comment" in prompt
-            assert "Leave automatic deployments to the repository." in prompt
+            assert "禁止再次调用 `lumon delivery start`" in " ".join(prompt.split())
+            assert "最终交付评论" in prompt
+            assert "续跑与更新同样适用" in prompt
+            assert "不等待、不检查也不触发自动部署" in prompt
             assert "Lumon Delivery Blocker: <story-run-id> (attempt <n>)" in prompt
             assert "--blocker-comment-id <id>" in prompt
-            assert "look up the marker before you retry" in prompt
+            assert "超时先查再重试" in prompt
             assert "twg jira workitem comment query" in prompt
             assert "twg jira workitem comment create" in prompt
             assert "twg jira workitem comment update" in prompt
@@ -333,8 +333,8 @@ def test_resume_success_and_duplicate_effect_instructions(
             on_progress: ProgressCallback | None = None,
             on_event: AgentEventCallback | None = None,
         ) -> AgentResult:
-            assert "Check existing remote commits" in prompt
-            assert "chromium.launch(headless=True)" in prompt
+            assert "先核对远端提交" in prompt
+            assert "离线渲染脱敏预览截图" in prompt
             assert on_event is not None
             await on_event(AgentEvent(kind="session", agent_session_id=session))
             current = service.run_store.load(root, run.run_id)
@@ -397,7 +397,7 @@ def test_missing_session_falls_back_to_checkpoint_not_fresh_delivery(
             assert (
                 run.checkpoint is not None
                 and run.checkpoint in prompt
-                and "Do not call `lumon delivery start`" in " ".join(prompt.split())
+                and "禁止再次调用 `lumon delivery start`" in " ".join(prompt.split())
             )
             current = service.run_store.load(root, run.run_id)
             service.complete(
@@ -597,19 +597,14 @@ def test_jira_reentry_resumes_once_and_completed_receipt_stays_excluded(
             on_event: AgentEventCallback | None = None,
         ) -> AgentResult:
             current = service.run_store.load(root, run.run_id)
-            assert current.attempt == 2 and "Explicit continuation" in prompt
+            assert current.attempt == 2 and "显式续跑" in prompt
             assert '"blocker_comment_id": "50601"' in prompt
             assert '"jira_blocker_reply_ids": ["50602"]' in prompt
             instructions = " ".join(prompt.split())
-            assert "latest explicit decision from the Story owner or an authorized reviewer" in (
-                instructions
-            )
-            assert "Apply that decision if it changes only the verification method" in instructions
-            assert "Record the checks that you did not run" in instructions
-            assert (
-                "Keep the product requirements, Workspace permissions and saved publish mode"
-                in (instructions)
-            )
+            assert "Story 负责人或授权评审人的最新明确决定" in instructions
+            assert "仅调整验证方式" in instructions
+            assert "如实记录未跑检查" in instructions
+            assert "不得借评论扩大需求、权限或修改发布模式" in instructions
             assert current.jira_reentry_id == "70001"
             service.complete(root, workspace_id, current, "Done", phase="handoff")
             return AgentResult(status="succeeded", final_text="Done")

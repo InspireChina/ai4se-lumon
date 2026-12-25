@@ -1613,7 +1613,7 @@ def test_group_reference_lookup_checks_sender_and_keeps_sources_out_of_prompt_au
     assert runner.images == [(), ()]
     for prompt in runner.prompts:
         assert prompt.count("`lark-cli mail +thread`") == 1
-        assert "Email attachments are listed by metadata and are not preloaded." in prompt
+        assert "邮件附件仅列出元数据" in prompt
         assert (source_text in prompt) is signed_in_user
         assert (lookup_denied in prompt) is not signed_in_user
     assert runtime.channel.replies.count("Workspace 已检查") == 2
@@ -2025,12 +2025,9 @@ def test_resumed_turns_skip_unchanged_repositories_and_refresh_on_change(
     assert len(runner.prompts) == 3
     assert "<workspace-sync>" in runner.prompts[1]
     assert "<repository-freshness>" not in runner.prompts[1]
-    assert "Current registered repositories:" not in runner.prompts[1]
+    assert "当前已注册仓库：" not in runner.prompts[1]
     assert "<workspace-sync>" not in runner.prompts[2]
-    assert (
-        "Current registered repositories:\n- added-repo (repos/added-repo, branch main)"
-        in (runner.prompts[2])
-    )
+    assert "当前已注册仓库：\n- added-repo (repos/added-repo, branch main)" in (runner.prompts[2])
     assert "<repository-freshness>" in runner.prompts[2]
 
 
@@ -2043,15 +2040,13 @@ def test_feishu_planning_turns_send_full_revisions_and_keep_the_transcript(
     runtime = reload_runtime
     runner = FakeRunner()
     runtime.service.agent_runner = runner
-    flow_id = f"lumon-{kind}-planning"
     title = "# Story" if kind == "story" else "## Technical Plan"
     original = f"{title}\n\n### Goal\nShow a warning\n\n### Scope\nWeb"
     updated = original.replace("Web", "Web and iOS")
     revised = f"{updated}\n\n### Help\nContact support"
-    marker = f'<lumon-flow>{{"flow_id":"{flow_id}","status":"selected"}}</lumon-flow>'
 
     async def turn(event: str, request: str, response: str) -> None:
-        runner.next_final_text = f"{marker}\n{response}"
+        runner.next_final_text = response
         await runtime.service.handle_message(replace(reload_message(event), text=request))
         await runtime.service.wait_for_idle()
 
@@ -2077,9 +2072,9 @@ def test_feishu_planning_turns_send_full_revisions_and_keep_the_transcript(
         f"Current draft\n\n{revised}",
     ]
     assert runner.agent_session_ids == [None] + ["provider-session-1"] * 4
-    assert all(f"id: {flow_id};" in prompt for prompt in runner.prompts)
+    assert all(f"lumon-{kind}-planning" not in prompt for prompt in runner.prompts)
     with sqlite3.connect(runtime.service.session_store.path) as db:
-        assert db.execute("SELECT DISTINCT flow_id FROM runs").fetchall() == [(flow_id,)]
+        assert db.execute("SELECT DISTINCT flow_id FROM runs").fetchall() == [(None,)]
         replies = db.execute(
             "SELECT text FROM messages WHERE direction='outbound' ORDER BY id"
         ).fetchall()
@@ -2177,8 +2172,7 @@ def test_reload_workspace_disable_and_replace_telemetry_between_overlapping_turn
 @pytest.mark.parametrize(
     ("kind", "reply_mode"),
     [
-        ("story", "summary"),
-        ("technical", "summary"),
+        ("flow", "summary"),
         ("chat", "summary"),
         ("chat", "questions_only"),
         ("chat", "repeated"),
@@ -2191,9 +2185,17 @@ def test_feishu_keeps_async_choices_and_resumes_same_thread(
     kind: str,
     reply_mode: str,
 ) -> None:
+    from lumon.flows.catalog import FlowCatalog
+
     monkeypatch.setenv("HOME", str(tmp_path))
     SkillInstaller().install()
-    flow_id = f"lumon-{kind}-planning" if kind != "chat" else None
+    flow_id = "custom-review" if kind == "flow" else None
+    if flow_id is not None:
+        workspace_path = reload_runtime.service.registry.list()[0].path
+        FlowCatalog(workspace_path).create(
+            '---\nid = "custom-review"\nname = "Custom review"\nenabled = true\n'
+            'brief = "Review checklist."\n---\n\n# Custom review\n'
+        )
     fake = tmp_path / "fake-codex"
     fake.write_text(
         f"#!{sys.executable}\nflow_id = {flow_id!r}\nreply_mode = {reply_mode!r}\n"
@@ -2400,3 +2402,40 @@ def test_access_revoked_during_preparation_stops_before_codex(
     assert store.event_status(request.event_id) == "cancelled"
     with sqlite3.connect(store.path) as conn:
         assert conn.execute("SELECT error_code FROM runs").fetchone() == ("access_revoked",)
+
+
+def test_long_conversation_refreshes_initial_prompt_every_ten_turns_without_resetting_session(
+    reload_runtime: ReloadRuntime,
+) -> None:
+    runtime = reload_runtime
+    runner = FakeRunner()
+    runtime.service.agent_runner = runner
+
+    async def run() -> None:
+        for turn in range(1, 13):
+            runner.next_final_text = f"reply-{turn}"
+            await runtime.service.handle_message(
+                replace(reload_message(f"turn-{turn}"), text=f"question {turn}")
+            )
+            await runtime.service.wait_for_idle()
+        await runtime.service.stop()
+
+    asyncio.run(run())
+
+    assert len(runner.prompts) == 12
+    assert runner.agent_session_ids == [None] + ["provider-session-1"] * 11
+    # Turn 1: initial full prompt
+    assert "<workspace-agents>" in runner.prompts[0]
+    assert "宿主机（Server）" in runner.prompts[0]
+    # Turns 2..10: compact resume prompt
+    for idx in range(1, 10):
+        assert "<workspace-agents>" not in runner.prompts[idx]
+        assert "<workspace-sync>" in runner.prompts[idx]
+        assert "宿主机（Server）" in runner.prompts[idx]
+    # Turn 11: periodic refresh re-sends full initial rules without duplicating history
+    assert "<workspace-agents>" in runner.prompts[10]
+    assert "<conversation-history>" not in runner.prompts[10]
+    assert "宿主机（Server）" in runner.prompts[10]
+    # Turn 12: back to compact resume prompt
+    assert "<workspace-agents>" not in runner.prompts[11]
+    assert "<workspace-sync>" in runner.prompts[11]

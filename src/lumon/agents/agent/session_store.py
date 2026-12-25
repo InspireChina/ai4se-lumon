@@ -495,6 +495,22 @@ class AgentSessionStore:
                     (workspace_value, str(row["session_id"])),
                 )
 
+    def count_session_runs(self, session_id: str, *, workspace_id: UUID | None = None) -> int:
+        """Return how many runs have started in this Session (optionally within one Workspace)."""
+
+        with self._lock, self._connect() as connection:
+            if workspace_id is None:
+                row = connection.execute(
+                    "SELECT COUNT(*) FROM runs WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT COUNT(*) FROM runs WHERE session_id = ? AND workspace_id = ?",
+                    (session_id, str(workspace_id)),
+                ).fetchone()
+        return int(row[0]) if row is not None else 0
+
     def record_run_started(
         self,
         *,

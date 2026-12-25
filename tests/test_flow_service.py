@@ -24,7 +24,6 @@ from lumon.flows.scheduler import flow_lock
 from lumon.flows.service import FlowService
 from lumon.scenarios import ScenarioOverride
 from lumon.skills.installer import SkillInstaller
-from lumon.skills.manager import CodexSkillManager, SkillInventory, WorkspaceSkill
 from lumon.tools.codex import CodexTool
 from lumon.workspace.initializer import WorkspaceInitializer
 from lumon.workspace.model import InitRequest
@@ -211,58 +210,47 @@ def test_manual_execution_http_contract_and_errors(
     assert client.post(f"/api/workspaces/{workspace_id}/flows/missing/run").status_code == 409
 
 
-@pytest.mark.parametrize("name", ["lumon-story-planning", "lumon-technical-planning"])
-@pytest.mark.parametrize("legacy", [False, True])
-def test_planning_poll_uses_saved_workflow_without_chat_history(
-    legacy: bool,
+def test_scheduled_poll_runs_saved_workflow_and_retires_missing_legacy_schedule(
     execution: tuple[FlowService, UUID, Path, _Runner],
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    name: str,
 ) -> None:
-    original, workspace_id, workspace, runner = execution
-    state = original.registry.layout.root
-    root = tmp_path / "skills"
-    path = root / name / "SKILL.md"
-    skill = WorkspaceSkill("skill", name, "", str(path), "user", True, True)
-
-    class Manager(CodexSkillManager):
-        async def inventory(self, workspace: Path, workspace_id: UUID) -> SkillInventory:
-            return SkillInventory((skill,), 0)
-
-    service = FlowService(
-        original.registry,
-        original.agent_config_store,
-        runner,
-        skills_root=root,
-        skill_manager=Manager(binary="fake-codex"),
-    )
+    service, workspace_id, workspace, runner = execution
+    state = service.registry.layout.root
     monkeypatch.setenv("LUMON_HOME", str(state))
     monkeypatch.setattr("lumon.cli.commands.flow.FlowService", lambda: service)
     store = WorkspaceSettingsStore(state)
-    catalog = FlowCatalog(workspace)
-    edited = catalog.save(catalog.read(name).content + "\nWorkspace revision.")
-    schedule = FlowScheduleSettings(name, enabled=True, skill_backed=legacy)
-    store.save(replace(store.load(workspace_id), flow_schedules=(schedule,)))
+    active = FlowScheduleSettings("manual-check", enabled=True)
+    stale = FlowScheduleSettings("lumon-story-planning", enabled=True, skill_backed=True)
+    store.save(replace(store.load(workspace_id), flow_schedules=(active, stale)))
+
     response = CliRunner().invoke(
-        app, ["flow", "poll", "--workspace", str(workspace), "--flow-id", name, "--json"]
+        app, ["flow", "poll", "--workspace", str(workspace), "--flow-id", "manual-check", "--json"]
     )
     assert response.exit_code == 0, response.output
     assert len(runner.calls) == 1
-    saved = service.latest(workspace, workspace_id, name)
+    saved = service.latest(workspace, workspace_id, "manual-check")
     assert (
         saved and saved.status == "completed" and saved.output_markdown == runner.result.final_text
     )
     prompt = runner.calls[0][1]
-    assert f"Selected Flow ID: {name}" in prompt
-    assert edited.content in prompt
-    assert path.read_text(encoding="utf-8") not in prompt
-    assert "Never write to Jira" in prompt
-    assert "report missing input and stop" in prompt
-    skill = replace(skill, codex_enabled=False)
-    with pytest.raises(PreflightError, match="in Codex"):
-        asyncio.run(service.run(workspace_id, name))
-    assert len(runner.calls) == 1
+    assert "Selected Flow ID: manual-check" in prompt
+    assert "# Saved workflow instructions" in prompt
+
+    retired = CliRunner().invoke(
+        app,
+        [
+            "flow",
+            "poll",
+            "--workspace",
+            str(workspace),
+            "--flow-id",
+            "lumon-story-planning",
+            "--json",
+        ],
+    )
+    assert retired.exit_code == 0, retired.output
+    assert "flow_unavailable" in retired.output
+    assert [item.flow_id for item in store.load(workspace_id).flow_schedules] == ["manual-check"]
 
 
 def test_workflow_failure_is_private_and_does_not_leak_credentials(

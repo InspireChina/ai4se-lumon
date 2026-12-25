@@ -12,8 +12,7 @@ from uuid import UUID
 import typer
 
 from lumon.errors import LumonError, PreflightError
-from lumon.flows.catalog import FlowValidationError
-from lumon.flows.planning import scheduled_definition
+from lumon.flows.catalog import FlowCatalog, FlowValidationError
 from lumon.flows.scheduler import LaunchdFlowScheduler
 from lumon.flows.service import FlowService
 from lumon.tools.safety import sanitize_output
@@ -37,7 +36,6 @@ def run(
     workspace_id: Annotated[UUID | None, typer.Option("--workspace-id")] = None,
     run_id: Annotated[str | None, typer.Option("--run-id", hidden=True)] = None,
     lock_fd: Annotated[int | None, typer.Option("--lock-fd", hidden=True)] = None,
-    planning: Annotated[bool | None, typer.Option("--planning/--no-planning", hidden=True)] = None,
 ) -> None:
     """Run a saved Workflow independently of its schedule."""
     try:
@@ -45,11 +43,7 @@ def run(
         registration = WorkspaceRegistry().find(identity)
         if workspace_id not in (None, identity) or not registration or registration.path != root:
             raise PreflightError("The requested Workspace does not match its registration.")
-        asyncio.run(
-            FlowService().run(
-                identity, flow_id, skill_backed=planning, run_id=run_id, lock_fd=lock_fd
-            )
-        )
+        asyncio.run(FlowService().run(identity, flow_id, run_id=run_id, lock_fd=lock_fd))
     except LumonError as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=exc.exit_code) from exc
@@ -81,14 +75,7 @@ def poll(
 
         service = FlowService()
         try:
-            definition = scheduled_definition(
-                root,
-                selected_id,
-                flow_id,
-                skill_backed=schedule.skill_backed,
-                skills_root=service.skills_root,
-                state_root=service.registry.layout.root,
-            )
+            definition = FlowCatalog(root).read(flow_id)
         except FlowValidationError:
             _retire_schedule(root, selected_id, schedule, remove=True)
             _emit({"status": "flow_unavailable", "flow_id": flow_id}, json_output)
@@ -98,7 +85,7 @@ def poll(
             _emit({"status": "flow_disabled", "flow_id": flow_id}, json_output)
             return
 
-        result = asyncio.run(service.run(selected_id, flow_id, skill_backed=schedule.skill_backed))
+        result = asyncio.run(service.run(selected_id, flow_id))
         detail = sanitize_output((result.final_text or "").strip())[:4_000]
         _emit(
             {

@@ -1105,11 +1105,11 @@ def test_review_window_comes_from_settings_not_legacy_description(
     assert result.lookback_days == lookback_days
     assert result.state is ScanState.COMPLETED
     assert len(runner.prompts) == 1
-    assert f"changes in the last {lookback_days} days" in runner.prompts[0]
+    assert f"最近 **{lookback_days} 天**" in runner.prompts[0]
     assert legacy_description not in runner.prompts[0]
-    assert "changes in the last 7 days" not in runner.prompts[0]
-    assert "prepared an isolated worktree" in runner.prompts[0]
-    assert "Write all generated scan content in English" in runner.prompts[0]
+    assert "最近 **7 天**" not in runner.prompts[0]
+    assert "隔离 worktree" in runner.prompts[0]
+    assert "必须使用 **English**" in runner.prompts[0]
     assert service.settings_store.load(workspace_id).auto_scan.workflow_description == (
         legacy_description
     )
