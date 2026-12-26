@@ -1,3 +1,4 @@
+import { duration, stageDuration } from "../../shared/duration";
 import type { AutoTestRun } from "../../shared/types";
 import { WorkflowStage, type StageState } from "../../shared/WorkflowStage";
 import type { Copy } from "./autoTestLabels";
@@ -8,14 +9,6 @@ export function runDuration(run: AutoTestRun, now: number): string {
   if (run.status === "interrupted" && run.phase !== "finished") return "—";
   const end = run.status === "running" ? now : Date.parse(run.finished_at ?? "");
   return duration(run.started_at, end, "—");
-}
-
-function duration(start: string, end: number, missing: string): string {
-  const milliseconds = end - Date.parse(start);
-  if (!Number.isFinite(milliseconds) || milliseconds < 0) return missing;
-  if (milliseconds < 1000) return "<1s";
-  const seconds = Math.floor(milliseconds / 1000);
-  return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
 }
 
 function stageState(run: AutoTestRun | undefined, index: number, current: number): StageState {
@@ -44,9 +37,8 @@ export function RunStages({ run, copy, now }: {
     {stages.map((stage, index) => {
       const active = run?.status === "running" && current === index;
       const timing = timings.find(entry => entry.stage === stage);
-      const end = active && !timing?.finished_at ? now : Date.parse(timing?.finished_at ?? "");
       const pending = current >= 0 && index > current;
-      const elapsed = timing ? duration(timing.started_at, end, copy.notRecorded) : copy.notRecorded;
+      const elapsed = stageDuration(timing, active ? now : undefined, copy.notRecorded);
       return <WorkflowStage key={stage} label={copy[stage]} current={active}
         duration={run && !pending ? elapsed : undefined} state={stageState(run, index, current)} />;
     })}

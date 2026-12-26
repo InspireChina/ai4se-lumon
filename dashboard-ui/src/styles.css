@@ -1559,6 +1559,23 @@ code {
 .scan-jira-links > span { color: var(--muted); }
 .scan-jira-links a { color: var(--copper); }
 .delivery-stages li { display: flex; overflow-wrap: anywhere; align-items: center; gap: 8px; padding-top: 12px; border-top: 4px solid var(--line); color: var(--muted); font-size: 12px; }
+.delivery-stages:where(.auto-test-stages, .scan-stages) li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-content: start;
+  gap: 7px 8px;
+}
+.delivery-stage-duration {
+  grid-column: 2;
+  color: var(--ink);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+@container (max-width: 780px) {
+  .delivery-stages.scan-stages li { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .scan-stages .delivery-stage-duration { grid-column: 3; }
+}
 .delivery-stage-marker { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; flex-shrink: 0; border-radius: 50%; background: #f1f1ec; font-size: 11px; }
 .delivery-stage-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
 .delivery-stages .is-complete { border-color: #89b69b; color: #207149; }

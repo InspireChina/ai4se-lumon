@@ -6,7 +6,7 @@ import { DashboardIcon } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import type { ScanRun } from "../../shared/types";
 import { ScanFindingsPanel } from "./ScanFindingsPanel";
-import { ScanProgressPanel, ScanStatus } from "./ScanProgressPanel";
+import { isNotifying, ScanProgressPanel, ScanStatus } from "./ScanProgressPanel";
 
 interface AutoScanPageProps {
   workspaceId: string;
@@ -52,7 +52,10 @@ export function AutoScanPage({
     return () => { cancelled = true; };
   }, [onError, t, workspaceId, refresh]);
 
-  const hasRunningScan = runs.some((run) => run.state === "running");
+  const sortedRuns = [...runs].sort((a, b) => b.started_at.localeCompare(a.started_at));
+  const active = sortedRuns.find((run) => run.state === "running" || isNotifying(run));
+  const hasRunningScan = active !== undefined;
+  const current = active ?? sortedRuns[0] ?? null;
   useEffect(() => {
     let cancelled = false;
     if (publishing) return;
@@ -80,8 +83,6 @@ export function AutoScanPage({
 
   const pageCount = Math.ceil(runs.length / pageSize);
   const visibleRuns = runs.slice(historyPage * pageSize, (historyPage + 1) * pageSize);
-  const sortedRuns = [...runs].sort((a, b) => b.started_at.localeCompare(a.started_at));
-  const current = sortedRuns.find((run) => run.state === "running") ?? sortedRuns[0] ?? null;
 
   async function startScan(): Promise<void> {
     if (!window.confirm(t("autoScan.startConfirm"))) return;

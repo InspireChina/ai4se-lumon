@@ -226,6 +226,10 @@ def test_scan_run_store_round_trip_and_artifact_guard(tmp_path: Path) -> None:
 
     assert store.load(workspace, run.run_id) == run
     assert store.list(workspace) == (run,)
+    legacy = run.as_payload()
+    del legacy["stage_timings"]
+    assert ScanRun.from_payload(legacy) == run
+    assert ScanRun.from_payload({**legacy, "stage_timings": [{"stage": "broken"}]}) == run
 
 
 def test_ignored_findings_persist_without_rewriting_evidence(tmp_path: Path) -> None:
@@ -371,6 +375,9 @@ def test_scan_service_keeps_review_provider_neutral_and_publishes_jira_bugs(
     def send_card(
         self: FeishuWebhookSender, url: str, card: Mapping[str, object]
     ) -> WebhookSendResult:
+        sending = service.list_runs(workspace)[0]
+        assert sending.notifying
+        assert sending.state is ScanState.COMPLETED_WITH_FINDINGS
         cards.append(card)
         urls.append(url)
         if notification_fails:
@@ -389,11 +396,14 @@ def test_scan_service_keeps_review_provider_neutral_and_publishes_jira_bugs(
 
     assert result.state is ScanState.COMPLETED_WITH_FINDINGS
     assert result.pdf_path == "report.pdf"
+    stages = [timing.stage for timing in result.stage_timings]
     if webhook_change in {"disabled", "cleared"}:
+        assert stages == ["review", "report", "publish"]
         reason = "disabled" if webhook_change == "disabled" else "not configured"
         assert result.hook_results[-1] == f"notification: skipped: webhook {reason}"
         assert not cards
     else:
+        assert stages == ["review", "report", "publish", "feishu"]
         expected_url = (
             "https://example.test/new-hook"
             if webhook_change == "replaced"
@@ -415,7 +425,13 @@ def test_scan_service_keeps_review_provider_neutral_and_publishes_jira_bugs(
     assert result.jira_results[0].jira_key == "TEST-1"
     assert "secret-value" not in json.dumps(result.as_payload())
     assert "https://example.test" not in json.dumps(result.as_payload())
-    assert service.list_runs(workspace)[0].hook_results == result.hook_results
+    persisted = service.list_runs(workspace)[0]
+    assert persisted.hook_results == result.hook_results
+    assert persisted.stage_timings == result.stage_timings
+    assert persisted.stage_timings[0].started_at == result.started_at
+    assert persisted.stage_timings[-1].finished_at == result.finished_at
+    for timing in persisted.stage_timings:
+        assert timing.finished_at is not None and timing.finished_at >= timing.started_at
     assert len(runner.prompts) == 1
     assert "scan-result.json" in runner.prompts[0]
     assert "jira_draft" not in runner.prompts[0]
@@ -536,6 +552,40 @@ def _scan_service(
         verify_repository=verify,
     )
     return service, workspace, workspace_id
+
+
+def test_scan_measures_only_executed_stages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, workspace, workspace_id = _scan_service(tmp_path, _FakeRunner(has_findings=False))
+    _configure_app(workspace)
+    start = datetime(2026, 12, 25, 4, tzinfo=UTC)
+    now = start
+    monkeypatch.setattr("lumon.scan.service._now", lambda: now)
+
+    def verify(*_args: object) -> bool:
+        nonlocal now
+        now += timedelta(minutes=7, seconds=25)
+        return True
+
+    def report(_run: ScanRun, _directory: Path) -> ReportResult:
+        nonlocal now
+        live = service.list_runs(workspace)[0]
+        review, reporting = live.stage_timings
+        assert review.finished_at == reporting.started_at == now
+        assert reporting.finished_at is None
+        now += timedelta(seconds=11)
+        return ReportResult("report.html", None)
+
+    service.verify_repository = verify
+    monkeypatch.setattr("lumon.scan.service.write_report", report)
+    result = service.run(workspace_id, force=True)
+    assert result.duration_seconds == 456
+    assert [timing.stage for timing in result.stage_timings] == ["review", "report"]
+    review, reporting = service.list_runs(workspace)[0].stage_timings
+    assert review.started_at == start
+    assert review.finished_at == reporting.started_at == start + timedelta(seconds=445)
+    assert reporting.finished_at == result.finished_at == now
 
 
 def test_scan_prepares_only_enabled_repositories(tmp_path: Path) -> None:
@@ -1186,7 +1236,22 @@ def test_jira_publication_failure_preserves_report_and_failed_result(
     assert updated.state == ScanState.COMPLETED_WITH_FINDINGS
     assert not updated.failures and len(runner.prompts) == 1
     assert updated.hook_results == result.hook_results
+    assert updated.stage_timings == result.stage_timings
+    assert updated.finished_at == result.finished_at
     assert service.run_store.load(workspace, result.run_id) == updated
+
+
+def test_notification_interruption_preserves_scan_outcome(tmp_path: Path) -> None:
+    service, workspace, workspace_id = _scan_service(tmp_path)
+    run = ScanRun.start("interrupted-send", 7)
+    end = run.started_at + timedelta(seconds=45)
+    failed = run.finish(ScanState.FAILED, end)
+    sending = failed.start_stage("feishu", end + timedelta(seconds=2))
+    with scan_lock(service.state_root, workspace_id):
+        service.run_store.save(workspace, sending)
+        assert service.list_runs(workspace) == (sending,)
+    assert service.list_runs(workspace) == (failed,)
+    assert service.run_store.load(workspace, run.run_id) == failed
 
 
 @pytest.mark.parametrize("phase", ["review", "report", "publish", "hooks"])
@@ -1465,6 +1530,8 @@ def test_stop_during_report_keeps_the_report_and_skips_jira_publication(
             release.set()
         result = future.result(timeout=5)
     assert result.state is ScanState.STOPPED and result.phase == "report"
+    assert [item.stage for item in result.stage_timings] == ["review", "report"]
+    assert result.stage_timings[-1].finished_at == result.finished_at is not None
     assert result.findings and result.html_path == "report.html" and result.hook_results == ()
     assert (service.run_store.path_for(workspace, result.run_id) / "report.html").is_file()
     assert len(runner.prompts) == 1
@@ -1521,6 +1588,8 @@ def test_stop_during_publication_keeps_review_and_completed_jira_results(
             release.set()
         result = future.result(timeout=5)
     assert result.state is ScanState.STOPPED and result.phase == "publish"
+    assert result.stage_timings[-1].stage == "publish"
+    assert result.stage_timings[-1].finished_at == result.finished_at is not None
     assert result.jira_results[0].jira_key == "TEST-1"
     assert result.findings and result.html_path == "report.html" and result.hook_results == ()
 
@@ -1630,6 +1699,7 @@ def test_next_scan_recovers_abandoned_history_before_running_agent(
     monkeypatch.setattr(runner, "run", fail_review)
     result = service.run(workspace_id, force=True, run_id="next-scan")
     assert result.state is ScanState.FAILED
+    assert result.stage_timings[-1].finished_at == result.finished_at is not None
     assert service.run_store.load(workspace, "abandoned").hook_results == ()
     assert all(run.state is ScanState.FAILED for run in service.list_runs(workspace))
 

@@ -1011,6 +1011,7 @@ def _scan_response(run: ScanRun, stopping: bool | None = None) -> ScanRunRespons
         phase=run.phase,
         started_at=run.started_at.isoformat(),
         finished_at=run.finished_at.isoformat() if run.finished_at else None,
+        stage_timings=run.stage_timings,
         lookback_days=run.lookback_days,
         repositories_scanned=run.repositories_scanned,
         repositories_failed=run.repositories_failed,

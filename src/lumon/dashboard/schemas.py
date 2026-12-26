@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from lumon.agents.agent.access import AccessKind, AccessStatus
 from lumon.delivery.model import DeliveryPollState, DeliveryState
 from lumon.flows.store import FlowRun
-from lumon.scan.model import IssueStatus, ScanJiraResult
+from lumon.scan.model import IssueStatus, ScanJiraResult, ScanStageTiming
 from lumon.scenarios import AGENT_REASONING_EFFORT_PATTERN, ScenarioOverrides
 from lumon.tools.codex_status import CodexCliUpdateStatus
 from lumon.tools.github_auth import DependencyState
@@ -533,6 +533,7 @@ class ScanRunResponse(StrictModel):
     phase: str
     started_at: str
     finished_at: str | None
+    stage_timings: tuple[ScanStageTiming, ...]
     lookback_days: int
     repositories_scanned: int
     repositories_failed: int

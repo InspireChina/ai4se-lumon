@@ -148,12 +148,20 @@ it("refreshes active scans, skips hidden tabs and backs off after completion", a
     await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
     expect(list).toHaveBeenCalledTimes(1);
     visibility.mockReturnValue("visible");
+    list.mockResolvedValueOnce([
+      { ...active, state: "completed", stage_timings: [{ stage: "feishu", started_at: new Date().toISOString(), finished_at: null }] },
+      original,
+    ]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(container.querySelector(".scan-stages .is-running")?.textContent).toContain("Send Feishu notification");
+    expect(container.querySelector<HTMLButtonElement>(".scan-start")?.disabled).toBe(true);
     list.mockResolvedValue([
       { ...active, state: "completed" },
       { ...original, findings: [{ ...finding, issue_status: "resolved", validation: "Latest issue recheck: app.ts:10 prevents the original trigger; commit abc." }] },
     ]);
     await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
-    expect(list).toHaveBeenCalledTimes(2);
+    expect(list).toHaveBeenCalledTimes(3);
+    expect(container.querySelector<HTMLButtonElement>(".scan-start")?.disabled).toBe(false);
     expect(container.querySelectorAll(".scan-finding")).toHaveLength(0);
     expect(container.querySelector('.scan-finding-filters button[aria-pressed="true"]')?.textContent).toBe("Open 0");
     await act(async () => container.querySelectorAll<HTMLButtonElement>(".scan-finding-filters button")[2].click());
@@ -161,9 +169,9 @@ it("refreshes active scans, skips hidden tabs and backs off after completion", a
     expect(container.querySelector(".scan-finding dl")?.textContent).toContain("Latest issue recheck");
     expect(container.querySelector(".scan-finding-ignore")).toBeNull();
     await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
-    expect(list).toHaveBeenCalledTimes(2);
-    await act(async () => { await vi.advanceTimersByTimeAsync(9000); });
     expect(list).toHaveBeenCalledTimes(3);
+    await act(async () => { await vi.advanceTimersByTimeAsync(9000); });
+    expect(list).toHaveBeenCalledTimes(4);
     expect(onError).not.toHaveBeenCalled();
   } finally {
     await act(async () => root.unmount());

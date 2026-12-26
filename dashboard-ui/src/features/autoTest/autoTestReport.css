@@ -129,7 +129,7 @@
 .auto-test-total strong { font-size: 14px; color: var(--ink); font-weight: 500; }
 .auto-test-run-meta { margin-inline-start: auto; }
 .auto-test-run-meta > span { gap: 6px; }
-.auto-test-total, .auto-test-run-meta, .delivery-stage-duration { font-variant-numeric: tabular-nums; }
+.auto-test-total, .auto-test-run-meta { font-variant-numeric: tabular-nums; }
 .auto-test .auto-test-stages {
   grid-auto-flow: row;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -137,13 +137,9 @@
 }
 .auto-test-summary .auto-test-stages { margin: 30px 20px 20px; }
 .auto-test .auto-test-stages li {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 7px 8px;
   font-size: 13px;
   font-weight: 300;
 }
-.delivery-stage-duration { grid-column: 2; color: var(--ink); font-size: 14px; white-space: nowrap; }
 .auto-test-outcomes {
   display: flex;
   align-items: center;
@@ -442,7 +438,7 @@
     background: var(--line);
   }
   .auto-test-stages li.is-complete:not(:last-child)::after { background: #a4cdb6; }
-  .delivery-stage-duration { grid-column: 3; }
+  .auto-test-stages .delivery-stage-duration { grid-column: 3; }
 
   .auto-test-history .auto-test-attempt-open { padding-inline: 10px; }
   .auto-test .auto-test-detail-header { flex-direction: column; align-items: start; gap: 14px; margin-bottom: 18px; }

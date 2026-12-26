@@ -31,7 +31,9 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("tracks real phases and ticks elapsed
     await act(async () => root.render(<I18nProvider><ScanProgressPanel run={run} loading={false} unavailable={false} onRefresh={vi.fn()} /></I18nProvider>));
   }
   try {
-    await render(active);
+    await render({ ...active, stage_timings: [{ stage: "review", started_at: active.started_at, finished_at: null }] });
+    const durations = () => Array.from(container.querySelectorAll(".delivery-stage-duration"), item => item.textContent);
+    expect(durations()).toEqual(["10s"]);
     expect(container.querySelectorAll(".scan-stages li")).toHaveLength(3);
     const notification = () => container.querySelector(".scan-stages li:last-child")!;
     expect(notification().textContent).toContain(translate(locale, "autoScan.stage.feishu"));
@@ -42,7 +44,12 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("tracks real phases and ticks elapsed
     expect(container.querySelector(".scan-progress-duration")?.textContent).toBe("0m10s");
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
     expect(container.querySelector(".scan-progress-duration")?.textContent).toBe("0m11s");
-    await render({ ...active, phase: "report" });
+    expect(durations()).toEqual(["11s"]);
+    await render({ ...active, phase: "report", stage_timings: [
+      { stage: "review", started_at: active.started_at, finished_at: "2026-10-24T00:00:08Z" },
+      { stage: "report", started_at: "2026-10-24T00:00:08Z", finished_at: null },
+    ] });
+    expect(durations()).toEqual(["8s", "3s"]);
     expect(container.querySelectorAll(".is-complete")).toHaveLength(1);
     expect(container.querySelector("[aria-current=step]")?.textContent).toContain(translate(locale, "autoScan.stage.report"));
     const publishing: ScanRun = { ...active, phase: "publish", jira_results: [{
@@ -66,12 +73,91 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("tracks real phases and ticks elapsed
     expect(container.querySelectorAll(".is-complete")).toHaveLength(3);
     expect(container.querySelector(".is-running, [aria-current=step]")).toBeNull();
     expect(container.querySelector(".scan-progress-duration")?.textContent).toBe("1m15s");
+    expect(durations()).toEqual(Array(3).fill(translate(locale, "autoScan.stage.notRecorded")));
     expect(vi.getTimerCount()).toBe(0);
     await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
     expect(container.querySelector(".scan-progress-duration")?.textContent).toBe("1m15s");
   } finally {
     await act(async () => root.unmount());
     expect(vi.getTimerCount()).toBe(0);
+  }
+});
+
+it("keeps the measured times for each step, including optional Jira and failed notification attempts", async () => {
+  localStorage.setItem("lumon.locale", "en");
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const run: ScanRun = {
+    ...active, state: "completed_with_failures", phase: "completed", duration_seconds: 75,
+    failures: ["Jira Bugs: service unavailable"], hook_results: ["notification: failed: timeout"],
+    stage_timings: [
+      { stage: "review", started_at: active.started_at, finished_at: "2026-10-24T00:01:03Z" },
+      { stage: "report", started_at: "2026-10-24T00:01:03Z", finished_at: "2026-10-24T00:01:03.800Z" },
+      { stage: "publish", started_at: "2026-10-24T00:01:03.800Z", finished_at: "2026-10-24T00:01:08Z" },
+      { stage: "feishu", started_at: "2026-10-24T00:01:09Z", finished_at: "2026-10-24T00:01:15Z" },
+    ],
+  };
+  try {
+    await act(async () => root.render(<I18nProvider><ScanProgressPanel run={run} loading={false} unavailable={false} onRefresh={vi.fn()} /></I18nProvider>));
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    const times = (selector: string) => Array.from(container.querySelectorAll(selector), item => item.textContent);
+    expect(times(".is-complete .delivery-stage-duration")).toEqual(["1m 03s", "<1s"]);
+    expect(times(".is-failed .delivery-stage-duration")).toEqual(["4s", "6s"]);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("times a notification independently after a failed review and stops ticking on completion", async () => {
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const run: ScanRun = { ...active, state: "failed", duration_seconds: 5, finished_at: "2026-10-24T00:00:05Z" };
+  async function render(finished: string | null): Promise<void> {
+    const snapshot: ScanRun = {
+      ...run, hook_results: finished ? ["notification: sent"] : [],
+      stage_timings: [
+        { stage: "review", started_at: active.started_at, finished_at: run.finished_at },
+        { stage: "feishu", started_at: "2026-10-24T00:00:08Z", finished_at: finished },
+      ],
+    };
+    await act(async () => root.render(<I18nProvider><ScanProgressPanel run={snapshot} loading={false} unavailable={false} onRefresh={vi.fn()} /></I18nProvider>));
+  }
+  try {
+    await render(null);
+    expect(container.querySelector(".is-failed .delivery-stage-duration")?.textContent).toBe("5s");
+    expect(container.querySelector(".is-pending .delivery-stage-duration")).toBeNull();
+    expect(container.querySelectorAll("[aria-current=step]")).toHaveLength(1);
+    expect(container.querySelector(".is-running .delivery-stage-duration")?.textContent).toBe("2s");
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(container.querySelector(".is-running .delivery-stage-duration")?.textContent).toBe("3s");
+    await render("2026-10-24T00:00:11Z");
+    expect(container.querySelector(".is-complete .delivery-stage-duration")?.textContent).toBe("3s");
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("never invents elapsed time for an interrupted, invalid or skipped stage", async () => {
+  localStorage.setItem("lumon.locale", "en");
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const run: ScanRun = {
+    ...active, state: "failed", phase: "report", hook_results: ["notification: skipped: webhook disabled"],
+    stage_timings: [
+      { stage: "review", started_at: active.started_at, finished_at: "2026-10-23T00:00:10Z" },
+      { stage: "report", started_at: "2026-10-24T00:00:08Z", finished_at: null },
+    ],
+  };
+  try {
+    await act(async () => root.render(<I18nProvider><ScanProgressPanel run={run} loading={false} unavailable={false} onRefresh={vi.fn()} /></I18nProvider>));
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    expect(Array.from(container.querySelectorAll(".delivery-stage-duration"), item => item.textContent)).toEqual(["Not recorded", "Not recorded"]);
+    expect(container.querySelector(".is-skipped .delivery-stage-duration")).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    await act(async () => root.unmount());
   }
 });
 

@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+)
 
 from lumon.tools.safety import sanitize_output
 
@@ -286,6 +294,27 @@ def _jira_draft(value: object) -> JiraBugDraft | None:
         return None
 
 
+class ScanStageTiming(BaseModel):
+    """Wall-clock boundaries recorded by the scan worker."""
+
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+
+    stage: Literal["review", "report", "publish", "feishu"]
+    started_at: AwareDatetime
+    finished_at: AwareDatetime | None = None
+
+
+_STAGE_TIMINGS = TypeAdapter(tuple[ScanStageTiming, ...])
+
+
+def _read_stage_timings(raw: object) -> tuple[ScanStageTiming, ...]:
+    try:
+        return _STAGE_TIMINGS.validate_python(raw)
+    except ValidationError:
+        # Missing or unreadable timing metadata must not hide the original scan.
+        return ()
+
+
 @dataclass(frozen=True, slots=True)
 class ScanRun:
     """The state needed for history, report artifacts, and Dashboard display."""
@@ -306,21 +335,48 @@ class ScanRun:
     issue_reviews: tuple[ScanIssueReview, ...] = ()
     issue_matches: tuple[ScanIssueMatch, ...] = ()
     jira_results: tuple[ScanJiraResult, ...] = ()
+    stage_timings: tuple[ScanStageTiming, ...] = ()
 
     @classmethod
-    def start(cls, run_id: str, lookback_days: int) -> ScanRun:
+    def start(
+        cls, run_id: str, lookback_days: int, *, started_at: datetime | None = None
+    ) -> ScanRun:
         """Create a new running receipt before Agent work begins."""
 
+        started_at = started_at or datetime.now(UTC)
         return cls(
             run_id=run_id,
             state=ScanState.RUNNING,
             phase="review",
-            started_at=datetime.now(UTC),
+            started_at=started_at,
+            stage_timings=(ScanStageTiming(stage="review", started_at=started_at),),
             finished_at=None,
             lookback_days=lookback_days,
             repositories_scanned=0,
             repositories_failed=0,
         )
+
+    def _closed_timings(self, at: datetime) -> tuple[ScanStageTiming, ...]:
+        if not self.stage_timings or self.stage_timings[-1].finished_at is not None:
+            return self.stage_timings
+        closed = self.stage_timings[-1].model_copy(update={"finished_at": at})
+        return (*self.stage_timings[:-1], closed)
+
+    def start_stage(self, stage: Literal["report", "publish", "feishu"], at: datetime) -> ScanRun:
+        timing = ScanStageTiming(stage=stage, started_at=at)
+        timed = replace(self, stage_timings=(*self._closed_timings(at), timing))
+        # Notification can follow a failed scan. Preserve its outcome and failure phase.
+        if stage == "feishu":
+            return timed
+        return replace(timed, state=ScanState.RUNNING, phase=stage, finished_at=None)
+
+    def finish(self, state: ScanState, at: datetime) -> ScanRun:
+        return replace(self, state=state, finished_at=at, stage_timings=self._closed_timings(at))
+
+    @property
+    def notifying(self) -> bool:
+        last = self.stage_timings[-1] if self.stage_timings else None
+        return last is not None and last.stage == "feishu" and last.finished_at is None
 
     @property
     def retryable_findings(self) -> tuple[ScanFinding, ...]:
@@ -385,6 +441,7 @@ class ScanRun:
             "issue_reviews": [review.as_payload() for review in self.issue_reviews],
             "issue_matches": [match.as_payload() for match in self.issue_matches],
             "jira_results": [result.model_dump() for result in self.jira_results],
+            "stage_timings": [entry.model_dump(mode="json") for entry in self.stage_timings],
         }
 
     @classmethod
@@ -441,6 +498,7 @@ class ScanRun:
             jira_results=tuple(
                 TypeAdapter(list[ScanJiraResult]).validate_python(values.get("jira_results", []))
             ),
+            stage_timings=_read_stage_timings(values.get("stage_timings", [])),
         )
 
 

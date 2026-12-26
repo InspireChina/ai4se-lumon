@@ -86,12 +86,14 @@ export interface AutoTestWorkflow {
 
 export type CasePlatform = TestPlatform | "backend";
 
+export interface StageTiming<Stage extends string = string> {
+  stage: Stage;
+  started_at: string;
+  finished_at: string | null;
+}
+
 export interface AutoTestRun {
-  stage_timings?: {
-    stage: "preflight" | "claiming" | "preparing" | "testing";
-    started_at: string;
-    finished_at: string | null;
-  }[];
+  stage_timings?: StageTiming<"preflight" | "claiming" | "preparing" | "testing">[];
   run_id: string;
   issue_key: string;
   issue_title: string;
@@ -518,6 +520,7 @@ export interface ScanFinding {
 }
 
 export interface ScanRun {
+  stage_timings?: StageTiming<"review" | "report" | "publish" | "feishu">[];
   run_id: string;
   state: string;
   phase: string;

@@ -2027,6 +2027,13 @@ def test_scan_history_reconciles_abandoned_runs_without_inventing_elapsed_time(
     assert receipt["state"] == "failed"
     assert receipt["phase"] == "review"
     assert receipt["findings"] == []
+    assert receipt["stage_timings"] == [
+        {
+            "stage": "review",
+            "started_at": run.started_at.isoformat().replace("+00:00", "Z"),
+            "finished_at": None,
+        }
+    ]
     assert receipt["finished_at"] is None
     assert receipt["duration_seconds"] is None
     assert "interrupted" in receipt["failures"][0]

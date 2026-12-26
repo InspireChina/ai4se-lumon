@@ -87,7 +87,7 @@ class ScanService:
         """Return history, reconciling abandoned runs only when the lock is free."""
 
         runs = self.run_store.list(workspace)
-        if not any(run.state == ScanState.RUNNING for run in runs):
+        if not any(run.state == ScanState.RUNNING or run.notifying for run in runs):
             return runs
         registration = self.registry.find_by_path(workspace)
         if registration is None:
@@ -138,7 +138,7 @@ class ScanService:
 
     def _begin(self, workspace: Path, settings: WorkspaceSettings, run_id: str) -> ScanRun:
         self._recover_interrupted_runs(workspace)
-        run = ScanRun.start(run_id, settings.auto_scan.lookback_days)
+        run = ScanRun.start(run_id, settings.auto_scan.lookback_days, started_at=_now())
         self.run_store.initialize_control(workspace, run.run_id)
         self.run_store.save(workspace, run)
         return run
@@ -176,7 +176,7 @@ class ScanService:
                 result = self._run_locked(workspace, workspace_id, settings, run, config)
             except _ScanStopped:
                 current = self.run_store.load(workspace, run.run_id)
-                stopped = replace(current, state=ScanState.STOPPED, finished_at=_now())
+                stopped = current.finish(ScanState.STOPPED, _now())
                 self.run_store.save(workspace, stopped)
                 return stopped
             except (KeyboardInterrupt, asyncio.CancelledError):
@@ -205,6 +205,10 @@ class ScanService:
         """Mark abandoned runs without repeating publication or notifications."""
 
         for run in self.run_store.list(workspace):
+            if run.notifying:
+                # The scan finished but we have no delivery receipt or reliable end time.
+                self.run_store.save(workspace, replace(run, stage_timings=run.stage_timings[:-1]))
+                continue
             if run.state != ScanState.RUNNING:
                 continue
             interrupted = replace(
@@ -232,6 +236,8 @@ class ScanService:
         elif model is None:
             outcome = "notification: skipped: Agent configuration unavailable"
         else:
+            sending = run.start_stage("feishu", _now())
+            self.run_store.save(workspace, sending)
             try:
                 history = self.run_store.with_ignored_findings(
                     workspace, self.run_store.list(workspace)
@@ -242,6 +248,7 @@ class ScanService:
             except LumonError as exc:
                 detail = sanitize_output(str(exc).replace(webhook.url, "[REDACTED]"))[:400]
                 outcome = f"notification: failed: {detail}"
+            run = sending.finish(run.state, _now())
         notified = replace(run, hook_results=(*run.hook_results, outcome))
         self.run_store.save(workspace, notified)
         return notified
@@ -303,10 +310,7 @@ class ScanService:
     ) -> ScanRun:
         if records and not prepared.snapshots:
             failed = replace(
-                run,
-                state=ScanState.FAILED,
-                phase="review",
-                finished_at=_now(),
+                run.finish(ScanState.FAILED, _now()),
                 repositories_failed=len(records),
                 failures=prepared.failures,
             )
@@ -346,10 +350,7 @@ class ScanService:
                 result.failure_diagnostic or "The Auto Scan Agent did not complete."
             )[:500]
             failed = replace(
-                run,
-                state=ScanState.FAILED,
-                phase="review",
-                finished_at=_now(),
+                run.finish(ScanState.FAILED, _now()),
                 failures=(*prepared.failures, detail),
                 repositories_failed=len(prepared.failures),
             )
@@ -365,10 +366,7 @@ class ScanService:
             verified = _verify_scan_repositories(workspace, task, prepared, self.verify_repository)
             if not verified.snapshots:
                 failed = replace(
-                    run,
-                    state=ScanState.FAILED,
-                    phase="review",
-                    finished_at=_now(),
+                    run.finish(ScanState.FAILED, _now()),
                     repositories_failed=len(records),
                     failures=verified.failures,
                 )
@@ -381,37 +379,23 @@ class ScanService:
         }
         reviewed = _reviewed_run(run, payload, len(context.repositories), existing, branches)
         self._raise_if_stopping(workspace, run.run_id)
-        self.run_store.save(
-            workspace, replace(reviewed, state=ScanState.RUNNING, phase="report", finished_at=None)
-        )
+        reporting = reviewed.start_stage("report", _now())
+        self.run_store.save(workspace, reporting)
         report = write_report(reviewed, self.run_store.path_for(workspace, run.run_id))
         failures = list(reviewed.failures)
         if report.error:
             failures.append(f"PDF report: {report.error}")
-        self.run_store.save(
-            workspace,
-            replace(
-                reviewed,
-                state=ScanState.RUNNING,
-                phase="report",
-                finished_at=None,
-                html_path=report.html_path,
-                pdf_path=report.pdf_path,
-                failures=tuple(failures),
-            ),
-        )
-        self._raise_if_stopping(workspace, run.run_id)
-        completed = replace(
-            reviewed,
+        progress = replace(
+            reporting,
             html_path=report.html_path,
             pdf_path=report.pdf_path,
             failures=tuple(failures),
-            state=_state_from_payload(reviewed.state.value, reviewed.findings, tuple(failures)),
-            finished_at=_now(),
         )
+        self.run_store.save(workspace, progress)
+        self._raise_if_stopping(workspace, run.run_id)
         if (
-            completed.findings
-            and completed.state
+            progress.findings
+            and reviewed.state
             in {
                 ScanState.COMPLETED_WITH_FINDINGS,
                 ScanState.COMPLETED_WITH_FAILURES,
@@ -421,20 +405,13 @@ class ScanService:
             publication_settings = self.settings_store.load(settings.workspace_id)
             if publication_settings.auto_scan.create_jira_bugs:
                 snapshots = {record.name: item for record, item in verified.snapshots}
-                completed = self._publish_jira(
-                    workspace, completed, publication_settings, snapshots
-                )
+                progress = self._publish_jira(workspace, progress, publication_settings, snapshots)
 
         final_state = _state_from_payload(
-            completed.state.value, completed.findings, completed.failures
-        )
-        final = replace(
-            completed,
-            state=final_state,
-            finished_at=_now(),
-            phase="completed",
+            reviewed.state.value, progress.findings, progress.failures
         )
         self._raise_if_stopping(workspace, run.run_id)
+        final = replace(progress.finish(final_state, _now()), phase="completed")
         self.run_store.save(workspace, final)
         return final
 
@@ -511,15 +488,14 @@ class ScanService:
         *,
         retry: tuple[ScanFinding, ...] | None = None,
     ) -> ScanRun:
+        # A manual retry must not extend the original scan's stage durations.
+        if retry is None:
+            run = run.start_stage("publish", _now())
+            self.run_store.save(workspace, run)
         if settings.jira is None:
             return replace(
                 run, failures=(*run.failures, "Jira Bugs: Configure a Jira site and project.")
             )
-        # Keep the original review visible if a manual retry is interrupted.
-        publishing = run
-        if retry is None:
-            publishing = replace(run, state=ScanState.RUNNING, phase="publish", finished_at=None)
-            self.run_store.save(workspace, publishing)
         results = {(item.repository, item.finding_id): item for item in run.jira_results}
 
         def check_stop() -> None:
@@ -534,7 +510,7 @@ class ScanService:
                     update={"jira_key": previous.jira_key, "jira_url": previous.jira_url}
                 )
             results[key] = result
-            checkpoint = _publication_result(publishing, tuple(results.values()))
+            checkpoint = _publication_result(run, tuple(results.values()))
             self.run_store.save(workspace, checkpoint)
 
         asyncio.run(
@@ -549,10 +525,7 @@ class ScanService:
 
     def _save_failed(self, workspace: Path, run: ScanRun, detail: str) -> None:
         failed = replace(
-            run,
-            state=ScanState.FAILED,
-            phase=run.phase,
-            finished_at=_now(),
+            run.finish(ScanState.FAILED, _now()),
             failures=(*run.failures, sanitize_output(detail)[:500]),
         )
         self.run_store.save(workspace, failed)
@@ -777,7 +750,6 @@ def _reviewed_run(
         run,
         state=state,
         phase="review",
-        finished_at=_now(),
         repositories_scanned=scanned,
         repositories_failed=failed,
         findings=findings,

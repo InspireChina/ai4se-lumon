@@ -11,6 +11,9 @@ export const changelog: Series[] = [
   {
     version: "2.9", firstReleased: "2026-12-17",
     highlights: [
+      { en: "See elapsed time for each Auto Scan stage during and after a scan",
+        "zh-CN": "在 Auto Scan 运行中和结束后查看各阶段的实际耗时",
+        "zh-TW": "在 Auto Scan 執行中和結束後查看各階段的實際耗時" },
       { en: "See the new Lumon logo and Inter typeface throughout the Dashboard",
         "zh-CN": "Dashboard 采用新版 Lumon 标志和 Inter 字体",
         "zh-TW": "Dashboard 採用新版 Lumon 標誌與 Inter 字體" },
