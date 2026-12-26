@@ -1,14 +1,8 @@
-/* Keep the existing UI weights for system fallbacks, with only two local MiSans faces. */
 @font-face {
-  font-family: "Lumon MiSans";
-  src: local("MiSans-Light"), local("MiSans Light");
-  font-weight: 300 400;
-}
-
-@font-face {
-  font-family: "Lumon MiSans";
-  src: local("MiSans-Medium"), local("MiSans Medium");
-  font-weight: 500 900;
+  font-family: "Inter";
+  src: url("/fonts/InterVariable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
 }
 
 :root {
@@ -32,15 +26,18 @@
   --panel: #fff;
   --shadow: 0 2px 6px #19254804, 0 1px 2px #19254805;
   accent-color: var(--accent);
-  --lumon-font-ui: "Lumon MiSans", -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display",
-    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC",
-    "Segoe UI", sans-serif;
+  --lumon-font-cjk: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC";
+  --lumon-font-ui: "Inter", var(--lumon-font-cjk), -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   font-family: var(--lumon-font-ui);
   font-weight: 400;
   color: var(--ink);
   background: var(--cream);
   font-synthesis: none;
   text-rendering: optimizeLegibility;
+}
+
+:root:lang(zh-TW) {
+  --lumon-font-cjk: "PingFang TC", "Microsoft JhengHei", "Noto Sans CJK TC";
 }
 
 /* The logo orange needs darker text on both solid and tinted surfaces. */
@@ -211,6 +208,13 @@ code {
 }
 
 .nav-group-label:first-child { margin-top: 0; }
+
+.nav-group-label:lang(en) {
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.035em;
+}
 
 .side-nav button {
   position: relative;
