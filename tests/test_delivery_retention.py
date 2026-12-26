@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -14,6 +16,7 @@ import pytest
 from lumon.delivery.discovery import Discovery
 from lumon.delivery.execution import run_poll
 from lumon.delivery.model import DeliveryPoll, DeliveryPollState, DeliveryRun, DeliveryState
+from lumon.delivery.scheduler import delivery_lock
 from lumon.delivery.store import DeliveryRunStore
 from lumon.errors import PreflightError
 from lumon.tools.jira_delivery import JiraDeliveryTrigger
@@ -170,6 +173,46 @@ def test_idle_polls_age_out_without_losing_dashboard_activity(
     assert foreign in polls and len(polls) == 51
     assert all(store.activity(tmp_path, poll.run_id) for poll in polls[:3])
     assert len([path for path in (tmp_path / "lumon/runs").iterdir() if path.is_dir()]) == 51
+
+
+def test_scheduler_after_restart_recovers_orphan_even_with_old_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = uuid4()
+    state = tmp_path / "state"
+    store = DeliveryRunStore(state)
+    run = DeliveryRun.claim("one", "TEST-1", "Test", workspace_id=owner, poll_id="lost")
+    store.save(tmp_path, run)
+    store.save_poll(tmp_path, DeliveryPoll("lost", owner, DeliveryPollState.FAILED, NOW))
+    # Keep a matching generation marker, as on an upgrade from the old poll-only index.
+    with closing(sqlite3.connect(store.index(tmp_path).path)) as db:
+        db.executescript("""
+            DROP INDEX running_claims;
+            ALTER TABLE claims DROP COLUMN state;
+            PRAGMA user_version=1;
+        """)
+
+    async def empty(self: JiraDeliveryTrigger, *args: str, site: str) -> bytes:
+        assert store.load(tmp_path, run.run_id).recovery == "interrupted"
+        return b'{"data":{"issues":[]}}'
+
+    async def tick() -> None:
+        async with delivery_lock(state, owner):
+            result = await run_poll(tmp_path, owner, SETTINGS, state_root=state)
+        assert result.final_text == "AUTO_DELIVERY_IDLE"
+
+    monkeypatch.setattr(JiraDeliveryTrigger, "_read", empty)
+    asyncio.run(tick())
+    recovered = store.load(tmp_path, run.run_id)
+    assert recovered.state == DeliveryState.FAILED and recovered.attempt == 1
+    assert recovered.finished_at is None
+
+    def no_scan(self: DeliveryRunStore, workspace: Path) -> None:
+        pytest.fail("A warm recovery check must not scan history.")
+
+    monkeypatch.setattr(DeliveryRunStore, "history", no_scan)
+    asyncio.run(tick())
+    assert store.load(tmp_path, run.run_id) == recovered
 
 
 def test_index_rebuild_after_different_state_root_writes(tmp_path: Path) -> None:

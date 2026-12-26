@@ -18,6 +18,11 @@ Lumon 已为本轮轮询选中一张 Jira 卡片（“Story”泛指查询允许
 4. **状态流转**：若目标状态为 `null`，全程不改 Jira 状态；禁止新建 Bug。有映射时：认领后移至 `start` 并回读验证（续跑先核对已有进展，不得把已完成卡片拉回）；全部必检与发布/本地交付成功后移至 `done` 并核对状态与 Sprint（不改 Sprint 或 Flag）；受阻时在发阻塞评论前尝试移至 `blocked`。
    - 仅使用实时查询返回的合法 transition ID，不猜必填字段，不把卡片退回触发状态重跑；每次流转后回读验证，失败时保留原始阻塞原因。
 
+进入开发、验证或交付阶段时，先用下方命令记录进展，返工后再次进入同一阶段也要记录。Lumon 根据阶段切换时间计算耗时。
+```text
+lumon delivery progress --run-id <story-run-id> --phase implementation|verification|handoff --detail "<简短安全摘要>"
+```
+
 ## 2. 准备代码与实现
 
 1. 仅使用已为 Auto Delivery 登记的仓库（涉及未登记仓库则记录阻塞），不要求无关仓库同步。读写前逐一准备：
@@ -28,11 +33,6 @@ Lumon 已为本轮轮询选中一张 Jira 卡片（“Story”泛指查询允许
 3. **过期 worktree 恢复**：若 `contains_remote` 为 `false`，保留已有修改并在当前 worktree 整合远端版本（可快进时 `merge --ff-only`，有明确意图时解决冲突并保留已推送历史，不确定则保留改动并记录阻塞）。代码更新后重跑受影响检查与视觉取证。
 
 ## 3. 验证与取证
-
-每个阶段用下方命令记录进展：
-```text
-lumon delivery progress --run-id <story-run-id> --phase implementation|verification|handoff --detail "<简短安全摘要>"
-```
 
 - **代码检查**：按仓库指南执行静态检查、构建与测试；区分静态检查与运行时测试，未执行的项不得记为通过。
 - **共享测试平台（JSON）**：`$platforms`

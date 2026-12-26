@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
+from lumon.agents.agent.model import ReplyStatus
 from lumon.agents.agent.session_store import resolve_database_path
 from lumon.errors import AgentRuntimeError
 from lumon.tools.safety import safe_trace_url, sanitize_output
@@ -33,6 +34,7 @@ class ChatInteraction:
     chat_name: str | None = None
     sender_name: str | None = None
     trace_url: str | None = None
+    reply_status: ReplyStatus | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,13 +48,12 @@ class ChatInteractionDetail:
     run_id: str
     input_text: str
     output_text: str
+    reply_status: ReplyStatus | None = None
 
 
 # Join by event, never by the session's latest Workspace or latest reply: a
 # session can move Workspaces and contain multiple users, turns, and retries.
 _INTERACTIONS = """
-    SELECT r.run_id, r.started_at, r.ended_at, r.status, r.final_text,
-           e.chat_id, e.chat_type, e.sender_id, e.text AS input_text
     FROM runs r JOIN events e
       ON e.event_id = r.event_id AND e.conversation_key = r.conversation_key
     WHERE r.workspace_id = :workspace_id AND e.workspace_id = :workspace_id
@@ -96,11 +97,9 @@ class AgentChatHistory:
         with self._connect() as connection:
             if connection is None:
                 return ChatInteractionPage((), 0)
-            total = connection.execute(
-                f"SELECT COUNT(*) FROM ({_INTERACTIONS})", parameters
-            ).fetchone()[0]
+            total = connection.execute("SELECT COUNT(*) " + _INTERACTIONS, parameters).fetchone()[0]
             rows = connection.execute(
-                _list_query(connection)
+                _interaction_query(connection, preview=True)
                 + " ORDER BY r.started_at DESC, r.run_id DESC LIMIT :limit OFFSET :offset",
                 parameters,
             ).fetchall()
@@ -119,7 +118,8 @@ class AgentChatHistory:
             if connection is None:
                 return None
             row = connection.execute(
-                _INTERACTIONS + " AND r.run_id = :run_id", parameters
+                _interaction_query(connection, preview=False) + " AND r.run_id = :run_id",
+                parameters,
             ).fetchone()
         if row is None:
             return None
@@ -127,6 +127,7 @@ class AgentChatHistory:
             run_id=str(row["run_id"]),
             input_text=sanitize_output(row["input_text"] or "").strip(),
             output_text=sanitize_output(row["final_text"] or "").strip(),
+            reply_status=row["reply_status"],
         )
 
     @contextmanager
@@ -163,25 +164,31 @@ def _interaction(row: sqlite3.Row) -> ChatInteraction:
         input_preview=_preview(row["input_text"]),
         output_preview=_preview(row["final_text"], preserve_lines=True),
         status=str(row["status"]),
+        reply_status=row["reply_status"],
         duration_seconds=_duration(str(row["status"]), row["started_at"], row["ended_at"]),
         trace_url=safe_trace_url(row["trace_url"]),
     )
 
 
-def _list_query(connection: sqlite3.Connection) -> str:
+def _interaction_query(connection: sqlite3.Connection, *, preview: bool) -> str:
     # The read-only Dashboard must also work before the Agent migrates an older database.
     run_columns = {row["name"] for row in connection.execute("PRAGMA table_info(runs)")}
     event_columns = {row["name"] for row in connection.execute("PRAGMA table_info(events)")}
     trace_column = "r.trace_url" if "trace_url" in run_columns else "NULL"
-    query = _INTERACTIONS.replace(
-        "SELECT r.run_id,", f"SELECT {trace_column} AS trace_url, r.run_id,"
-    )
+    reply_column = "r.reply_status" if "reply_status" in run_columns else "NULL"
+    output_column = "r.final_text"
+    if "reply_notice" in run_columns:
+        output_column = "COALESCE(r.reply_notice, r.final_text)"
     # A long Feishu quote can fill the entire preview. Keep the context in the detail view.
-    if "request_text" in event_columns:
-        query = query.replace(
-            "e.text AS input_text", "COALESCE(NULLIF(e.request_text, ''), e.text) AS input_text"
-        )
-    return query
+    input_column = "e.text"
+    if preview and "request_text" in event_columns:
+        input_column = "COALESCE(NULLIF(e.request_text, ''), e.text)"
+    return f"""
+        SELECT r.run_id, r.started_at, r.ended_at, r.status, {output_column} AS final_text,
+               {trace_column} AS trace_url, {reply_column} AS reply_status,
+               e.chat_id, e.chat_type, e.sender_id, {input_column} AS input_text
+        {_INTERACTIONS}
+    """
 
 
 def _preview(text: str | None, *, preserve_lines: bool = False) -> str:

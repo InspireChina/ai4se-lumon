@@ -8,7 +8,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
-from lumon.auto_test.config import Platform, ProfileName
+from lumon.auto_test.config import JiraStatusName, Platform, ProfileName
 
 ISSUE_PATTERN = r"^[A-Z][A-Z0-9_]*-[1-9][0-9]*$"
 AC_ID_PATTERN = r"^AC-?[1-9][0-9]*$"
@@ -66,6 +66,14 @@ class JiraInquiry(Record):
     replies: tuple[JiraReply, ...] = ()
     reviewed_digest: str = ""
     reminder_sent: bool = False  # Older receipts may include a follow-up reminder.
+
+
+class RetestClaim(Record):
+    """Link a question to its intended run, including across an uncertain Jira write."""
+
+    run_id: UUID
+    digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    qa_status: JiraStatusName
 
 
 class JiraAnswer(Record):
@@ -227,6 +235,7 @@ class TestRun(Record):
     pilot: bool = False
     clarification_run_id: UUID | None = None
     inquiry: JiraInquiry | None = None
+    retest_claim: RetestClaim | None = None
     answered_run_id: UUID | None = None
     answers: tuple[JiraAnswer, ...] = ()
     reply_round: int = Field(default=0, ge=0)

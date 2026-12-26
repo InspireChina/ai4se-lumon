@@ -16,6 +16,7 @@ from lumon.delivery.model import (
     DeliveryPollState,
     DeliveryRun,
     DeliveryState,
+    start_stage,
 )
 from lumon.delivery.store import DeliveryRunStore
 from lumon.errors import PreflightError
@@ -63,12 +64,15 @@ def prepare_resume(
     store.archive_attempt(workspace, run)
     resumed = replace(
         run,
+        workspace_id=workspace_id,
         state=DeliveryState.RUNNING,
         finished_at=None,
         attempt=run.attempt + 1,
         attempt_started_at=poll.started_at,
+        stage_timings=start_stage(run.phase, poll.started_at),
         poll_id=poll.run_id,
         reason=None,
+        recovery=None,
         detail="Resuming saved Delivery; refreshing context and checking prior evidence.",
         verification_summary=None
         if snapshot != run.worktree_snapshot
@@ -126,9 +130,14 @@ def acknowledge_stop(
         if run.poll_id != poll.run_id or run.state != DeliveryState.RUNNING:
             continue
         detail = "Stopped by user; existing work and external effects are preserved."
-        store.save(
-            workspace, replace(run, state=DeliveryState.STOPPED, finished_at=now, detail=detail)
+        stopped = replace(
+            run,
+            state=DeliveryState.STOPPED,
+            finished_at=now,
+            stage_timings=run.closed_timings(now),
+            detail=detail,
         )
+        store.save(workspace, stopped)
         store.record_activity(workspace, run.run_id, DeliveryActivity(now, run.phase, detail))
     current = store.load_poll(workspace, poll.run_id)
     claimed = [run for run in store.list(workspace) if run.poll_id == poll.run_id]

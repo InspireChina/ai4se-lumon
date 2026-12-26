@@ -5,6 +5,7 @@ import { dashboardApi, ApiError } from "../../app/api";
 import { I18nProvider, translate } from "../../shared/i18n";
 import type { DeliveryActivity, DeliveryHistory, DeliveryPoll, DeliveryRun } from "../../shared/types";
 import { DeliveryHistoryPanel } from "./DeliveryHistoryPanel";
+import { attemptStart, deliveryTimings } from "./deliveryTiming";
 
 const run: DeliveryRun = {
   run_id: "story-1", story_key: "MBPAS-1", story_title: "Admin portal version bump",
@@ -14,6 +15,84 @@ const run: DeliveryRun = {
   verification_summary: null, detail: "Checking the version constants.", reason: null,
   poll_id: "poll-1", duration_seconds: null,
 };
+
+function stageTimes(container: HTMLElement) {
+  return Array.from(container.querySelectorAll(".delivery-stages li"),
+    stage => stage.querySelector(".delivery-stage-duration")?.textContent);
+}
+
+it("uses only the linked poll for legacy discovery and leaves unobserved boundaries unknown", () => {
+  const poll: DeliveryPoll = { run_id: "poll-1", state: "failed", phase: "discover",
+    started_at: "2026-10-07T07:59:51Z", finished_at: null, detail: "", duration_seconds: null };
+  const interrupted: DeliveryRun = { ...run, state: "failed" };
+  const start = attemptStart(interrupted, [{ ...poll, run_id: "unrelated", started_at: run.started_at }, poll]);
+  const verify = "2026-10-07T08:00:09Z";
+  const events = [
+    { at: "2026-10-07T08:00:01Z", phase: "claim", detail: "Claimed" },
+    { at: verify, phase: "verification", detail: "Verifying" },
+  ];
+  expect(deliveryTimings(interrupted, events, start)).toEqual([
+    { stage: "discover", started_at: poll.started_at, finished_at: run.started_at },
+    { stage: "claim", started_at: run.started_at, finished_at: verify },
+    { stage: "verification", started_at: verify, finished_at: null },
+  ]);
+  expect(deliveryTimings({ ...interrupted, attempt: 2 }, events, run.started_at)).toEqual([]);
+});
+
+it("sums each recorded visit and freezes completed stages independently of retained activity", async () => {
+  vi.useFakeTimers(); vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.setSystemTime(new Date("2026-10-07T08:01:10Z"));
+  localStorage.setItem("lumon.locale", "en");
+  const active: DeliveryRun = { ...run, phase: "publish", attempt_started_at: "2026-10-07T07:59:56Z", stage_timings: [
+    { stage: "discover", started_at: "2026-10-07T07:59:56Z", finished_at: run.started_at },
+    { stage: "claim", started_at: run.started_at, finished_at: "2026-10-07T08:00:00.500Z" },
+    { stage: "implementation", started_at: "2026-10-07T08:00:00.500Z", finished_at: "2026-10-07T08:00:28.250Z" },
+    { stage: "verification", started_at: "2026-10-07T08:00:28.250Z", finished_at: "2026-10-07T08:00:40Z" },
+    { stage: "implementation", started_at: "2026-10-07T08:00:40Z", finished_at: "2026-10-07T08:00:55.750Z" },
+    { stage: "verification", started_at: "2026-10-07T08:00:55.750Z", finished_at: "2026-10-07T08:01:03Z" },
+    { stage: "handoff", started_at: "2026-10-07T08:01:03Z", finished_at: null },
+  ] };
+  const fetch = vi.spyOn(dashboardApi, "getDeliveryHistory").mockResolvedValue({ runs: [active], polls: [] });
+  vi.spyOn(dashboardApi, "getDeliveryActivity").mockResolvedValue([]);
+  const container = document.createElement("div"); const root = createRoot(container);
+  try {
+    await act(async () => root.render(<I18nProvider><DeliveryHistoryPanel workspaceId="workspace-1" onError={vi.fn()} /></I18nProvider>));
+    expect(stageTimes(container)).toEqual(["4s", "<1s", "43s", "19s", "7s"]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(stageTimes(container)).toEqual(["4s", "<1s", "43s", "19s", "8s"]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  } finally {
+    await act(async () => root.unmount());
+    vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); localStorage.clear();
+  }
+});
+
+it("recovers only the resumed attempt from legacy phase changes without counting command events", async () => {
+  vi.useFakeTimers(); vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  localStorage.setItem("lumon.locale", "zh-TW");
+  const resumed = "2026-10-10T09:05:42.447585Z";
+  const finished = "2026-10-10T09:18:02.054716Z";
+  const story: DeliveryRun = { ...run, state: "completed", phase: "publish", attempt: 6,
+    attempt_started_at: resumed, finished_at: finished, duration_seconds: 739 };
+  vi.spyOn(dashboardApi, "getDeliveryHistory").mockResolvedValue({ runs: [story], polls: [] });
+  vi.spyOn(dashboardApi, "getDeliveryActivity").mockResolvedValue([
+    { at: run.started_at, phase: "implementation", detail: "Earlier attempt" },
+    { at: resumed, phase: "verification", detail: "Resume" },
+    { at: "2026-10-10T09:07:02Z", phase: "verification", detail: "Still checking" },
+    { at: "2026-10-10T09:08:00Z", phase: "implementation", detail: "Command", command: "git status" },
+    { at: "2026-10-10T09:17:39.536229Z", phase: "handoff", detail: "Handing off" },
+    { at: "2026-10-10T09:18:02.055776Z", phase: "publish", detail: "Done" },
+  ]);
+  const container = document.createElement("div"); const root = createRoot(container);
+  try {
+    await act(async () => root.render(<I18nProvider><DeliveryHistoryPanel workspaceId="workspace-1" onError={vi.fn()} /></I18nProvider>));
+    expect(stageTimes(container)).toEqual(["—", "—", "—", "11m 57s", "22s"]);
+    expect(container.querySelector(".delivery-facts")?.textContent).toContain("12m19s");
+  } finally {
+    await act(async () => root.unmount());
+    vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); localStorage.clear();
+  }
+});
 
 it("shows Stories and their activity while scheduler checks load, then refreshes only the full history", async () => {
   vi.useFakeTimers();
@@ -86,6 +165,37 @@ it("continues a blocked delivery once, then requests a real stop and waits for a
   }
 });
 
+it("keeps an unconfirmed Story read-only without blocking Continue on an interrupted Story", async () => {
+  vi.useFakeTimers(); vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  localStorage.setItem("lumon.locale", "en");
+  const unknown: DeliveryRun = { ...run, recovery: "unconfirmed", stopping: null };
+  const interrupted: DeliveryRun = {
+    ...run, run_id: "recovered", story_key: "MBPAS-2", poll_id: "poll-2",
+    state: "failed", recovery: "interrupted", attempt: 3,
+  };
+  vi.spyOn(dashboardApi, "getDeliveryHistory").mockResolvedValue({ runs: [unknown, interrupted], polls: [] });
+  vi.spyOn(dashboardApi, "getDeliveryActivity").mockResolvedValue([]);
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  const control = vi.spyOn(dashboardApi, "controlDelivery").mockResolvedValue({ accepted: true });
+  const container = document.createElement("div"); const root = createRoot(container);
+  try {
+    await act(async () => root.render(<I18nProvider><DeliveryHistoryPanel workspaceId="workspace-1" onError={vi.fn()} /></I18nProvider>));
+    expect(container.querySelector(".delivery-facts")?.textContent).toContain("Cannot verify parent run");
+    expect(container.querySelector(".delivery-stages .spin")).toBeNull();
+    const [first, second] = container.querySelectorAll(".delivery-history-table tbody tr");
+    expect(first.textContent).not.toMatch(/Continue|Stop/);
+    expect(first.querySelector<HTMLButtonElement>(".delivery-history-delete")?.disabled).toBe(true);
+    expect(second.textContent).toContain("Interrupted");
+    const button = second.querySelector<HTMLButtonElement>(".panel-actions button")!;
+    expect(button.textContent).toBe("Continue");
+    await act(async () => button.click());
+    expect(control).toHaveBeenCalledExactlyOnceWith("workspace-1", "recovered", "resume", 3);
+  } finally {
+    await act(async () => root.unmount());
+    vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); localStorage.clear();
+  }
+});
+
 it("does not offer stop for a legacy execution or resume for a completed delivery", async () => {
   vi.useFakeTimers(); vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   localStorage.setItem("lumon.locale", "en");
@@ -106,6 +216,7 @@ it("does not offer stop for a legacy execution or resume for a completed deliver
 
 it("follows a verification/development loop live without restarting the run", async () => {
   vi.useFakeTimers(); vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.setSystemTime(new Date("2026-10-07T08:03:00Z"));
   localStorage.setItem("lumon.locale", "en");
   const returned: DeliveryActivity = { at: "2026-10-07T08:02:00Z", phase: "implementation", detail: "Fixing the verification finding." };
   const activity: DeliveryActivity[] = [{ ...returned, at: run.started_at, phase: "verification" }, returned];
@@ -114,13 +225,15 @@ it("follows a verification/development loop live without restarting the run", as
   const container = document.createElement("div"); const root = createRoot(container);
   try {
     await act(async () => root.render(<I18nProvider><DeliveryHistoryPanel workspaceId="workspace-1" onError={vi.fn()} /></I18nProvider>));
-    expect(container.querySelector(".delivery-stages .is-returned")?.textContent).toBe("Verify");
-    expect(container.querySelector(".delivery-stages [aria-current=step]")?.textContent).toBe("Develop");
+    expect(container.querySelector(".delivery-stages .is-returned")?.textContent).toContain("Verify");
+    expect(container.querySelector(".delivery-stages [aria-current=step]")?.textContent).toContain("Develop");
+    expect(stageTimes(container)).toEqual(["Not recorded", "Not recorded", "1m 00s", "2m 00s", undefined]);
     expect(container.querySelector(".delivery-rework")?.textContent).toContain("Recorded rework cycles: 1");
     history.mockResolvedValue({ runs: [run], polls: [] });
     activity.push({ ...returned, at: "2026-10-07T08:03:00Z", phase: "verification" });
     await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
     expect(container.querySelector(".delivery-stages .is-returned")).toBeNull();
+    expect(stageTimes(container)).toEqual(["Not recorded", "Not recorded", "1m 00s", "2m 03s", undefined]);
     expect(container.querySelector(".delivery-rework [role=status]")?.textContent).toBe("Verifying again · round 2");
     await act(async () => container.querySelector<HTMLButtonElement>(".delivery-history-table .delivery-inspect")!.click());
     expect(container.querySelector(".delivery-inspection .delivery-rework")?.textContent).toContain("Recorded rework cycles: 1");
@@ -157,6 +270,8 @@ it.each(["en", "zh-CN", "zh-TW"] as const)("refreshes live progress and inspects
     expect(container.querySelectorAll(".delivery-stages .is-running")).toHaveLength(1);
     expect(container.querySelector(".delivery-stages .is-running .spin")).not.toBeNull();
     expect(container.querySelectorAll(".delivery-stages .delivery-stage-dot")).toHaveLength(1);
+    const missing = translate(locale, "autoScan.stage.notRecorded");
+    expect(stageTimes(container)).toEqual([missing, missing, missing, "1m 02s", undefined]);
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
     expect(container.querySelector(".delivery-facts")?.textContent).toContain("1m3s");
     expect(fetch.mock.calls).toEqual([["workspace-1", "runs"], ["workspace-1"]]);
@@ -346,7 +461,8 @@ it.each(["failed", "blocked", "stopped", "completed"] as const)("does not animat
   vi.useFakeTimers(); vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   localStorage.setItem("lumon.locale", "en");
   const fetch = vi.spyOn(dashboardApi, "getDeliveryHistory").mockResolvedValue({
-    runs: [{ ...run, state, duration_seconds: 12 }],
+    runs: [{ ...run, state, duration_seconds: 12, finished_at: "2026-10-07T08:00:12Z",
+      stage_timings: [{ stage: "verification", started_at: run.started_at, finished_at: "2026-10-07T08:00:12Z" }] }],
     polls: [{ run_id: "poll-1", state: "running", phase: "discover", started_at: run.started_at, finished_at: null, detail: "Finishing poll", duration_seconds: null }],
   });
   vi.spyOn(dashboardApi, "getDeliveryActivity").mockResolvedValue([]);
@@ -361,6 +477,7 @@ it.each(["failed", "blocked", "stopped", "completed"] as const)("does not animat
     }
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
     expect(container.querySelector(".delivery-facts")?.textContent).toContain("0m12s");
+    expect(stageTimes(container)[3]).toBe("12s");
     expect(fetch.mock.calls).toEqual([["workspace-1", "runs"], ["workspace-1"]]);
   } finally {
     await act(async () => root.unmount());

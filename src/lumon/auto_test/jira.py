@@ -6,7 +6,7 @@ import asyncio
 import json
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
@@ -194,6 +194,7 @@ class TestJira:
         *,
         allow_in_qa: bool = False,
         expected_status: str | None = None,
+        before_transition: Callable[[], None] | None = None,
     ) -> None:
         current = await self.issue_status(key)
         if expected_status is not None and current != expected_status:
@@ -202,7 +203,7 @@ class TestJira:
             if allow_in_qa:
                 return
             raise JiraError(f"The Jira issue is already {qa_status}.", rejected=True)
-        await self._transition_to(key, current, qa_status)
+        await self._transition_to(key, current, qa_status, before_transition=before_transition)
 
     async def finish_testing(self, key: str, *, qa_status: str, target: str) -> None:
         current = await self.issue_status(key)
@@ -212,7 +213,14 @@ class TestJira:
             raise JiraError(f"The Jira issue is no longer in {qa_status}.", rejected=True)
         await self._transition_to(key, current, target)
 
-    async def _transition_to(self, key: str, current: str, target: str) -> None:
+    async def _transition_to(
+        self,
+        key: str,
+        current: str,
+        target: str,
+        *,
+        before_transition: Callable[[], None] | None = None,
+    ) -> None:
         response = await self._call("transition", "--id", key)
         transitions = _records(_object(response.get("data")).get("transitions"))
         matches = [item for item in transitions if jira_status_matches(item.get("toName"), target)]
@@ -227,8 +235,15 @@ class TestJira:
             )
         if await self.issue_status(key) != current:
             raise JiraError("The Jira issue status changed before the transition.", rejected=True)
+        if before_transition is not None:
+            before_transition()
         await self._call("transition", "--id", key, "--transition-id", transition_id)
-        if not jira_status_matches(await self.issue_status(key), target):
+        try:
+            actual = await self.issue_status(key)
+        except JiraError as exc:
+            # A rejected read after the write is not a rejected transition.
+            raise JiraError(f"The Jira transition to {target} could not be verified.") from exc
+        if not jira_status_matches(actual, target):
             raise JiraError(f"The Jira transition to {target} could not be verified.")
 
     async def attachments(self, key: str) -> list[dict[str, object]]:

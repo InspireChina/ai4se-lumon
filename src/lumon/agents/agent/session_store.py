@@ -21,6 +21,7 @@ from lumon.agents.agent.model import (
     InboundImage,
     InboundMessage,
     Message,
+    ReplyStatus,
     unique_attachments,
 )
 from lumon.agents.agent.prompt import render_feishu_source
@@ -395,6 +396,18 @@ class AgentSessionStore:
                 (message_id,),
             ).fetchone()
             if row is None:
+                # A recalled request must also invalidate a saved, undelivered reply.
+                connection.execute(
+                    """UPDATE messages SET recalled = 1
+                       WHERE message_id = ? AND direction = 'inbound'
+                         AND EXISTS (
+                             SELECT 1 FROM events e JOIN runs r ON r.event_id = e.event_id
+                             WHERE e.message_id = messages.message_id
+                               AND e.conversation_key = messages.conversation_key
+                               AND r.reply_status IN ('failed', 'unknown')
+                         )""",
+                    (message_id,),
+                )
                 return None
             event_id = str(row["event_id"])
             if str(row["status"]) in {"queued", "deferred", "merged", "processing"}:
@@ -549,7 +562,7 @@ class AgentSessionStore:
                 ),
             )
 
-    def record_result(self, result: AgentRunResult) -> None:
+    def record_result(self, result: AgentRunResult, *, reply_text: str | None = None) -> None:
         """Persist a terminal run result and close the associated event."""
 
         final_text = sanitize_output(result.final_text) if result.final_text else None
@@ -622,6 +635,69 @@ class AgentSessionStore:
                 "UPDATE events SET status = ? WHERE event_id = ?",
                 (result.status, result.event_id),
             )
+            if reply_text is not None:
+                # Close execution before contacting Feishu. A crash during delivery must
+                # neither replay the Agent nor make an uncertain reply eligible to resend.
+                notice = sanitize_output(reply_text) if result.status != "succeeded" else None
+                connection.execute(
+                    "UPDATE runs SET reply_status = 'unknown', reply_notice = ? WHERE run_id = ?",
+                    (notice, result.run_id),
+                )
+
+    def record_reply(self, run_id: str, status: ReplyStatus) -> None:
+        """Only acknowledged answers belong in the Agent's conversation context."""
+        with self._lock, self._connect() as connection:
+            updated = connection.execute(
+                "UPDATE runs SET reply_status = ? WHERE run_id = ? AND reply_status = 'unknown'",
+                (status, run_id),
+            )
+            if updated.rowcount != 1 or status != "sent":
+                return
+            connection.execute(
+                """INSERT INTO messages (
+                       conversation_key, session_id, direction, workspace_id, text, created_at
+                   )
+                   SELECT conversation_key, session_id, 'outbound', workspace_id, final_text, ?
+                   FROM runs WHERE run_id = ? AND status = 'succeeded'
+                     AND final_text IS NOT NULL""",
+                (_timestamp(self._now()), run_id),
+            )
+
+    def claim_failed_reply(
+        self, workspace_id: UUID, run_id: str, app_id: str
+    ) -> tuple[InboundMessage, str] | None:
+        """Claim a single manual send using the original route and the original grants."""
+        with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                SELECT e.event_id, e.message_id, e.chat_id, e.chat_type, e.thread_id, e.root_id,
+                       e.sender_id, e.sender_type, e.sender_union_id,
+                       e.access_key, e.mentioned_agent,
+                       '' AS text, NULL AS request_text, NULL AS attachments,
+                       COALESCE(r.reply_notice, r.final_text) AS reply_text
+                FROM runs r JOIN events e ON e.event_id = r.event_id
+                WHERE r.run_id = ? AND r.workspace_id = ? AND e.workspace_id = r.workspace_id
+                  AND e.conversation_key = r.conversation_key AND e.session_id = r.session_id
+                  AND r.reply_status = 'failed' AND e.status = r.status
+                  AND r.status IN ('succeeded', 'failed', 'timed_out')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM messages m WHERE m.message_id = e.message_id
+                        AND m.conversation_key = e.conversation_key AND m.direction = 'inbound'
+                        AND m.recalled = 1
+                  )
+                """,
+                (run_id, str(workspace_id)),
+            ).fetchone()
+            if row is None or not row["reply_text"]:
+                return None
+            message = _inbound_from_row(row)
+            if not self.access.permits(app_id, message):
+                return None
+            connection.execute(
+                "UPDATE runs SET reply_status = 'unknown' WHERE run_id = ?", (run_id,)
+            )
+            return message, str(row["reply_text"])
 
     def mark_run_interrupted(self, run_id: str, ended_at: str) -> None:
         """Close an in-flight run after service cancellation without closing its event."""
@@ -829,6 +905,8 @@ class AgentSessionStore:
                 _ensure_column(connection, "runs", "failure_diagnostic", "TEXT")
                 _ensure_column(connection, "runs", "flow_id", "TEXT")
                 _ensure_column(connection, "runs", "trace_url", "TEXT")
+                _ensure_column(connection, "runs", "reply_status", "TEXT")
+                _ensure_column(connection, "runs", "reply_notice", "TEXT")
                 connection.executescript(
                     """
                     CREATE INDEX IF NOT EXISTS sessions_activity_idx

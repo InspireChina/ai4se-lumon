@@ -17,7 +17,7 @@ from uuid import UUID, uuid4
 
 from lumon.agents.agent.access import Admission
 from lumon.agents.agent.config import AgentConfig, AgentConfigStore
-from lumon.agents.agent.feishu import AgentFeishuChannel
+from lumon.agents.agent.feishu import AgentFeishuChannel, send_reply
 from lumon.agents.agent.model import (
     AgentErrorCode,
     AgentEvent,
@@ -30,6 +30,7 @@ from lumon.agents.agent.model import (
     Message,
     ProgressPhase,
     RecalledMessage,
+    ReplyStatus,
     WorkspaceContext,
 )
 from lumon.agents.agent.prompt import feishu_source_rules_text, has_feishu_source_markers
@@ -435,7 +436,6 @@ class AgentService:
             typing_reaction_id: str | None = None
             trace_status: TelemetryStatus = "failed"
             trace_error_code: str | None = None
-            reply_failed = False
             flow_id: str | None = None
             workspace_path: Path | None = None
             result_return_code: int | None = None
@@ -713,55 +713,9 @@ class AgentService:
                 if result.status == "succeeded" and result.final_text:
                     stage = "sanitize_final_text"
                     final_text = _strip_draft_tags(sanitize_output(result.final_text))
-                if status == "succeeded" and final_text:
-                    stage = "send_final_reply"
-                    async with trace.span(
-                        "feishu.reply",
-                        metadata={"reply_type": "final"},
-                    ) as reply_span:
-                        delivered = await self._send(message, final_text)
-                        reply_metadata = _reply_metadata(delivered)
-                        reply_span.update(metadata=reply_metadata)
-                        trace.update(metadata=reply_metadata)
-                        if not delivered:
-                            reply_failed = True
-                            trace_error_code = "feishu_reply_failed"
-                    stage = "record_outbound_message"
-                    self.session_store.record_message(
-                        Message(
-                            conversation_key=message.conversation_key,
-                            direction="outbound",
-                            message_id=None,
-                            workspace_id=workspace_id,
-                            text=final_text,
-                            created_at=_timestamp(self._now()),
-                            session_id=session_id,
-                        )
-                    )
-                else:
-                    if status == "succeeded":
-                        status = "failed"
-                        error_code = error_code or AgentErrorCode.EMPTY_RESULT.value
-                    stage = "send_failure_reply"
-                    async with trace.span(
-                        "feishu.reply",
-                        metadata={"reply_type": "failure"},
-                    ) as reply_span:
-                        delivered = await self._send(
-                            message,
-                            _failure_message(
-                                error_code,
-                                status=status,
-                                agent_name=runner.display_name,
-                            ),
-                        )
-                        reply_metadata = _reply_metadata(delivered)
-                        reply_span.update(metadata=reply_metadata)
-                        trace.update(metadata=reply_metadata)
-                        if not delivered:
-                            reply_failed = True
-                            trace_error_code = "feishu_reply_failed"
-                trace_status = "failed" if reply_failed else status
+                if status == "succeeded" and not final_text:
+                    status = "failed"
+                    error_code = error_code or AgentErrorCode.EMPTY_RESULT.value
                 completed = True
             except asyncio.CancelledError as exc:
                 revoked = isinstance(exc, _AccessRevoked)
@@ -789,45 +743,14 @@ class AgentService:
                 trace_status = "failed"
                 error_code = _error_code(exc)
                 failure_diagnostic = _safe_error_diagnostic(stage, exc)
-                agent_name = runner.display_name if runner else "Agent CLI"
-                async with trace.span(
-                    "feishu.reply",
-                    metadata={"reply_type": "failure"},
-                ) as reply_span:
-                    delivered = await self._send(
-                        message,
-                        _failure_message(error_code, agent_name=agent_name),
-                    )
-                    reply_metadata = _reply_metadata(delivered)
-                    reply_span.update(metadata=reply_metadata)
-                    trace.update(metadata=reply_metadata)
-                    if not delivered:
-                        reply_failed = True
-                        trace_error_code = "feishu_reply_failed"
                 completed = True
             except Exception as exc:
                 trace_status = "failed"
                 error_code = "agent_unexpected_error"
                 failure_diagnostic = _safe_error_diagnostic(stage, exc)
-                agent_name = runner.display_name if runner else "Agent CLI"
-                async with trace.span(
-                    "feishu.reply",
-                    metadata={"reply_type": "failure"},
-                ) as reply_span:
-                    delivered = await self._send(
-                        message,
-                        _failure_message(error_code, agent_name=agent_name),
-                    )
-                    reply_metadata = _reply_metadata(delivered)
-                    reply_span.update(metadata=reply_metadata)
-                    trace.update(metadata=reply_metadata)
-                    if not delivered:
-                        reply_failed = True
-                        trace_error_code = "feishu_reply_failed"
                 completed = True
             finally:
                 try:
-                    await self._remove_typing_reaction(message, typing_reaction_id)
                     if completed:
                         ended_at = _timestamp(self._now())
                         if status in {"failed", "timed_out"} and workspace_path is not None:
@@ -846,6 +769,11 @@ class AgentService:
                                 trace.update(metadata={"error_log": error_log})
                             elif failure_diagnostic is not None:
                                 failure_diagnostic = "workspace_error_log_unavailable"
+                        reply_text = final_text or _failure_message(
+                            error_code,
+                            status=status,
+                            agent_name=runner.display_name if runner else "Agent CLI",
+                        )
                         self.session_store.record_result(
                             AgentRunResult(
                                 run_id=run_id,
@@ -863,9 +791,26 @@ class AgentService:
                                 prompt_text=prompt if run_started else None,
                                 failure_diagnostic=failure_diagnostic,
                                 trace_url=trace_url,
-                            )
+                            ),
+                            reply_text=reply_text,
                         )
+                        reply_type = "final" if status == "succeeded" else "failure"
+                        trace_error_code = "feishu_reply_unknown"
+                        async with trace.span(
+                            "feishu.reply", metadata={"reply_type": reply_type}
+                        ) as reply_span:
+                            delivery = await send_reply(self._channel, message, reply_text)
+                            self.session_store.record_reply(run_id, delivery)
+                            reply_metadata = _reply_metadata(delivery)
+                            reply_span.update(metadata=reply_metadata)
+                            trace.update(metadata=reply_metadata)
+                            if delivery == "sent":
+                                trace_status = status
+                                trace_error_code = None
+                            else:
+                                trace_error_code = f"feishu_reply_{delivery}"
                 finally:
+                    await self._remove_typing_reaction(message, typing_reaction_id)
                     trace.finish(
                         status=trace_status,
                         error_code=trace_error_code or error_code,
@@ -993,16 +938,11 @@ class AgentService:
                     logger.warning("Unable to acknowledge steering with a Feishu reaction.")
         except (LumonError, OSError):
             self.session_store.mark_event_status(message.event_id, "failed")
-            await self._send(message, "追加訊息未能送入任務，請重試；若要停止操作，請輸入 /pause。")
-
-    async def _send(self, message: InboundMessage, text: str) -> bool:
-        if self._channel is None:
-            return False
-        try:
-            await self._channel.reply(message, sanitize_output(text))
-        except AgentRuntimeError:
-            return False
-        return True
+            await send_reply(
+                self._channel,
+                message,
+                "追加訊息未能送入任務，請重試；若要停止操作，請輸入 /pause。",
+            )
 
     async def _read_message_context(
         self,
@@ -1443,10 +1383,10 @@ def _write_agent_error_log(
             temporary.unlink(missing_ok=True)
 
 
-def _reply_metadata(delivered: bool) -> dict[str, str | bool]:
-    metadata: dict[str, str | bool] = {"delivered": delivered}
-    if not delivered:
-        metadata["error_code"] = "feishu_reply_failed"
+def _reply_metadata(delivery: ReplyStatus) -> dict[str, str | bool]:
+    metadata: dict[str, str | bool] = {"delivered": delivery == "sent"}
+    if delivery != "sent":
+        metadata["error_code"] = f"feishu_reply_{delivery}"
     return metadata
 
 

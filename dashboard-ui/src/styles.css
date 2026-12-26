@@ -1558,12 +1558,17 @@ code {
 .scan-jira-links { display: flex; flex-wrap: wrap; gap: 10px; font-size: 13px; }
 .scan-jira-links > span { color: var(--muted); }
 .scan-jira-links a { color: var(--copper); }
-.delivery-stages li { display: flex; overflow-wrap: anywhere; align-items: center; gap: 8px; padding-top: 12px; border-top: 4px solid var(--line); color: var(--muted); font-size: 12px; }
-.delivery-stages:where(.auto-test-stages, .scan-stages) li {
+.delivery-stages li {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
+  overflow-wrap: anywhere;
+  align-items: center;
   align-content: start;
   gap: 7px 8px;
+  padding-top: 12px;
+  border-top: 4px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
 }
 .delivery-stage-duration {
   grid-column: 2;
@@ -1573,8 +1578,8 @@ code {
   white-space: nowrap;
 }
 @container (max-width: 780px) {
-  .delivery-stages.scan-stages li { grid-template-columns: auto minmax(0, 1fr) auto; }
-  .scan-stages .delivery-stage-duration { grid-column: 3; }
+  .delivery-stages:not(.auto-test-stages) li { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .delivery-stages:not(.auto-test-stages) .delivery-stage-duration { grid-column: 3; }
 }
 .delivery-stage-marker { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; flex-shrink: 0; border-radius: 50%; background: #f1f1ec; font-size: 11px; }
 .delivery-stage-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }

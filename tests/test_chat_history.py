@@ -129,10 +129,15 @@ def test_legacy_file_and_null_session_links_remain_readable(tmp_path: Path) -> N
         connection.execute("UPDATE events SET session_id = NULL")
         connection.execute("UPDATE runs SET session_id = NULL")
         connection.execute("ALTER TABLE runs DROP COLUMN trace_url")
+        connection.execute("ALTER TABLE runs DROP COLUMN reply_status")
+        connection.execute("ALTER TABLE runs DROP COLUMN reply_notice")
         connection.execute("ALTER TABLE events DROP COLUMN request_text")
     snapshot = store.path.read_bytes()
     assert AgentChatHistory(tmp_path).conversations(workspace, search="user-one").total == 1
-    assert AgentChatHistory(tmp_path).conversations(workspace).items[0].trace_url is None
+    item = AgentChatHistory(tmp_path).conversations(workspace).items[0]
+    assert item.trace_url is None and item.reply_status is None
+    detail = AgentChatHistory(tmp_path).interaction(workspace, item.run_id)
+    assert detail is not None and detail.reply_status is None
     assert store.path.read_bytes() == snapshot
     assert not (tmp_path / "agent.sqlite3").exists()
 

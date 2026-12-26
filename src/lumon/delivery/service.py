@@ -11,9 +11,11 @@ from uuid import UUID
 from lumon.delivery.model import (
     DeliveryActivity,
     DeliveryEvent,
+    DeliveryPoll,
     DeliveryPollState,
     DeliveryResult,
     DeliveryRun,
+    DeliveryStageTiming,
     DeliveryState,
 )
 from lumon.delivery.notifications import build_delivery_card
@@ -75,6 +77,15 @@ class DeliveryService:
             if claims:
                 raise PreflightError("This Story already has a Delivery receipt.")
             run = replace(run, agent_session_id=self.run_store.load_session(workspace, run.poll_id))
+            if poll.started_at < run.started_at:
+                discovery = DeliveryStageTiming(
+                    stage="discover", started_at=poll.started_at, finished_at=run.started_at
+                )
+                run = replace(
+                    run,
+                    attempt_started_at=poll.started_at,
+                    stage_timings=(discovery, *run.stage_timings),
+                )
         self.run_store.save(workspace, run)
         self.run_store.record_activity(
             workspace, run.run_id, DeliveryActivity(self.now(), "claim", "Story claimed.")
@@ -90,31 +101,64 @@ class DeliveryService:
         self._require_not_stopping(workspace, run)
         if phase not in {"claim", "implementation", "verification", "handoff", "publish"}:
             raise PreflightError("Unknown Delivery progress phase.")
-        updated = replace(run, phase=phase, detail=detail)
+        at = self.now()
+        updated = run.with_progress(phase, detail, at)
         self.run_store.save(workspace, updated)
-        self.run_store.record_activity(
-            workspace, run.run_id, DeliveryActivity(self.now(), phase, detail)
-        )
+        self.run_store.record_activity(workspace, run.run_id, DeliveryActivity(at, phase, detail))
         return updated
 
     def recover_interrupted_polls(self, workspace: Path, workspace_id: UUID) -> None:
-        """Recover under the receipt lock without retrying work or sending notifications."""
+        """Reconcile local receipts while the caller holds both Workspace locks."""
 
-        detail = "Auto Delivery was interrupted; no active poll holds the Workspace lock."
-        for poll_id in self.run_store.index(workspace).running(workspace_id):
-            poll = self.run_store.load_poll(workspace, poll_id)
-            if poll.state != DeliveryPollState.RUNNING or poll.workspace_id != workspace_id:
+        for poll_id in self.run_store.index(workspace).recovery_candidates(workspace_id):
+            try:
+                poll = self.run_store.load_poll(workspace, poll_id)
+                if poll.workspace_id != workspace_id:
+                    continue
+                outcome = self._recovery_outcome(workspace, poll)
+                if outcome is None:
+                    continue
+                claims = self.run_store.for_poll(workspace, poll_id)
+            except PreflightError:
+                # An unreadable parent cannot establish ownership. Leave it for inspection.
                 continue
-            for run in self.run_store.for_poll(workspace, poll_id):
+            for run in claims:
                 if run.state == DeliveryState.RUNNING and run.workspace_id == workspace_id:
-                    self.run_store.save(
-                        workspace,
-                        replace(run, state=DeliveryState.FAILED, reason=detail, detail=detail),
-                    )
-            # Keep the parent discoverable until all its interrupted claims are safe.
-            self.run_store.save_poll(
-                workspace, replace(poll, state=DeliveryPollState.FAILED, detail=detail)
-            )
+                    self._recover_story(workspace, run, outcome)
+            if poll.state == DeliveryPollState.RUNNING:
+                self.run_store.save_poll(workspace, outcome)
+
+    def _recovery_outcome(self, workspace: Path, poll: DeliveryPoll) -> DeliveryPoll | None:
+        if poll.state in {DeliveryPollState.STOPPED, DeliveryPollState.FAILED}:
+            return poll
+        if poll.state != DeliveryPollState.RUNNING:
+            return None
+        if self.run_store.stop_requested(workspace, poll.run_id):
+            return replace(poll, state=DeliveryPollState.STOPPED, detail="Stopped by user.")
+        return replace(
+            poll,
+            state=DeliveryPollState.FAILED,
+            detail="Auto Delivery was interrupted; no active poll holds the Workspace lock.",
+        )
+
+    def _recover_story(self, workspace: Path, run: DeliveryRun, outcome: DeliveryPoll) -> None:
+        stopped = outcome.state == DeliveryPollState.STOPPED
+        finished = outcome.finished_at
+        # A restart time says nothing about when the worker went away.
+        if finished:
+            if finished < (run.attempt_started_at or run.started_at):
+                return
+            if run.stage_timings and finished < run.stage_timings[-1].started_at:
+                return
+        recovered = replace(
+            run,
+            state=DeliveryState.STOPPED if stopped else DeliveryState.FAILED,
+            recovery=None if stopped else "interrupted",
+            reason=None if stopped else "Auto Delivery was interrupted. Use Continue to resume.",
+            finished_at=finished,
+            stage_timings=run.closed_timings(finished) if finished else run.stage_timings,
+        )
+        self.run_store.save(workspace, recovered)
 
     def complete(
         self,
@@ -191,7 +235,9 @@ class DeliveryService:
 
         run = self._active_receipt(workspace, run)
         updated = run.with_result(
-            DeliveryResult(DeliveryState.FAILED, phase, reason),
+            DeliveryResult(
+                DeliveryState.FAILED, phase, reason, verification_summary=run.verification_summary
+            ),
             now=self.now(),
         )
         self.run_store.save(workspace, updated)

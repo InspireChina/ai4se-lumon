@@ -20,6 +20,70 @@ const group: ChatInteraction = {
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); localStorage.removeItem("lumon.locale"); });
 
+it("offers one manual resend in the expanded failed reply and updates the same row", async () => {
+  const item = { ...direct, reply_status: "failed" } as const;
+  const detail = { run_id: direct.run_id, input_text: direct.input_preview, output_text: "Full reply", reply_status: "failed" } as const;
+  vi.spyOn(dashboardApi, "listConversations").mockResolvedValue({ items: [item], total: 1 });
+  vi.spyOn(dashboardApi, "getConversation").mockResolvedValue(detail);
+  let finish!: (result: ChatInteractionDetail) => void;
+  const resend = vi.spyOn(dashboardApi, "resendReply").mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  localStorage.setItem("lumon.locale", "en");
+  try {
+    await act(async () => root.render(<I18nProvider><ChatHistoryPage workspaceId="one" /></I18nProvider>));
+    expect(container.querySelector("td.chat-status")?.textContent).toBe("Reply failed");
+    await act(async () => container.querySelector<HTMLButtonElement>(".chat-toggle")!.click());
+    expect(container.querySelector(".chat-output")?.textContent).toContain("Full reply");
+    expect(container.querySelector(".chat-delivery")?.textContent).toContain("Completed");
+    const button = container.querySelector<HTMLButtonElement>(".chat-detail button")!;
+    expect(button.textContent).toBe("Resend reply");
+    expect(resend).not.toHaveBeenCalled();
+    await act(async () => button.click());
+    expect(button.disabled).toBe(true);
+    await act(async () => button.click());
+    expect(resend).toHaveBeenCalledTimes(1);
+    expect(resend).toHaveBeenCalledWith("one", direct.run_id);
+    await act(async () => finish({ ...detail, reply_status: "sent" }));
+    expect(container.querySelector("td.chat-status")?.textContent).toBe("Completed");
+    expect(container.querySelector(".chat-detail [role=status]")?.textContent).toBe("Reply sent");
+    expect(container.querySelector(".chat-detail button")).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("distinguishes execution and delivery failures and prevents replay on an uncertain outcome", async () => {
+  const items: ChatInteraction[] = [
+    { ...direct, status: "failed", reply_status: "failed" },
+    { ...group, status: "succeeded", reply_status: "unknown" },
+    { ...group, run_id: "agent-failed", status: "failed", reply_status: "sent" },
+  ];
+  vi.spyOn(dashboardApi, "listConversations").mockResolvedValue({ items, total: 3 });
+  vi.spyOn(dashboardApi, "getConversation").mockImplementation(async (_, id) => ({
+    run_id: id, output_text: "Saved response", input_text: "Question", reply_status: items.find((item) => item.run_id === id)?.reply_status,
+  }));
+  const resend = vi.spyOn(dashboardApi, "resendReply").mockRejectedValue(new Error("Disconnected"));
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  localStorage.setItem("lumon.locale", "en");
+  try {
+    await act(async () => root.render(<I18nProvider><ChatHistoryPage workspaceId="one" /></I18nProvider>));
+    expect(Array.from(container.querySelectorAll("td.chat-status"), (cell) => cell.textContent))
+      .toEqual(["FailedReply failed", "Delivery unknown", "Failed"]);
+    await act(async () => container.querySelectorAll<HTMLButtonElement>(".chat-toggle").forEach((button) => button.click()));
+    expect(container.querySelectorAll(".chat-detail button")).toHaveLength(1);
+    await act(async () => container.querySelector<HTMLButtonElement>(".chat-detail button")!.click());
+    expect(resend).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("Could not confirm delivery");
+    expect(container.querySelector(".chat-detail button")).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
 it("pairs each question and reply with the sender and source, keeping full messages unloaded", async () => {
   const list = vi.spyOn(dashboardApi, "listConversations").mockResolvedValue({ items: [direct, group], total: 22 });
   const detail = vi.spyOn(dashboardApi, "getConversation");

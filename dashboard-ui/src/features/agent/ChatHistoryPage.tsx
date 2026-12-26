@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronRight, CornerDownRight, ExternalLink, ListFilter, LoaderCircle, MessageSquare, RefreshCw, Search, UserRound, UsersRound } from "lucide-react";
+import { ChevronDown, ChevronRight, CornerDownRight, ExternalLink, ListFilter, LoaderCircle, MessageSquare, RefreshCw, Search, Send, UserRound, UsersRound } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -89,6 +89,7 @@ function InteractionRow({ workspaceId, interaction }: {
   const [expanded, setExpanded] = useState(false);
   const [detail, setDetail] = useState<ChatInteractionDetail | null>(null);
   const [failed, setFailed] = useState(false);
+  const [resend, setResend] = useState<"idle" | "sending" | "done" | "error">("idle");
 
   useEffect(() => {
     if (!expanded || detail) return;
@@ -109,6 +110,25 @@ function InteractionRow({ workspaceId, interaction }: {
   const traceUrl = interaction.trace_url ? safeLink(interaction.trace_url) : "";
   const toggle = expanded ? t("chat.collapse") : t("chat.expand");
   const reply = interaction.output_preview.trim().split(/\n\s*\n/, 1)[0];
+  const delivery = resend === "error" ? "unknown" : detail?.reply_status ?? interaction.reply_status;
+  const deliveryIssue = delivery === "failed" || delivery === "unknown";
+  const deliveryLabels = { sent: t("chat.resent"), failed: t("chat.replyFailed"), unknown: t("chat.replyUnknown") };
+  const deliveryMessage = () => {
+    if (resend === "error") return t("chat.resendError");
+    if (resend === "sending") return t("chat.resending");
+    return deliveryLabels[delivery ?? "unknown"];
+  };
+  async function resendReply() {
+    if (delivery !== "failed" || resend === "sending") return;
+    setResend("sending");
+    try {
+      setDetail(await dashboardApi.resendReply(workspaceId, interaction.run_id));
+      setResend("done");
+    } catch {
+      // The local HTTP request can fail after Feishu has accepted the reply.
+      setResend("error");
+    }
+  }
   function toggleDetail() {
     setFailed(false);
     setExpanded((open) => !open);
@@ -138,7 +158,11 @@ function InteractionRow({ workspaceId, interaction }: {
           </span>
         </span>}
       </td>
-      <td className="chat-status"><RunStatus status={interaction.status} /></td>
+      <td className="chat-status"><div className="chat-outcomes">
+        {(!deliveryIssue || interaction.status !== "succeeded") && <RunStatus status={interaction.status} />}
+        {delivery === "failed" && <span className="status-pill status-danger">{t("chat.replyFailed")}</span>}
+        {delivery === "unknown" && <span className="status-pill status-warning">{t("chat.replyUnknown")}</span>}
+      </div></td>
       <td className="chat-duration">{interaction.duration_seconds === null ? "—" : formatSeconds(interaction.duration_seconds)}</td>
       <td className="chat-trace">{traceUrl ? <a className="chat-trace-link" href={traceUrl} target="_blank" rel="noopener noreferrer"
         title={t("chat.viewTrace")} aria-label={["Langfuse", t("chat.viewTrace"), user, day, time].join(" · ")}>
@@ -161,6 +185,17 @@ function InteractionRow({ workspaceId, interaction }: {
             <dd className="chat-input"><MessageInput text={detail.input_text} /></dd>
             <dt>{t("chat.output")}</dt>
             <dd className="chat-output"><MessageMarkdown text={detail.output_text || "—"} /></dd>
+            {(deliveryIssue || resend !== "idle") && <>
+              <dt>{t("chat.execution")}</dt>
+              <dd className="chat-delivery">
+                <RunStatus status={interaction.status} />
+                <span role="status">{deliveryMessage()}</span>
+                {delivery === "failed" && <button className="button button-secondary" type="button"
+                  onClick={resendReply} disabled={resend === "sending"}>
+                  <Send size={14} aria-hidden="true" />{t("chat.resend")}
+                </button>}
+              </dd>
+            </>}
           </dl>}
     </td></tr>}
   </>;

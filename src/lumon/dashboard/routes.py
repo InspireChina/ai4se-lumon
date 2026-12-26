@@ -391,6 +391,7 @@ def create_app(service: DashboardService | None = None) -> FastAPI:
     @router.get(
         "/workspaces/{workspace_id}/conversations/{run_id}",
         response_model=ChatInteractionDetail,
+        response_model_exclude_none=True,
     )
     def chat_interaction(
         request: Request, response: Response, workspace_id: UUID, run_id: str
@@ -404,6 +405,17 @@ def create_app(service: DashboardService | None = None) -> FastAPI:
                 headers={"Cache-Control": "no-store"},
             )
         return detail
+
+    @router.post(
+        "/workspaces/{workspace_id}/conversations/{run_id}/resend",
+        response_model=ChatInteractionDetail,
+    )
+    def resend_chat_reply(
+        request: Request, response: Response, workspace_id: UUID, run_id: str
+    ) -> ChatInteractionDetail:
+        _require_local_origin(request)
+        response.headers["Cache-Control"] = "no-store"
+        return _service(request).resend_chat_reply(workspace_id, run_id)
 
     @router.post(
         "/workspaces/select-folder",

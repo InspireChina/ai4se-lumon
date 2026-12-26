@@ -18,7 +18,7 @@ from pydantic import ValidationError
 
 from lumon.agents.agent.config import AgentConfig, AgentConfigStore
 from lumon.agents.agent.runner import AgentRunner, create_agent_runner
-from lumon.auto_test.clarifications import Answered, check_answers
+from lumon.auto_test.clarifications import Answered, check_answers, claim_retest
 from lumon.auto_test.config import AUTO_TEST_TIMEOUT_SECONDS, AutoTestSettings, jira_status_matches
 from lumon.auto_test.control import RunControl
 from lumon.auto_test.diagnostics import TestRedactor, redact_diagnostic
@@ -149,16 +149,22 @@ class AutoTestService:
         runs: tuple[TestRun, ...],
         redact: TestRedactor,
     ) -> Answered | None:
-        # A later run supersedes an older request, even after a stop or manual retry.
-        latest = {r.issue_key: r for r in reversed(runs) if r.workspace_id == workspace_id}
-        for run in latest.values():
-            if (
-                not run.waiting_for_reply
-                or run.issue_key.rsplit("-", 1)[0] != settings.jira_project
-            ):
+        # Only look behind the latest attempt for a provably unstarted retest.
+        latest: dict[str, TestRun] = {}
+        previous: dict[str, TestRun] = {}
+        for run in reversed(runs):
+            if run.workspace_id != workspace_id:
+                continue
+            if run.issue_key in latest:
+                previous[run.issue_key] = latest[run.issue_key]
+            latest[run.issue_key] = run
+        for key, run in latest.items():
+            if key.rsplit("-", 1)[0] != settings.jira_project:
                 continue
             try:
-                answered = await check_answers(gateway, store, settings, run, redact)
+                answered = await check_answers(
+                    gateway, store, settings, run, redact, previous=previous.get(key)
+                )
             except (LumonError, TimeoutError, OSError, ValidationError) as exc:
                 # A broken thread must not prevent other issues from being claimed.
                 logging.getLogger(__name__).warning(
@@ -256,7 +262,7 @@ class AutoTestService:
             answered_run_id=answered.run.run_id if answered else None,
             answers=issue.answers,
             reply_round=answered.run.reply_round + 1 if answered else 0,
-            run_id=uuid4(),
+            run_id=answered.pending_id if answered and answered.pending_id else uuid4(),
             workspace_id=workspace_id,
             jira_site=settings.jira_site,
             issue_key=issue.key,
@@ -265,9 +271,12 @@ class AutoTestService:
             started_at=started_at,
             stage_timings=(StageTiming(stage="preflight", started_at=started_at),),
         )
-        store.save(run)
-        store.save_poll(PollResult(status="ran", run_id=run.run_id))
+        if answered is None:
+            store.save(run)
+            store.save_poll(PollResult(status="ran", run_id=run.run_id))
         run = await self._claim_and_run(run, candidate, gateway, store, workspace, settings, redact)
+        if run is None:
+            return store.save_poll(PollResult(status="idle"))
         if run.status == "blocked" or (
             run.status == "completed" and (not run.pilot or run.has_blockers)
         ):
@@ -288,27 +297,38 @@ class AutoTestService:
         workspace: Path,
         settings: AutoTestSettings,
         redact: TestRedactor,
-    ) -> TestRun:
+    ) -> TestRun | None:
+        answered = candidate.answered
+        reviewed_source = None
         try:
             agent = self.agent_config_store.load_or_default().for_scenario("auto-test")
             codex = self._runner(agent)
             if not codex.is_available() or not await asyncio.to_thread(codex.is_authenticated):
                 raise PreflightError("Install and sign in to Codex CLI.")
             run = _transition(
-                store,
+                None if answered else store,
                 run,
                 model_name=agent.agent_model,
                 phase="claiming",
                 jira=run.jira.model_copy(update={"qa_claim_status": "pending"}),
             )
-            await gateway.start_testing(
-                run.issue_key,
-                settings.qa_status,
-                expected_status=candidate.answered.status if candidate.answered else None,
-                allow_in_qa=run.pilot
-                or jira_status_matches(candidate.resume_status, settings.qa_status),
-            )
+            if answered:
+                reviewed_source = await claim_retest(
+                    gateway, store, settings, answered, run.run_id, redact
+                )
+                if reviewed_source is None:
+                    return None
+            else:
+                await gateway.start_testing(
+                    run.issue_key,
+                    settings.qa_status,
+                    allow_in_qa=run.pilot
+                    or jira_status_matches(candidate.resume_status, settings.qa_status),
+                )
         except LumonError as exc:
+            if answered:
+                # Keep eligibility on the question. A failed poll must not supersede it.
+                raise
             rejected = isinstance(exc, JiraError) and exc.rejected
             claim_status = "none" if rejected else run.jira.qa_claim_status
             run = _transition(
@@ -326,6 +346,10 @@ class AutoTestService:
                 phase="preparing",
                 jira=run.jira.model_copy(update={"qa_claim_status": "confirmed"}),
             )
+            if reviewed_source:
+                # The claimed child must be durable before the source records the answer.
+                store.save(reviewed_source)
+                store.save_poll(PollResult(status="ran", run_id=run.run_id))
             with record_usage(
                 self.registry.layout.root,
                 run.workspace_id,
@@ -409,7 +433,6 @@ class AutoTestService:
             with TemporaryDirectory(prefix="test-", dir=directory) as scratch:
                 control.inbox = Path(scratch) / "inbox"
                 control.inbox.mkdir(mode=0o700)
-                (directory / "evidence").mkdir(mode=0o700)
                 await _until_stopped(
                     store,
                     run.run_id,
@@ -518,6 +541,7 @@ async def _execute(
     control.run = _transition(
         control.store, control.run, phase="testing", revisions=sources.revisions
     )
+    (control.store.directory(control.run.run_id) / "evidence").mkdir(mode=0o700)
     prompt = test_prompt(
         control.run,
         control.issue,
@@ -570,7 +594,11 @@ async def _until_stopped(
 
 
 def _transition(
-    store: RunStore, run: TestRun, *, phase: RunStage | Literal["finished"], **changes: object
+    store: RunStore | None,
+    run: TestRun,
+    *,
+    phase: RunStage | Literal["finished"],
+    **changes: object,
 ) -> TestRun:
     # Close the previous stage and open its successor in the same persisted snapshot.
     now = datetime.now(UTC)
@@ -583,7 +611,8 @@ def _transition(
     else:
         timings = (*timings, StageTiming(stage=phase, started_at=now))
     updated = run.model_copy(update={**changes, "phase": phase, "stage_timings": timings})
-    store.save(updated)
+    if store is not None:
+        store.save(updated)
     return updated
 
 

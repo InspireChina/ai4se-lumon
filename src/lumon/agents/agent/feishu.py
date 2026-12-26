@@ -19,11 +19,13 @@ from lumon.agents.agent.model import (
     InboundImage,
     InboundMessage,
     RecalledMessage,
+    ReplyStatus,
     unique_attachments,
 )
 from lumon.agents.agent.prompt import render_feishu_source
 from lumon.agents.agent.reference_context import document_links, is_document_share
 from lumon.errors import AgentRuntimeError
+from lumon.tools.safety import sanitize_output
 
 MessageHandler = Callable[[InboundMessage], Coroutine[object, object, None]]
 RecallHandler = Callable[[RecalledMessage], Coroutine[object, object, None]]
@@ -32,6 +34,7 @@ _IMAGE_MARKER = re.compile(r"!\[[^\]\n]*\]\(([^)\n]+)\)")
 _FILE_MARKER = re.compile(r'<file key="[^"]+"(?: name="[^"]*")?\s*/>')
 _IMAGE_LABEL = "[image attachment]"
 _FILE_LABEL = "[file attachment]"
+_REPLY_CHUNK_LIMIT = 3500
 
 # Load the SDK before ``asyncio.run`` creates Agent's runtime loop. The SDK's
 # WebSocket client captures a module-level loop during import and later runs
@@ -43,6 +46,24 @@ try:
 except ImportError as exc:
     _sdk_module = None
     _sdk_import_error = exc
+
+
+class UnconfirmedReply(AgentRuntimeError):
+    """Feishu may have received part or all of this reply."""
+
+
+async def send_reply(
+    channel: AgentFeishuChannel | None, message: InboundMessage, text: str
+) -> ReplyStatus:
+    if channel is None:
+        return "failed"
+    try:
+        await channel.reply(message, sanitize_output(text))
+    except (UnconfirmedReply, TimeoutError):
+        return "unknown"
+    except AgentRuntimeError:
+        return "failed"
+    return "sent"
 
 
 class AgentFeishuChannel:
@@ -57,6 +78,44 @@ class AgentFeishuChannel:
         self._recall_handler: RecallHandler | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
 
+    def _new_channel(self) -> Any:
+        module = _sdk_module
+        if module is None:
+            raise AgentRuntimeError(
+                "The lark-channel-sdk dependency is unavailable; reinstall Lumon."
+            ) from _sdk_import_error
+        return module.FeishuChannel(
+            app_id=self.config.feishu_app_id,
+            app_secret=self.config.feishu_app_secret,
+            # Deliver candidates to the local gate so new applicants remain visible.
+            policy=module.PolicyConfig(
+                dm_policy="open",
+                group_policy="open",
+                require_mention=True,
+            ),
+            inbound=module.InboundConfig(
+                drop_self_sent=True,
+                expand_merge_forward=True,
+                fetch_interactive_card=True,
+                include_raw=True,
+            ),
+            # Transport timeouts can follow a successful write. Do not replay them.
+            outbound=module.OutboundConfig(
+                retry=module.RetryConfig(max_attempts=1),
+                text_chunk_limit=_REPLY_CHUNK_LIMIT,
+            ),
+        )
+
+    @classmethod
+    def for_resend(cls, config: AgentConfig) -> AgentFeishuChannel:
+        """The SDK can send via HTTP without starting another WebSocket consumer."""
+        channel = cls(config)
+        try:
+            channel._channel = channel._new_channel()
+        except Exception as exc:
+            raise AgentRuntimeError("Cannot initialize Feishu reply delivery.") from exc
+        return channel
+
     async def connect(
         self,
         on_message: MessageHandler,
@@ -64,36 +123,11 @@ class AgentFeishuChannel:
     ) -> None:
         """Start the WebSocket transport and wait for the connection to be ready."""
 
-        module = _sdk_module
-        if module is None:
-            raise AgentRuntimeError(
-                "The lark-channel-sdk dependency is unavailable; reinstall Lumon."
-            ) from _sdk_import_error
-        channel_type: Any = module.FeishuChannel
-
         self._handler = on_message
         self._recall_handler = on_recalled
         self._loop = asyncio.get_running_loop()
         try:
-            policy_type = module.PolicyConfig
-            inbound_type = module.InboundConfig
-            self._channel = channel_type(
-                app_id=self.config.feishu_app_id,
-                app_secret=self.config.feishu_app_secret,
-                # Deliver candidates to the local gate. An SDK allowlist would hide
-                # new applicants, and rejects do not prove a direct group mention.
-                policy=policy_type(
-                    dm_policy="open",
-                    group_policy="open",
-                    require_mention=True,
-                ),
-                inbound=inbound_type(
-                    drop_self_sent=True,
-                    expand_merge_forward=True,
-                    fetch_interactive_card=True,
-                    include_raw=True,
-                ),
-            )
+            self._channel = self._new_channel()
             self._channel.on("message", self._on_sdk_message)
             self._channel.on("error", self._on_sdk_error)
             if on_recalled is not None:
@@ -304,7 +338,11 @@ class AgentFeishuChannel:
             # A top-level group message has no thread metadata yet, but the
             # Agent's response should create a Feishu reply thread instead of
             # a flat quote. Private chats must remain direct messages.
-            options = {"reply_to": message.message_id, "reply_in_thread": True}
+            options = {
+                "reply_to": message.message_id,
+                "reply_in_thread": True,
+                "reply_target_gone": "fail",
+            }
         try:
             result = await self._channel.send(
                 message.chat_id,
@@ -312,9 +350,15 @@ class AgentFeishuChannel:
                 options,
             )
         except Exception as exc:
-            raise AgentRuntimeError("Feishu message send failed.") from exc
-        if getattr(result, "success", True) is False:
-            raise AgentRuntimeError("Feishu message send failed.")
+            raise UnconfirmedReply("Feishu reply delivery is unknown.") from exc
+        if getattr(result, "success", None) is True:
+            return
+        # The SDK discards successful chunk IDs when a later chunk fails.
+        code = getattr(getattr(result, "error", None), "code", None)
+        rejected = code in {"format_error", "target_revoked", "rate_limited", "permission_denied"}
+        if rejected and len(text) <= _REPLY_CHUNK_LIMIT:
+            raise AgentRuntimeError("Feishu rejected the reply.")
+        raise UnconfirmedReply("Feishu reply delivery is unknown.")
 
     async def admit_live(self, message: InboundMessage) -> InboundMessage | None:
         """Only live requests can trigger a notice. Never fetch denied content."""

@@ -1,16 +1,17 @@
 import { ArrowRight, Check, LoaderCircle, RotateCcw } from "lucide-react";
 import { useI18n } from "../../shared/i18n";
 import type { DeliveryActivity, DeliveryRun } from "../../shared/types";
+import { progressStage } from "./deliveryTiming";
 
 export function deliveryReworks(activity: DeliveryActivity[]): DeliveryActivity[] {
   // shortcut: counts retained phase events only; persist a counter if lifetime totals are needed.
   const returns: DeliveryActivity[] = [];
   let previousPhase = "";
   for (const event of activity) {
-    if (event.command || event.operation_id || event.exit_code != null || event.detail.startsWith("command execution:")) continue;
-    if (!["discover", "claim", "implementation", "verification", "handoff", "publish"].includes(event.phase)) continue;
-    if (previousPhase === "verification" && event.phase === "implementation") returns.push(event);
-    previousPhase = event.phase;
+    const stage = progressStage(event);
+    if (!stage) continue;
+    if (previousPhase === "verification" && stage === "implementation") returns.push(event);
+    previousPhase = stage;
   }
   return returns;
 }
@@ -20,7 +21,7 @@ export function DeliveryRework({ run, reworks, timeLabel }: {
 }): React.JSX.Element | null {
   const { t } = useI18n();
   if (!reworks.length) return null;
-  const running = run.state === "running";
+  const running = run.state === "running" && run.recovery !== "unconfirmed";
   const fixing = run.phase === "implementation";
   const verified = run.state === "completed" || ["handoff", "publish"].includes(run.phase);
   const stopped = run.state === "failed" || run.state === "blocked" || run.state === "stopped";

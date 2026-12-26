@@ -6,6 +6,7 @@ import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -15,6 +16,7 @@ from lumon.agents.agent.feishu import (
     AgentFeishuChannel,
     normalize_message,
     normalize_recalled_message,
+    send_reply,
 )
 from lumon.agents.agent.model import InboundFile, InboundImage, InboundMessage, RecalledMessage
 from lumon.agents.agent.session_store import AgentSessionStore
@@ -327,9 +329,7 @@ def test_got_it_reaction_reports_sdk_failure(monkeypatch: pytest.MonkeyPatch) ->
         asyncio.run(channel.add_got_it("om-followup"))
 
 
-def test_channel_explicitly_configures_message_policy(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _use_fake_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         feishu_module,
         "_sdk_module",
@@ -337,8 +337,58 @@ def test_channel_explicitly_configures_message_policy(
             FeishuChannel=_FakeSdkChannel,
             PolicyConfig=_FakePolicy,
             InboundConfig=_FakeInbound,
+            OutboundConfig=SimpleNamespace,
+            RetryConfig=SimpleNamespace,
         ),
     )
+
+
+@pytest.mark.parametrize(
+    ("code", "length", "expected"),
+    [
+        ("permission_denied", 10, "failed"),
+        ("rate_limited", 10, "failed"),
+        ("send_timeout", 10, "unknown"),
+        ("unknown", 10, "unknown"),
+        ("permission_denied", 4000, "unknown"),
+    ],
+)
+def test_reply_failure_only_permits_resending_definite_rejections(
+    monkeypatch: pytest.MonkeyPatch, code: str, length: int, expected: str
+) -> None:
+    _use_fake_sdk(monkeypatch)
+    channel = AgentFeishuChannel.for_resend(AgentConfig())
+    sdk = _FakeSdkChannel.instance
+    assert sdk is not None and not sdk.handlers
+    message = normalize_message(_raw("group", "@Agent hello", mentioned_bot=True))
+    assert message is not None
+    send = AsyncMock(return_value=SimpleNamespace(success=False, error=SimpleNamespace(code=code)))
+    monkeypatch.setattr(sdk, "send", send)
+    assert asyncio.run(send_reply(channel, message, "x" * length)) == expected
+    send.assert_awaited_once_with(
+        "oc_1",
+        {"markdown": "x" * length},
+        {"reply_to": "om_1", "reply_in_thread": True, "reply_target_gone": "fail"},
+    )
+
+
+def test_transport_exception_is_not_an_explicit_rejection(monkeypatch: pytest.MonkeyPatch) -> None:
+    _use_fake_sdk(monkeypatch)
+    channel = AgentFeishuChannel.for_resend(AgentConfig())
+    sdk = _FakeSdkChannel.instance
+    assert sdk is not None
+    send = AsyncMock(side_effect=TimeoutError())
+    monkeypatch.setattr(sdk, "send", send)
+    message = normalize_message(_raw("p2p", "hello"))
+    assert message is not None
+    assert asyncio.run(send_reply(channel, message, "answer")) == "unknown"
+    send.assert_awaited_once_with("oc_1", {"markdown": "answer"}, {})
+
+
+def test_channel_explicitly_configures_message_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _use_fake_sdk(monkeypatch)
     channel = AgentFeishuChannel(
         AgentConfig(feishu_app_id="cli_test", feishu_app_secret="secret-value")
     )
@@ -354,6 +404,8 @@ def test_channel_explicitly_configures_message_policy(
 
     sdk_channel = _FakeSdkChannel.instance
     assert sdk_channel is not None
+    outbound = sdk_channel.values["outbound"]
+    assert isinstance(outbound, SimpleNamespace) and outbound.retry.max_attempts == 1
     policy = sdk_channel.values["policy"]
     inbound = sdk_channel.values["inbound"]
     assert isinstance(policy, _FakePolicy)
@@ -473,15 +525,7 @@ def test_mail_card_accepts_the_top_level_title_from_feishu() -> None:
 def test_group_reply_creates_a_thread_for_a_top_level_message(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        feishu_module,
-        "_sdk_module",
-        SimpleNamespace(
-            FeishuChannel=_FakeSdkChannel,
-            PolicyConfig=_FakePolicy,
-            InboundConfig=_FakeInbound,
-        ),
-    )
+    _use_fake_sdk(monkeypatch)
     channel = AgentFeishuChannel(
         AgentConfig(feishu_app_id="cli_test", feishu_app_secret="secret-value")
     )
@@ -505,7 +549,7 @@ def test_group_reply_creates_a_thread_for_a_top_level_message(
         (
             "oc_1",
             {"markdown": "Updated scope.\n\n# 故事\n\n- Web\n- iOS"},
-            {"reply_to": "om_1", "reply_in_thread": True},
+            {"reply_to": "om_1", "reply_in_thread": True, "reply_target_gone": "fail"},
         ),
     ]
 
@@ -513,15 +557,7 @@ def test_group_reply_creates_a_thread_for_a_top_level_message(
 def test_private_reply_is_sent_without_a_reply_target(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        feishu_module,
-        "_sdk_module",
-        SimpleNamespace(
-            FeishuChannel=_FakeSdkChannel,
-            PolicyConfig=_FakePolicy,
-            InboundConfig=_FakeInbound,
-        ),
-    )
+    _use_fake_sdk(monkeypatch)
     channel = AgentFeishuChannel(
         AgentConfig(feishu_app_id="cli_test", feishu_app_secret="secret-value")
     )
@@ -551,15 +587,7 @@ def test_channel_downloads_an_attachment_to_the_requested_directory(
     tmp_path: Path,
     kind: str,
 ) -> None:
-    monkeypatch.setattr(
-        feishu_module,
-        "_sdk_module",
-        SimpleNamespace(
-            FeishuChannel=_FakeSdkChannel,
-            PolicyConfig=_FakePolicy,
-            InboundConfig=_FakeInbound,
-        ),
-    )
+    _use_fake_sdk(monkeypatch)
     channel = AgentFeishuChannel(
         AgentConfig(feishu_app_id="cli_test", feishu_app_secret="secret-value")
     )
@@ -604,15 +632,7 @@ def test_channel_downloads_an_attachment_to_the_requested_directory(
 def test_channel_enriches_a_reply_with_quoted_text_and_images(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        feishu_module,
-        "_sdk_module",
-        SimpleNamespace(
-            FeishuChannel=_FakeSdkChannel,
-            PolicyConfig=_FakePolicy,
-            InboundConfig=_FakeInbound,
-        ),
-    )
+    _use_fake_sdk(monkeypatch)
     channel = AgentFeishuChannel(
         AgentConfig(feishu_app_id="cli_test", feishu_app_secret="secret-value")
     )
@@ -676,15 +696,7 @@ def test_channel_enriches_a_reply_with_quoted_text_and_images(
 def test_channel_keeps_a_question_batched_with_its_email_card(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        feishu_module,
-        "_sdk_module",
-        SimpleNamespace(
-            FeishuChannel=_FakeSdkChannel,
-            PolicyConfig=_FakePolicy,
-            InboundConfig=_FakeInbound,
-        ),
-    )
+    _use_fake_sdk(monkeypatch)
     card = {
         **_raw("p2p", "Release approval preview"),
         "id": "om-card",
@@ -732,15 +744,7 @@ def test_channel_keeps_a_question_batched_with_its_email_card(
 def test_channel_keeps_each_image_id_in_a_batch_with_a_question(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        feishu_module,
-        "_sdk_module",
-        SimpleNamespace(
-            FeishuChannel=_FakeSdkChannel,
-            PolicyConfig=_FakePolicy,
-            InboundConfig=_FakeInbound,
-        ),
-    )
+    _use_fake_sdk(monkeypatch)
     images = [
         {
             **_raw("p2p", f"![image](img-{index})"),
@@ -794,15 +798,7 @@ def test_channel_keeps_each_image_id_in_a_batch_with_a_question(
 def test_channel_enriches_first_group_thread_reply_from_raw_parent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        feishu_module,
-        "_sdk_module",
-        SimpleNamespace(
-            FeishuChannel=_FakeSdkChannel,
-            PolicyConfig=_FakePolicy,
-            InboundConfig=_FakeInbound,
-        ),
-    )
+    _use_fake_sdk(monkeypatch)
     channel = AgentFeishuChannel(
         AgentConfig(feishu_app_id="cli_test", feishu_app_secret="secret-value")
     )
@@ -855,15 +851,7 @@ def test_quoted_image_download_uses_parent_message_id(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    monkeypatch.setattr(
-        feishu_module,
-        "_sdk_module",
-        SimpleNamespace(
-            FeishuChannel=_FakeSdkChannel,
-            PolicyConfig=_FakePolicy,
-            InboundConfig=_FakeInbound,
-        ),
-    )
+    _use_fake_sdk(monkeypatch)
     channel = AgentFeishuChannel(
         AgentConfig(feishu_app_id="cli_test", feishu_app_secret="secret-value")
     )
@@ -905,15 +893,7 @@ def test_quoted_image_download_uses_parent_message_id(
 def test_channel_dispatches_sdk_thread_callbacks_on_the_agent_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        feishu_module,
-        "_sdk_module",
-        SimpleNamespace(
-            FeishuChannel=_FakeSdkChannel,
-            PolicyConfig=_FakePolicy,
-            InboundConfig=_FakeInbound,
-        ),
-    )
+    _use_fake_sdk(monkeypatch)
     channel = AgentFeishuChannel(
         AgentConfig(feishu_app_id="cli_test", feishu_app_secret="secret-value")
     )
@@ -954,13 +934,7 @@ def test_channel_dispatches_sdk_thread_callbacks_on_the_agent_loop(
 def test_access_checked_before_loading_quotes_and_when_recovering_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(
-        feishu_module,
-        "_sdk_module",
-        SimpleNamespace(
-            FeishuChannel=_FakeSdkChannel, PolicyConfig=_FakePolicy, InboundConfig=_FakeInbound
-        ),
-    )
+    _use_fake_sdk(monkeypatch)
     channel = AgentFeishuChannel(AgentConfig(feishu_app_id="app", feishu_app_secret="fake"))
     access = AgentSessionStore(tmp_path).access
     channel.check_access = lambda message: access.evaluate("app", message)
@@ -1003,13 +977,7 @@ def test_access_checked_before_loading_quotes_and_when_recovering_history(
 def test_group_access_notice_only_replies_to_direct_mentions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(
-        feishu_module,
-        "_sdk_module",
-        SimpleNamespace(
-            FeishuChannel=_FakeSdkChannel, PolicyConfig=_FakePolicy, InboundConfig=_FakeInbound
-        ),
-    )
+    _use_fake_sdk(monkeypatch)
     channel = AgentFeishuChannel(AgentConfig(feishu_app_id="app", feishu_app_secret="fake"))
     access = AgentSessionStore(tmp_path).access
     channel.check_access = lambda message: access.evaluate("app", message)
@@ -1030,7 +998,11 @@ def test_group_access_notice_only_replies_to_direct_mentions(
         await send(mention)
         assert len(sdk.sent) == 1
         chat, body, options = sdk.sent[0]
-        assert chat == "oc_1" and options == {"reply_to": "om_1", "reply_in_thread": True}
+        assert chat == "oc_1" and options == {
+            "reply_to": "om_1",
+            "reply_in_thread": True,
+            "reply_target_gone": "fail",
+        }
         assert "尚未獲得授權" in str(body) and "private content" not in str(body)
         assert access.update("app", "group", "oc_1", "allowed")
         await send({**mention, "id": "om_2"})

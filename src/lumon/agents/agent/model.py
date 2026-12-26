@@ -14,6 +14,7 @@ from lumon.flows.model import FlowBrief
 
 MessageDirection = Literal["inbound", "outbound"]
 AgentRunStatus = Literal["succeeded", "failed", "timed_out", "cancelled"]
+ReplyStatus = Literal["sent", "failed", "unknown"]
 AgentProvider = Literal["codex"]
 AgentResultStatus = Literal["succeeded", "failed", "timed_out"]
 ChannelDeliveryMode = Literal["private_direct", "group_thread"]

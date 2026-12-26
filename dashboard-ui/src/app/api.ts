@@ -268,6 +268,10 @@ export const dashboardApi = {
     return request<ChatInteractionDetail>(`/api/workspaces/${workspaceId}/conversations/${encodeURIComponent(runId)}`);
   },
 
+  resendReply(workspaceId: string, runId: string): Promise<ChatInteractionDetail> {
+    return request<ChatInteractionDetail>(`/api/workspaces/${workspaceId}/conversations/${encodeURIComponent(runId)}/resend`, { method: "POST" });
+  },
+
   updateAgentSettings(payload: AgentSettingsUpdate): Promise<AgentSettings> {
     return request<AgentSettings>("/api/agent/settings", {
       method: "PUT",

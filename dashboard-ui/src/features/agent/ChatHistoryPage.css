@@ -73,7 +73,10 @@
 .chat-activity-table > tbody > tr + tr { border-top: 1px solid var(--line-soft); }
 .chat-activity-table .chat-time { width: 140px; padding-left: 20px; }
 .chat-person { width: 15%; }
-.chat-status { width: 120px; }
+.chat-status { width: 138px; }
+.chat-outcomes { display: grid; gap: 4px; }
+.chat-delivery { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.chat-delivery .button { padding: 6px 10px; font-size: 12px; }
 .chat-duration { width: 100px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .chat-trace { width: 94px; text-align: center; color: var(--muted); }
 .chat-activity-table .chat-action { width: 52px; padding-inline: 4px 14px; text-align: right; }
@@ -153,7 +156,7 @@
 @container history (max-width: 980px) {
   .chat-activity-table .chat-time { width: 122px; padding-left: 14px; }
   .chat-row > td, .chat-activity-table > thead th { padding-inline: 8px; }
-  .chat-status { width: 104px; }
+  .chat-status { width: 132px; }
   .chat-duration { width: 82px; }
   .chat-trace { width: 78px; }
   .chat-activity-table .chat-action { width: 42px; padding-inline: 0 8px; }

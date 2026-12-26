@@ -15,6 +15,8 @@ from threading import Lock
 from typing import cast
 from uuid import UUID
 
+from pydantic import TypeAdapter, ValidationError
+
 from lumon.delivery.index import DeliveryIndex
 from lumon.delivery.model import (
     DeliveryActivity,
@@ -22,6 +24,7 @@ from lumon.delivery.model import (
     DeliveryPoll,
     DeliveryPollState,
     DeliveryRun,
+    DeliveryStageTiming,
     DeliveryState,
 )
 from lumon.delivery.scheduler import delivery_receipt_lock
@@ -33,6 +36,7 @@ from lumon.workspace.registry import UserStateLayout
 
 _RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _HISTORY_BATCH_SIZE = 512
+_STAGE_TIMINGS = TypeAdapter(tuple[DeliveryStageTiming, ...])
 
 type _Directories = tuple[os.DirEntry[str], ...]
 type _FileVersion = tuple[int, int, int, int, int]
@@ -173,7 +177,11 @@ class DeliveryRunStore:
             "result_comment_id": run.result_comment_id,
             "jira_reentry_id": run.jira_reentry_id,
             "blocker_comment_id": run.blocker_comment_id,
+            "stage_timings": [timing.model_dump(mode="json") for timing in run.stage_timings],
         }
+        # An unconfirmed owner is a read-time warning, never a durable outcome.
+        if run.recovery == "interrupted":
+            payload["recovery"] = run.recovery
         with DeliveryIndex(directory.parent, self.state_root).writing(run):
             _atomic_write(directory / "run.json", payload)
 
@@ -482,17 +490,27 @@ class DeliveryRunStore:
         return cast(dict[str, object], payload)
 
 
+def _read_stage_timings(raw: object) -> tuple[DeliveryStageTiming, ...]:
+    try:
+        return _STAGE_TIMINGS.validate_python(raw)
+    except ValidationError:
+        # A damaged optional timeline must not hide the Story or disable resume.
+        return ()
+
+
 def _run_from_payload(payload: object, source: Path) -> DeliveryRun:
     if not isinstance(payload, dict):
         raise PreflightError(f"Invalid Delivery run receipt: {source}")
     values = cast(dict[str, object], payload)
     try:
         workspace_id = values.get("workspace_id")
+        state = DeliveryState(_required_string(values, "state", source))
+        interrupted = state == DeliveryState.FAILED and values.get("recovery") == "interrupted"
         return DeliveryRun(
             run_id=_required_string(values, "run_id", source),
             story_key=_required_string(values, "story_key", source),
             story_title=_required_string(values, "story_title", source),
-            state=DeliveryState(_required_string(values, "state", source)),
+            state=state,
             phase=_required_string(values, "phase", source),
             started_at=_timestamp(_required_string(values, "started_at", source)),
             finished_at=_optional_datetime(values.get("finished_at"), source),
@@ -513,6 +531,8 @@ def _run_from_payload(payload: object, source: Path) -> DeliveryRun:
             result_comment_id=_optional_string(values.get("result_comment_id"), source),
             jira_reentry_id=_optional_string(values.get("jira_reentry_id"), source),
             blocker_comment_id=_optional_string(values.get("blocker_comment_id"), source),
+            stage_timings=_read_stage_timings(values.get("stage_timings", [])),
+            recovery="interrupted" if interrupted else None,
         )
     except (TypeError, ValueError) as exc:
         raise PreflightError(f"Invalid Delivery run receipt: {source}") from exc

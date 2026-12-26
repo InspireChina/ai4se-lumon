@@ -22,6 +22,7 @@ from lumon.agents.agent.config import (
     ObservabilityConfig,
 )
 from lumon.agents.agent.daemon import live_pid
+from lumon.agents.agent.feishu import AgentFeishuChannel, send_reply
 from lumon.agents.agent.runner import agent_codex_environment
 from lumon.agents.agent.session_store import AgentSessionStore
 from lumon.auto_test.jira_columns import jira_columns
@@ -647,22 +648,10 @@ class DashboardService:
         workspace = self._require(workspace_id).path
         store = self.delivery_service.run_store
         if include_polls:
-            runs, polls = store.history(workspace)
+            runs, polls = self._checked_delivery_history(workspace, workspace_id)
         else:
             # Show Stories first. Only a complete refresh may recover interrupted polls.
             runs, polls = store.list(workspace), ()
-        if any(
-            poll.workspace_id == workspace_id and poll.state == DeliveryPollState.RUNNING
-            for poll in polls
-        ):
-            with execution_lock(self.registry.layout.root, workspace_id, skip_if_busy=True) as fd:
-                with delivery_receipt_lock(
-                    self.registry.layout.root, workspace_id, skip_if_busy=True
-                ) as acquired:
-                    if fd is not None and acquired:
-                        self.delivery_service.recover_interrupted_polls(workspace, workspace_id)
-            if fd is not None and acquired:
-                runs, polls = store.history(workspace)
         visible_runs = (
             run
             for run in runs
@@ -671,6 +660,36 @@ class DashboardService:
         )
         workspace_polls = (poll for poll in polls if poll.workspace_id == workspace_id)
         return tuple(islice(visible_runs, 50)), tuple(islice(workspace_polls, 50))
+
+    def _checked_delivery_history(
+        self, workspace: Path, workspace_id: UUID
+    ) -> tuple[tuple[DeliveryRun, ...], tuple[DeliveryPoll, ...]]:
+        store = self.delivery_service.run_store
+        runs, polls = store.history(workspace)
+        pending = {
+            run.run_id: run
+            for run in runs
+            if run.state == DeliveryState.RUNNING and run.workspace_id in {None, workspace_id}
+        }
+        if not pending and not any(
+            poll.workspace_id == workspace_id and poll.state == DeliveryPollState.RUNNING
+            for poll in polls
+        ):
+            return runs, polls
+        root = self.registry.layout.root
+        with execution_lock(root, workspace_id, skip_if_busy=True) as fd:
+            if fd is None:
+                return runs, polls
+            with delivery_receipt_lock(root, workspace_id, skip_if_busy=True) as acquired:
+                if not acquired:
+                    return runs, polls
+                self.delivery_service.recover_interrupted_polls(workspace, workspace_id)
+        # Read outside the locks. A new attempt may already own the same Story ID.
+        runs, polls = store.history(workspace)
+        return tuple(
+            replace(run, recovery="unconfirmed") if pending.get(run.run_id) == run else run
+            for run in runs
+        ), polls
 
     def resume_delivery(self, workspace_id: UUID, run_id: str, *, attempt: int) -> None:
         start_resume(
@@ -692,11 +711,14 @@ class DashboardService:
             )
 
     def delivery_stopping(self, workspace_id: UUID, run: DeliveryRun) -> bool | None:
-        if not run.poll_id or run.state != DeliveryState.RUNNING:
+        if not run.poll_id or run.state != DeliveryState.RUNNING or run.recovery == "unconfirmed":
             return None
-        return self.delivery_service.run_store.stop_requested(
-            self._require(workspace_id).path, run.poll_id
-        )
+        workspace = self._require(workspace_id).path
+        try:
+            return self.delivery_service.run_store.stop_requested(workspace, run.poll_id)
+        except PreflightError:
+            # History previews must still load when the control receipt is unreadable.
+            return None
 
     def delete_delivery_history(self, workspace_id: UUID, run_id: str) -> None:
         """Soft-delete one finished Story history entry, never an active delivery."""
@@ -773,6 +795,24 @@ class DashboardService:
 
         self._require(workspace_id)
         return self.chat_history.interaction(workspace_id, run_id)
+
+    def resend_chat_reply(self, workspace_id: UUID, run_id: str) -> ChatInteractionDetail:
+        """Resend a confirmed failure without accepting a recipient or new content."""
+        detail = self.chat_interaction(workspace_id, run_id)
+        if detail is None or detail.reply_status != "failed":
+            raise PreflightError("This reply is not available for resending.")
+        config = self.agent_config_store.load()
+        if not config.enabled:
+            raise PreflightError("Enable the Agent before resending a reply.")
+        store = AgentSessionStore(self.agent_config_store.layout.root)
+        channel = AgentFeishuChannel.for_resend(config)
+        claimed = store.claim_failed_reply(workspace_id, run_id, config.feishu_app_id)
+        if claimed is None:
+            raise PreflightError("The reply or its Feishu access has changed. Refresh the page.")
+        message, text = claimed
+        delivery = asyncio.run(send_reply(channel, message, text))
+        store.record_reply(run_id, delivery)
+        return replace(detail, reply_status=delivery)
 
     def start_scan(self, workspace_id: UUID) -> ScanRun:
         """Start a manual Auto Scan even when its schedule is disabled."""

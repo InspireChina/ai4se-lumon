@@ -119,6 +119,15 @@ describe("Dashboard API", () => {
     expect(fetchMock).toHaveBeenCalledWith("/api/workspaces/workspace-1/conversations/run%20%26%20one", { headers: { Accept: "application/json" } });
   });
 
+  it("requests a resend by run ID with no client-provided message or route", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, text: async () => "{}" });
+    vi.stubGlobal("fetch", fetchMock);
+    await dashboardApi.resendReply("workspace-1", "run & one");
+    expect(fetchMock).toHaveBeenCalledWith("/api/workspaces/workspace-1/conversations/run%20%26%20one/resend", {
+      method: "POST", headers: { Accept: "application/json" },
+    });
+  });
+
   it("loads and saves global Agent settings", async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce({

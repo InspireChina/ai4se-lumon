@@ -185,6 +185,7 @@ export interface SkillInventory {
 }
 
 export type ChatKind = "all" | "group" | "direct";
+export type ReplyStatus = "sent" | "failed" | "unknown";
 
 export interface ChatInteraction {
   run_id: string;
@@ -197,6 +198,7 @@ export interface ChatInteraction {
   input_preview: string;
   output_preview: string;
   status: string;
+  reply_status?: ReplyStatus | null;
   duration_seconds: number | null;
   trace_url: string | null;
 }
@@ -210,6 +212,7 @@ export interface ChatInteractionDetail {
   run_id: string;
   input_text: string;
   output_text: string;
+  reply_status?: ReplyStatus | null;
 }
 
 export type AgentReasoningEffort = string;
@@ -223,6 +226,8 @@ export interface ScenarioOverride {
 export type ScenarioOverrides = Partial<Record<AgentScenario, ScenarioOverride>>;
 
 export interface DeliveryRun {
+  recovery?: "interrupted" | "unconfirmed" | null;
+  stage_timings?: StageTiming<"discover" | "claim" | "implementation" | "verification" | "handoff">[];
   run_id: string;
   story_key: string;
   story_title: string;

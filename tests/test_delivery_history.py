@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -24,7 +26,7 @@ from lumon.delivery.model import (
     DeliveryRun,
     DeliveryState,
 )
-from lumon.delivery.scheduler import delivery_lock, delivery_receipt_lock
+from lumon.delivery.scheduler import delivery_lock, delivery_receipt_lock, execution_lock
 from lumon.delivery.service import DeliveryService
 from lumon.delivery.store import DeliveryRunStore
 from lumon.errors import PreflightError
@@ -64,6 +66,54 @@ def test_story_progress_is_durable_and_duplicate_start_preserves_history(tmp_pat
     with pytest.raises(PreflightError, match="finished"):
         service.fail(tmp_path, workspace_id, completed, "Must not overwrite.", phase="handoff")
     assert service.run_store.load(tmp_path, run.run_id).state == DeliveryState.COMPLETED
+
+
+def test_delivery_times_actual_stage_visits_even_after_activity_expires(tmp_path: Path) -> None:
+    workspace_id = uuid4()
+    settings = WorkspaceSettingsStore(tmp_path / "state")
+    settings.save(WorkspaceSettings(workspace_id, auto_delivery=AutoDeliverySettings(enabled=True)))
+    start = datetime(2026, 10, 7, tzinfo=UTC)
+    now = start + timedelta(seconds=4)
+    service = DeliveryService(settings_store=settings, now=lambda: now)
+    poll = DeliveryPoll("poll", workspace_id, DeliveryPollState.RUNNING, start)
+    service.run_store.save_poll(tmp_path, poll)
+    run = DeliveryRun.claim(
+        "story", "TEST-1", "Example", now=now, workspace_id=workspace_id, poll_id=poll.run_id
+    )
+    service.start(tmp_path, workspace_id, run)
+    for seconds, phase in (
+        (8, "implementation"),
+        (10, "implementation"),
+        (28, "verification"),
+        (40, "implementation"),
+        (55, "verification"),
+        (63, "handoff"),
+        (66, "publish"),
+    ):
+        now = start + timedelta(seconds=seconds)
+        run = service.progress(tmp_path, run, phase=phase, detail="Progress")
+    assert run.stage_timings[-1].started_at == start + timedelta(seconds=63)
+    assert run.stage_timings[-1].finished_at is None
+    now = start + timedelta(seconds=70)
+    service.complete(tmp_path, workspace_id, run, "Done")
+    directory = service.run_store.path_for(tmp_path, run.run_id)
+    (directory / "activity.json").unlink()
+    saved = service.run_store.load(tmp_path, run.run_id)
+    assert saved.attempt_started_at == start
+    assert saved.duration_seconds == 70
+    assert [
+        (visit.stage, (visit.finished_at - visit.started_at).total_seconds())
+        for visit in saved.stage_timings
+        if visit.finished_at
+    ] == [
+        ("discover", 4),
+        ("claim", 4),
+        ("implementation", 20),
+        ("verification", 12),
+        ("implementation", 15),
+        ("verification", 8),
+        ("handoff", 7),
+    ]
 
 
 def test_history_skips_unrelated_invalid_and_symlink_receipts(tmp_path: Path) -> None:
@@ -269,6 +319,9 @@ def test_dashboard_live_history_then_recovery_is_workspace_scoped(tmp_path: Path
         assert response.status_code == 200
         assert response.headers["cache-control"] == "no-store"
         assert [item["run_id"] for item in response.json()["runs"]] == [run.run_id]
+        assert response.json()["runs"][0]["stage_timings"] == [
+            {"stage": "claim", "started_at": "2026-10-07T00:00:00Z", "finished_at": None}
+        ]
         assert response.json()["polls"][0]["state"] == "running"
         events = client.get(f"/api/workspaces/{workspace_id}/deliveries/poll-1/activity")
         assert events.json()[0]["detail"] == "Checking Stories."
@@ -319,9 +372,12 @@ def test_legacy_delivery_receipts_remain_readable(tmp_path: Path) -> None:
     store.save(tmp_path, run)
     path = store.path_for(tmp_path, run.run_id) / "run.json"
     payload = json.loads(path.read_text())
-    del payload["poll_id"], payload["detail"]
+    del payload["poll_id"], payload["detail"], payload["stage_timings"]
     path.write_text(json.dumps(payload), encoding="utf-8")
-    assert store.load(tmp_path, run.run_id) == run
+    assert store.load(tmp_path, run.run_id) == replace(run, stage_timings=())
+    payload["stage_timings"] = [{"stage": "claim", "started_at": "invalid"}]
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    assert store.load(tmp_path, run.run_id) == replace(run, stage_timings=())
 
 
 @pytest.fixture
@@ -339,6 +395,163 @@ def history_context(tmp_path: Path) -> tuple[httpx.Client, DashboardService, Pat
     workspace_id = registry.list()[0].workspace_id
     dashboard = DashboardService(state_root=state, registry=registry, settings_store=settings)
     return cast(httpx.Client, TestClient(create_app(dashboard))), dashboard, workspace, workspace_id
+
+
+@pytest.mark.parametrize(
+    ("parent", "expected"),
+    [
+        (DeliveryPollState.FAILED, DeliveryState.FAILED),
+        (DeliveryPollState.STOPPED, DeliveryState.STOPPED),
+    ],
+)
+def test_full_refresh_repairs_running_story_after_parent_was_closed(
+    history_context: tuple[httpx.Client, DashboardService, Path, UUID],
+    parent: DeliveryPollState,
+    expected: DeliveryState,
+) -> None:
+    client, dashboard, workspace, owner = history_context
+    store = dashboard.delivery_service.run_store
+    start = datetime(2026, 10, 7, tzinfo=UTC)
+    end = start + timedelta(minutes=4)
+    poll = DeliveryPoll("poll", owner, parent, start, finished_at=end, detail="Original outcome")
+    run = DeliveryRun.claim(
+        "story", "TEST-1", "Test", now=start, workspace_id=owner, poll_id="poll"
+    )
+    run = replace(
+        run.with_progress("verification", "Smoke tests passed", start + timedelta(minutes=2)),
+        attempt=3,
+        attempt_started_at=start,
+        branch="codex/test",
+        worktree_snapshot="[]",
+        verification_summary="12 passed",
+        agent_session_id=str(uuid4()),
+        result_comment_id="801",
+        checkpoint="Verify remote before push",
+    )
+    done = replace(run, run_id="done", state=DeliveryState.COMPLETED, finished_at=end)
+    store.index(workspace)
+    store.save(workspace, run)
+    store.save(workspace, done)
+    store.save_poll(workspace, poll)
+    endpoint = f"/api/workspaces/{owner}/deliveries"
+    assert client.get(endpoint, params={"include_polls": "false"}).status_code == 200
+    assert store.load(workspace, run.run_id) == run
+    with delivery_receipt_lock(store.state_root, owner):
+        assert client.get(endpoint).status_code == 200
+        assert store.load(workspace, run.run_id) == run
+    response = client.get(endpoint).json()
+    recovered = store.load(workspace, run.run_id)
+    assert recovered == replace(
+        run,
+        state=expected,
+        recovery="interrupted" if parent == DeliveryPollState.FAILED else None,
+        reason=recovered.reason,
+        finished_at=end,
+        stage_timings=run.closed_timings(end),
+    )
+    if expected == DeliveryState.FAILED:
+        assert recovered.reason and "interrupted" in recovered.reason
+    assert store.load_poll(workspace, poll.run_id) == poll
+    assert store.load(workspace, done.run_id) == done
+    assert not (store.path_for(workspace, run.run_id) / "notifications.json").exists()
+    path = store.path_for(workspace, run.run_id) / "run.json"
+    inode = path.stat().st_ino
+    assert client.get(endpoint).json() == response
+    assert path.stat().st_ino == inode
+
+
+@pytest.mark.parametrize("stopping", [False, True])
+def test_refresh_recovers_only_after_the_worker_loses_its_inherited_lock(
+    history_context: tuple[httpx.Client, DashboardService, Path, UUID], stopping: bool
+) -> None:
+    client, dashboard, workspace, owner = history_context
+    store = dashboard.delivery_service.run_store
+    poll = DeliveryPoll("poll", owner, DeliveryPollState.RUNNING, datetime.now(UTC))
+    run = DeliveryRun.claim("story", "TEST-1", "Test", workspace_id=owner, poll_id=poll.run_id)
+    store.save_poll(workspace, poll)
+    store.set_control(workspace, poll.run_id, stopping=stopping)
+    store.save(workspace, run)
+    endpoint = f"/api/workspaces/{owner}/deliveries"
+    with execution_lock(store.state_root, owner) as fd:
+        assert fd is not None
+        worker = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.read()"],
+            pass_fds=(fd,),
+            stdin=subprocess.PIPE,
+        )
+    with worker:
+        try:
+            live = client.get(endpoint).json()["runs"][0]
+            assert live["state"] == "running" and live["recovery"] is None
+            assert live["stopping"] is stopping
+            assert store.load(workspace, run.run_id) == run
+        finally:
+            worker.kill()
+            worker.wait(timeout=5)
+    history = client.get(endpoint).json()
+    assert history["runs"][0]["state"] == ("stopped" if stopping else "failed")
+    assert history["runs"][0]["recovery"] == (None if stopping else "interrupted")
+    assert history["polls"][0]["state"] == history["runs"][0]["state"]
+    assert history["runs"][0]["finished_at"] is None
+
+
+def test_unconfirmed_ownership_is_a_warning_and_never_changes_the_receipt(
+    history_context: tuple[httpx.Client, DashboardService, Path, UUID],
+) -> None:
+    client, dashboard, workspace, owner = history_context
+    store = dashboard.delivery_service.run_store
+    now = datetime(2026, 10, 7, tzinfo=UTC)
+    store.save_poll(workspace, DeliveryPoll("foreign", uuid4(), DeliveryPollState.FAILED, now))
+    store.save_poll(workspace, DeliveryPoll("done", owner, DeliveryPollState.COMPLETED, now))
+    store.save_poll(
+        workspace, DeliveryPoll("earlier", owner, DeliveryPollState.FAILED, now, finished_at=now)
+    )
+    store.save_poll(workspace, DeliveryPoll("bad", owner, DeliveryPollState.FAILED, now))
+    (store.path_for(workspace, "bad") / "poll.json").write_text("{")
+    for key in ("missing", "foreign", "done", "bad", "standalone", "earlier"):
+        run = DeliveryRun.claim(
+            f"story-{key}",
+            "TEST-1",
+            "Test",
+            now=now + timedelta(hours=1),
+            workspace_id=owner,
+            poll_id=None if key == "standalone" else key,
+        )
+        store.save(workspace, run)
+    before = store.list(workspace)
+    runs = client.get(f"/api/workspaces/{owner}/deliveries").json()["runs"]
+    assert len(runs) == len(before) == 6
+    assert all(run["state"] == "running" and run["recovery"] == "unconfirmed" for run in runs)
+    assert all(run["stopping"] is None for run in runs)
+    assert store.list(workspace) == before
+
+
+def test_refresh_does_not_flag_a_new_attempt_started_after_recovery(
+    history_context: tuple[httpx.Client, DashboardService, Path, UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, dashboard, workspace, owner = history_context
+    store = dashboard.delivery_service.run_store
+    old = DeliveryRun.claim("story", "TEST-1", "Test", workspace_id=owner, poll_id="lost")
+    store.save_poll(
+        workspace, DeliveryPoll("lost", owner, DeliveryPollState.FAILED, old.started_at)
+    )
+    store.save(workspace, old)
+    store.index(workspace)
+    history = store.history
+
+    def read_history(root: Path) -> tuple[tuple[DeliveryRun, ...], tuple[DeliveryPoll, ...]]:
+        if store.load(root, old.run_id).state == DeliveryState.FAILED:
+            with execution_lock(store.state_root, owner):
+                store.save_poll(
+                    root, DeliveryPoll("new", owner, DeliveryPollState.RUNNING, datetime.now(UTC))
+                )
+                store.save(root, replace(old, attempt=2, poll_id="new"))
+        return history(root)
+
+    monkeypatch.setattr(store, "history", read_history)
+    story = client.get(f"/api/workspaces/{owner}/deliveries").json()["runs"][0]
+    assert story["attempt"] == 2 and story["state"] == "running" and story["recovery"] is None
 
 
 def test_story_preview_defers_recovery_but_full_history_checks_beyond_the_page(

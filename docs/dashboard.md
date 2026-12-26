@@ -184,7 +184,18 @@ settings. Other settings, including Feishu credentials, the default Workspace,
 and Langfuse configuration, still require `lumon agent stop` followed by
 `lumon agent start --background`.
 
-## Agent conversation trace links
+## Agent conversation history
+
+The **Status** column shows **Reply failed** when Feishu rejects an Agent reply.
+Expand the row to see the execution result and the saved reply. **Resend reply**
+sends that text to the original direct chat or group thread after checking the
+original access grants. It does not start another Agent run. Only answers
+accepted by Feishu enter the local conversation context.
+
+**Delivery unknown** means Lumon cannot confirm delivery, including after a
+timeout or a possible partial send. Check the chat before taking further action.
+Lumon does not resend these replies. Older records without a delivery status
+retain their original execution status and have no resend action.
 
 The Agent conversation table includes a **Langfuse** column. **View trace** opens
 that execution's private trace in a new tab; Langfuse project access is still
@@ -211,6 +222,13 @@ The page refreshes every three seconds. Each refresh checks local receipt
 files for changes and reuses unchanged records in memory. The Dashboard shows
 up to 50 Stories and 50 scheduler checks for the selected Workspace.
 Running elapsed times tick locally every second without extra API requests.
+The five stages in **Current progress** show time spent on the displayed attempt.
+For a scheduled first attempt, **Check Stories** runs from the parent poll start
+to the Story claim. Each subsequent stage starts when the Agent reports it.
+Repeated visits to a stage add up, and **Handoff** includes publishing.
+Resuming starts a new clock. Earlier stages skipped on that attempt show
+`—`. For older receipts, the Dashboard uses recorded activity timestamps and
+shows **Not recorded** when it cannot recover a duration.
 Only a running Story's active stage shows a sweeping line and spinner; terminal
 states stay static and retain their recorded duration. Reduced-motion preferences
 disable both animations. The sweep indicates activity, not a completion percentage.
@@ -248,13 +266,19 @@ The poll prompt tells the Agent to pass `--poll-id` to `lumon delivery start`,
 report `implementation`, `verification`, and `handoff` with
 `lumon delivery progress`, and record exactly one terminal outcome. A poll that
 returns without closing its claimed Story is failed, not reported as completed.
-Duplicate starts cannot overwrite a receipt. Dashboard history reads do not
-hold the Workspace execution lock. A separate receipt lock protects recovery
-when a poll still appears to be running. The initial request with
-`include_polls=false` skips recovery. The full request checks for interrupted
-polls across the entire history, including older checks outside the visible
-list. Recovery only updates local records and leaves an unknown interruption
-time unset.
+Duplicate starts cannot overwrite a receipt. On failure, Lumon saves the Story
+outcome before closing its poll. The initial request with `include_polls=false`
+only reads history. At poll startup and on full refresh, Lumon checks running
+Stories and polls beyond the visible list. Recovery requires both the Workspace
+execution lock and the receipt lock. A refresh skips recovery if either is busy.
+
+A running Story whose poll failed or lost its worker appears as **Interrupted**.
+A stopped poll or a pending stop request leaves the Story **Stopped**.
+If Lumon cannot verify the parent run, it shows a warning and leaves the Story
+unchanged. Recovery only updates local records and leaves an unknown end time
+unset. Use **Continue** to resume with the same branch, worktree and checkpoint.
+The Agent must check remote commits and Jira activity before repeating a push
+or transition. If their outcome is unclear, the Agent must wait for confirmation.
 
 Configure issue eligibility in the Workspace Jira trigger query. Choose Jira
 destinations under Auto Delivery. The built-in workflow handles execution.

@@ -10,7 +10,12 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from lumon.agents.agent.access import AccessKind, AccessStatus
-from lumon.delivery.model import DeliveryPollState, DeliveryState
+from lumon.delivery.model import (
+    DeliveryPollState,
+    DeliveryRecovery,
+    DeliveryStageTiming,
+    DeliveryState,
+)
 from lumon.flows.store import FlowRun
 from lumon.scan.model import IssueStatus, ScanJiraResult, ScanStageTiming
 from lumon.scenarios import AGENT_REASONING_EFFORT_PATTERN, ScenarioOverrides
@@ -390,6 +395,8 @@ class DeliveryRunResponse(StrictModel):
     duration_seconds: int | None
     attempt: int = 1
     attempt_started_at: datetime | None = None
+    stage_timings: tuple[DeliveryStageTiming, ...] = ()
+    recovery: DeliveryRecovery | None = None
     checkpoint: str | None = None
     stopping: bool | None = None
 

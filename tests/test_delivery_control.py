@@ -38,6 +38,7 @@ from lumon.delivery.service import DeliveryNotification, DeliveryService
 from lumon.errors import PreflightError
 from lumon.skills.installer import SkillInstaller
 from lumon.tools.jira_delivery import JiraDeliveryCandidate, JiraDeliveryTrigger
+from lumon.tools.storage import atomic_write
 from lumon.workspace.initializer import WorkspaceInitializer
 from lumon.workspace.model import InitRequest
 from lumon.workspace.registry import WorkspaceRegistry
@@ -129,12 +130,17 @@ def test_resume_preserves_attempt_checkpoint_and_rejects_stale_actions(
     assert resumed.checkpoint == run.checkpoint and resumed.result_comment_id == "50509"
     assert resumed.blocker_comment_id == "50601"
     assert resumed.started_at == run.started_at and resumed.attempt_started_at == poll.started_at
+    assert len(resumed.stage_timings) == 1
+    assert resumed.stage_timings[0].stage == "verification"
+    assert resumed.stage_timings[0].started_at == poll.started_at
+    assert resumed.stage_timings[0].finished_at is None
     newer = replace(run, run_id="newer", started_at=run.started_at + timedelta(seconds=1))
     service.run_store.save(workspace, newer)
     assert service.run_store.list(workspace)[0].run_id == run.run_id
     assert service.run_store.load(workspace, run.run_id) == resumed
     archive = service.run_store.path_for(workspace, run.run_id) / "attempt-1.json"
     assert json.loads(archive.read_text())["state"] == "blocked"
+    assert json.loads(archive.read_text())["stage_timings"][-1]["finished_at"] is not None
     assert json.loads(archive.read_text())["blocker_comment_id"] == "50601"
     with pytest.raises(PreflightError, match="Reuse the existing blocker comment"):
         save_checkpoint(service.run_store, workspace, run.run_id, blocker_comment_id="50602")
@@ -305,6 +311,7 @@ def test_dashboard_task_resumes_session_and_acknowledges_stop_only_after_cancell
         assert observed == ["started", "cancelled"]
         stopped = service.run_store.load(workspace, run.run_id)
         assert stopped.state == DeliveryState.STOPPED and stopped.attempt == 2
+        assert stopped.stage_timings[-1].finished_at == stopped.finished_at
         assert stopped.poll_id is not None
         assert (
             service.run_store.load_poll(workspace, stopped.poll_id).state
@@ -314,6 +321,74 @@ def test_dashboard_task_resumes_session_and_acknowledges_stop_only_after_cancell
             await task
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("failed_write", ["run.json", "poll.json"])
+def test_recovery_after_interrupted_failure_write_preserves_continuation(
+    lab: tuple[Path, Path, UUID, DeliveryService],
+    monkeypatch: pytest.MonkeyPatch,
+    failed_write: str,
+) -> None:
+    state, workspace, workspace_id, service = lab
+    store = service.run_store
+    run = replace(
+        blocked(workspace, workspace_id, service),
+        workspace_id=None,  # Legacy receipts acquire an owner on explicit continuation.
+        branch="feature/test",
+        verification_summary="12 tests passed",
+        worktree_snapshot=worktree_snapshot(workspace, "TEST-1"),
+        checkpoint="Check remote and Jira before retrying.",
+        result_comment_id="50509",
+    )
+    store.save(workspace, run)
+
+    def interrupt_write(path: Path, content: bytes) -> None:
+        if path.name == failed_write and json.loads(content)["state"] == "failed":
+            raise PreflightError("Simulated write interruption")
+        atomic_write(path, content)
+
+    class Runner:
+        async def run(self, root: Path, prompt: str, **kwargs: object) -> AgentResult:
+            current = store.load(root, run.run_id)
+            assert current.workspace_id == workspace_id
+            if current.attempt == 2:
+                return AgentResult(status="failed", failure_diagnostic="Agent exited")
+            assert current.attempt == 3 and current.recovery is None
+            assert current.branch == run.branch and current.checkpoint == run.checkpoint
+            assert current.result_comment_id == "50509"
+            assert current.verification_summary == run.verification_summary
+            assert "先核对远端提交" in prompt and "跳过已完成的推送和 Jira 流转" in prompt
+            assert "无法确认外部操作结果时，记录阻塞" in prompt
+            service.complete(root, workspace_id, current, "Verified", phase="handoff")
+            return AgentResult(status="succeeded", final_text="Done")
+
+    def resume(attempt: int) -> None:
+        asyncio.run(
+            resume_delivery(
+                workspace,
+                workspace_id,
+                run.run_id,
+                attempt=attempt,
+                state_root=state,
+                runner_factory=lambda _config: cast(AgentRunner, Runner()),
+            )
+        )
+
+    with monkeypatch.context() as fault:
+        fault.setattr("lumon.delivery.store.atomic_write", interrupt_write)
+        with pytest.raises(PreflightError, match="Simulated write interruption"):
+            resume(1)
+    before = store.load(workspace, run.run_id)
+    assert before.poll_id and store.load_poll(workspace, before.poll_id).state == "running"
+    assert before.state == ("running" if failed_write == "run.json" else "failed")
+    restarted = DashboardService(state_root=state)
+    stories, polls = restarted.deliveries(workspace_id)
+    assert len(stories) == 1 and stories[0].state == DeliveryState.FAILED
+    assert polls[0].state == DeliveryPollState.FAILED
+    assert stories[0].recovery == ("interrupted" if failed_write == "run.json" else None)
+    resume(2)
+    assert store.load(workspace, run.run_id).state == DeliveryState.COMPLETED
+    assert (store.path_for(workspace, run.run_id) / "attempt-2.json").exists()
 
 
 def test_resume_success_and_duplicate_effect_instructions(

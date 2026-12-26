@@ -54,7 +54,7 @@ class DeliveryIndex:
     def _current(self, db: sqlite3.Connection) -> bool:
         if self.marker.is_symlink():
             raise PreflightError("Unsafe Delivery index marker.")
-        if not self.marker.exists() or not db.execute("PRAGMA user_version").fetchone()[0]:
+        if not self.marker.exists() or db.execute("PRAGMA user_version").fetchone()[0] != 2:
             return False
         if not self.marker.is_file() or self.marker.stat().st_size != 16:
             return False
@@ -72,14 +72,19 @@ class DeliveryIndex:
                 CREATE TABLE IF NOT EXISTS metadata(generation BLOB, scope TEXT, after_key TEXT);
                 CREATE TABLE IF NOT EXISTS claims(
                     id TEXT PRIMARY KEY, story TEXT, workspace TEXT, url BLOB, poll TEXT,
-                    checked_scope TEXT, checked_revision TEXT, checked_at REAL);
+                    checked_scope TEXT, checked_revision TEXT, checked_at REAL, state TEXT);
                 CREATE INDEX IF NOT EXISTS story_idx ON claims(story);
                 CREATE INDEX IF NOT EXISTS poll_idx ON claims(poll);
                 CREATE TABLE IF NOT EXISTS polls(
                     id TEXT PRIMARY KEY, workspace TEXT, state TEXT, started TEXT);
                 CREATE INDEX IF NOT EXISTS recent_idx ON polls(workspace,state,started DESC,id);
-                PRAGMA user_version=1;
             """)
+            if "state" not in {row["name"] for row in db.execute("PRAGMA table_info(claims)")}:
+                db.execute("ALTER TABLE claims ADD COLUMN state TEXT")
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS running_claims ON claims(workspace,poll) "
+                "WHERE state='running'"
+            )
             db.execute("DELETE FROM claims")
             db.execute("DELETE FROM polls")
             db.execute("DELETE FROM metadata")
@@ -90,6 +95,7 @@ class DeliveryIndex:
             generation = uuid4().bytes
             atomic_write(self.marker, generation)
             db.execute("INSERT INTO metadata(generation) VALUES (?)", (generation,))
+            db.execute("PRAGMA user_version=2")
 
     @contextmanager
     def writing(self, receipt: DeliveryRun | DeliveryPoll) -> Generator[None]:
@@ -113,13 +119,15 @@ class DeliveryIndex:
         owner = str(receipt.workspace_id) if receipt.workspace_id else None
         if isinstance(receipt, DeliveryRun):
             db.execute(
-                "INSERT OR REPLACE INTO claims(id,story,workspace,url,poll) VALUES (?,?,?,?,?)",
+                "INSERT OR REPLACE INTO claims(id,story,workspace,url,poll,state) "
+                "VALUES (?,?,?,?,?,?)",
                 (
                     receipt.run_id,
                     receipt.story_key.upper(),
                     owner,
                     _url_hash(receipt.jira_url),
                     receipt.poll_id,
+                    receipt.state,
                 ),
             )
         elif receipt.state in {DeliveryPollState.RUNNING, DeliveryPollState.IDLE}:
@@ -135,13 +143,16 @@ class DeliveryIndex:
         else:
             db.execute("DELETE FROM polls WHERE id=?", (receipt.run_id,))
 
-    def running(self, workspace_id: UUID) -> tuple[str, ...]:
+    def recovery_candidates(self, workspace_id: UUID) -> tuple[str, ...]:
+        """A terminal poll can still own a running Story after an interrupted write."""
         with self._connect() as db:
             return tuple(
                 row[0]
                 for row in db.execute(
-                    "SELECT id FROM polls WHERE workspace=? AND state='running'",
-                    (str(workspace_id),),
+                    """SELECT id FROM polls WHERE workspace=? AND state='running'
+                    UNION SELECT poll FROM claims
+                    WHERE workspace=? AND state='running' AND poll IS NOT NULL""",
+                    (str(workspace_id), str(workspace_id)),
                 )
             )
 

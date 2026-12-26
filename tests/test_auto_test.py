@@ -47,9 +47,11 @@ from lumon.auto_test.model import (
     CaseResult,
     JiraInquiry,
     JiraReceipt,
+    JiraReply,
     ManualCheck,
     Observation,
     PollResult,
+    StageTiming,
     Step,
     StorySummary,
 )
@@ -2794,6 +2796,252 @@ def _replied_attempt(uid: UUID, jira: FakeJira, *, reviewed: bool = False) -> Ru
         comment_revision="revision",
     )
     return run.model_copy(update={"inquiry": inquiry, "jira": receipt})
+
+
+def test_jira_reply_survives_two_failed_logins_without_an_extra_attempt(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry, uid, _, _, _ = workspace
+    jira = FakeJira()
+    service = _service(registry, uid, jira)
+    store = service.store(uid)
+    source = _replied_attempt(uid, jira)
+    store.save(source)
+    jira.status = jira.blocked_target
+    monkeypatch.setattr("lumon.auto_test.jira.embed", AsyncMock())
+    prompts = _fixture_agent(monkeypatch, _report(_case("Save draft")))
+    runner = cast(Mock, auto_test.create_agent_runner).return_value
+    runner.is_authenticated.side_effect = [False, False, True]
+
+    for _ in range(2):
+        poll = asyncio.run(service.poll(uid))
+        assert poll.status == "failed" and "sign in" in poll.detail
+        assert store.list() == (source,)
+        assert not prompts and not jira.transitions and not jira.comment_writes
+
+    resumed = asyncio.run(service.poll(uid))
+    assert resumed.run_id and resumed.status == "ran"
+    child = store.load(resumed.run_id)
+    assert child.answered_run_id == source.run_id and child.reply_round == 1
+    assert child.acceptance_passed
+    assert asyncio.run(service.poll(uid)).status == "idle"
+    assert len(prompts) == 1 and "Draft 12" in prompts[0]
+    assert jira.transitions == ["qa", "done"] and len(store.list()) == 2
+    assert runner.is_authenticated.call_count == 3
+
+
+def test_jira_retest_rechecks_the_answer_after_login(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry, uid, _, _, _ = workspace
+    jira = FakeJira()
+    service = _service(registry, uid, jira)
+    store = service.store(uid)
+    source = _replied_attempt(uid, jira)
+    store.save(source)
+    jira.status = jira.blocked_target
+    prompts = _fixture_agent(monkeypatch)
+
+    def authenticate() -> bool:
+        jira.replies[0]["body"] = "Use draft 14 instead."
+        return True
+
+    runner = cast(Mock, auto_test.create_agent_runner).return_value
+    runner.is_authenticated.side_effect = authenticate
+    assert asyncio.run(service.poll(uid)).status == "idle"
+    assert not prompts and not jira.transitions and store.list() == (source,)
+    assert asyncio.run(service.poll(uid)).status == "ran"
+    assert len(prompts) == 1 and "Use draft 14 instead." in prompts[0]
+    assert "Draft 12" not in prompts[0]
+
+
+@pytest.mark.parametrize("failure", ["rejected", "unconfirmed", "readback", "not_applied"])
+def test_jira_retest_reconciles_claim_without_replaying_a_transition(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    registry, uid, _, _, _ = workspace
+
+    class ClaimJira(FakeJira):
+        async def _call(self, *arguments: str, timeout: float = 30) -> dict[str, object]:
+            if (
+                failure == "not_applied"
+                and not self.transitions
+                and arguments == ("transition", "--id", _KEY, "--transition-id", "qa")
+            ):
+                self.transitions.append("timeout")
+                raise JiraError("Connection lost before the transition reached Jira.")
+            return await super()._call(*arguments, timeout=timeout)
+
+        async def issue_status(self, key: str) -> str:
+            if failure == "readback" and self.status == self.qa_target and self.deny_read:
+                self.deny_read = False
+                raise JiraError("Read denied after successful write.", rejected=True)
+            return await super().issue_status(key)
+
+    jira = ClaimJira()
+    jira.deny_read = True
+    service = _service(registry, uid, jira)
+    store = service.store(uid)
+    source = _replied_attempt(uid, jira)
+    store.save(source)
+    jira.status = jira.blocked_target
+    if failure in ("rejected", "unconfirmed"):
+        jira.transition_failure = failure
+    monkeypatch.setattr("lumon.auto_test.jira.embed", AsyncMock())
+    prompts = _fixture_agent(monkeypatch, _report(_case("Save draft")))
+
+    assert asyncio.run(service.poll(uid)).status == "failed"
+    saved = store.load(source.run_id)
+    assert saved.inquiry == source.inquiry and len(store.list()) == 1
+    assert not prompts and not jira.comment_writes and len(jira.transitions) == 1
+    pending = saved.retest_claim
+    if failure == "rejected":
+        assert pending is None
+        # Another worker owns a subsequent QA transition after a definitive rejection.
+        jira.status = jira.qa_target
+        assert asyncio.run(service.poll(uid)).status == "idle"
+        jira.status = jira.blocked_target
+    elif failure == "not_applied":
+        assert pending and jira.status == jira.blocked_target
+        store.directory(pending.run_id).mkdir()
+    else:
+        assert pending and jira.status == jira.qa_target
+        jira.eligible = []
+        assert asyncio.run(service.poll(uid)).status == "idle"
+        jira.eligible = [_KEY]
+        jira.replies[0]["body"] = "Different answer"
+        assert asyncio.run(service.poll(uid)).status == "idle"
+        jira.replies[0]["body"] = "Draft 12"
+    assert not prompts and len(jira.transitions) == 1
+    jira.transition_failure = None
+    restarted = auto_test.AutoTestService(registry, jira=lambda site: jira)
+    resumed = asyncio.run(restarted.poll(uid))
+    assert resumed.run_id and (not pending or resumed.run_id == pending.run_id)
+    child = store.load(resumed.run_id)
+    assert child.acceptance_passed and child.reply_round == 1
+    before_retry = {"not_applied": ["timeout"], "rejected": ["qa"]}
+    assert jira.transitions == [*before_retry.get(failure, []), "qa", "done"]
+    saved = store.load(source.run_id)
+    assert saved.retest_claim and saved.retest_claim.run_id == resumed.run_id
+    assert saved.inquiry and saved.inquiry.reviewed_digest == saved.retest_claim.digest
+    assert not pending or saved.inquiry.reviewed_digest == pending.digest
+    assert asyncio.run(restarted.poll(uid)).status == "idle"
+    assert len(prompts) == 1 and len(store.list()) == 2
+
+
+@pytest.mark.parametrize("interruption", ["before_child", "before_answers", "before_execution"])
+def test_jira_retest_recovers_a_claim_interrupted_before_execution(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+    interruption: str,
+) -> None:
+    registry, uid, _, _, _ = workspace
+    jira = FakeJira()
+    service = _service(registry, uid, jira)
+    store = service.store(uid)
+    source = _replied_attempt(uid, jira)
+    store.save(source)
+    jira.status = jira.blocked_target
+    monkeypatch.setattr("lumon.auto_test.jira.embed", AsyncMock())
+    prompts = _fixture_agent(monkeypatch, _report(_case("Save draft")))
+    original = auto_test.RunStore.save
+    claimed_ids: list[UUID] = []
+
+    def save(target: auto_test.RunStore, run: RunReceipt) -> None:
+        if run.phase == "preparing":
+            claimed_ids.append(run.run_id)
+            if interruption == "before_child":
+                raise asyncio.CancelledError
+        if run.inquiry and run.inquiry.reviewed_digest:
+            if interruption == "before_answers":
+                raise asyncio.CancelledError
+            original(target, run)
+            raise asyncio.CancelledError
+        original(target, run)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(auto_test.RunStore, "save", save)
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(service.poll(uid))
+    assert jira.transitions == ["qa"] and not prompts and not jira.comment_writes
+    restarted = auto_test.AutoTestService(registry, jira=lambda site: jira)
+    restarted.history(uid)
+    poll = asyncio.run(restarted.poll(uid))
+    assert poll.run_id and claimed_ids == [poll.run_id]
+    assert store.load(poll.run_id).acceptance_passed
+    assert len(store.list()) == 2 and jira.transitions == ["qa", "done"]
+    assert len(prompts) == 1 and "Draft 12" in prompts[0]
+
+
+def test_jira_retest_never_replays_an_interrupted_agent(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry, uid, _, _, _ = workspace
+    jira = FakeJira()
+    service = _service(registry, uid, jira)
+    store = service.store(uid)
+    source = _replied_attempt(uid, jira)
+    store.save(source)
+    jira.status = jira.blocked_target
+    runner = Mock(run=AsyncMock(side_effect=asyncio.CancelledError))
+    monkeypatch.setattr(auto_test, "create_agent_runner", Mock(return_value=runner))
+
+    poll = asyncio.run(service.poll(uid))
+    assert poll.run_id and store.load(poll.run_id).status == "interrupted"
+    assert asyncio.run(service.poll(uid)).status == "idle"
+    assert len(store.list()) == 2 and jira.transitions == ["qa"]
+    runner.run.assert_awaited_once()
+
+
+@pytest.mark.parametrize("history", ["login", "later", "testing", "unverified"])
+def test_jira_retest_recovers_only_a_proven_legacy_login_failure(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+    history: str,
+) -> None:
+    registry, uid, _, _, _ = workspace
+    jira = FakeJira()
+    service = _service(registry, uid, jira)
+    store = service.store(uid)
+    source = _replied_attempt(uid, jira, reviewed=True)
+    assert source.inquiry
+    saved_body = "Draft 12" if history != "unverified" else "Wrong snapshot"
+    source = source.model_copy(
+        update={
+            "inquiry": source.inquiry.model_copy(
+                update={"replies": (JiraReply(comment_id="201", body=saved_body),)}
+            )
+        }
+    )
+    store.save(source)
+    stage = "testing" if history == "testing" else "preflight"
+    attempt = _blocked_attempt(uid).model_copy(
+        update={
+            "answered_run_id": source.run_id,
+            "reply_round": 1,
+            "detail": "Install and sign in to Codex CLI.",
+            "stage_timings": (StageTiming(stage=stage, started_at=datetime.now(UTC)),),
+            "jira": JiraReceipt(status="published", comment_id="101", comment_revision="old"),
+        }
+    )
+    store.save(attempt)
+    if history == "later":
+        store.save(_blocked_attempt(uid))
+    jira.status = jira.blocked_target
+    monkeypatch.setattr("lumon.auto_test.jira.embed", AsyncMock())
+    prompts = _fixture_agent(monkeypatch, _report(_case("Save draft")))
+    result = asyncio.run(service.poll(uid))
+    if history != "login":
+        assert result.status == "idle" and not prompts and not jira.transitions
+        return
+    assert result.run_id and result.run_id != attempt.run_id
+    child = store.load(result.run_id)
+    assert child.answered_run_id == source.run_id and child.reply_round == 1
+    assert store.load(attempt.run_id) == attempt
+    assert asyncio.run(service.poll(uid)).status == "idle"
+    assert len(prompts) == 1 and "Draft 12" in prompts[0] and child.acceptance_passed
 
 
 @pytest.mark.parametrize("change", ["status", "returned", "jql", "reply", "reviewed"])

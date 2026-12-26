@@ -11,8 +11,11 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
+from unittest.mock import AsyncMock
+from uuid import UUID
 
 import pytest
+from fastapi.testclient import TestClient
 
 from lumon.agents.agent.config import AgentConfig, AgentConfigStore
 from lumon.agents.agent.feishu import AgentFeishuChannel, MessageHandler, RecallHandler
@@ -37,6 +40,9 @@ from lumon.agents.agent.runner import (
 from lumon.agents.agent.service import AgentService
 from lumon.agents.agent.session_store import AgentSessionStore
 from lumon.capabilities.catalog import CapabilityCatalog
+from lumon.dashboard.chat_history import AgentChatHistory
+from lumon.dashboard.routes import create_app
+from lumon.dashboard.service import DashboardService
 from lumon.errors import AgentRuntimeError
 from lumon.observability import (
     AgentTrace,
@@ -902,11 +908,12 @@ def test_service_records_feishu_reply_failure_without_changing_agent_result(
     channel = FakeChannel(config)
     channel.fail_replies = True
     telemetry = RecordingTelemetry()
+    runner = FakeRunner()
     service = AgentService(
         config_store=config_store,
         registry=WorkspaceRegistry(state_root),
         session_store=store,
-        agent_runner=FakeRunner(),
+        agent_runner=runner,
         channel=channel,
         telemetry=telemetry,
     )
@@ -932,6 +939,14 @@ def test_service_records_feishu_reply_failure_without_changing_agent_result(
         "delivered": False,
         "error_code": "feishu_reply_failed",
     }
+    (item,) = AgentChatHistory(state_root).conversations(workspace_id).items
+    assert (item.status, item.reply_status) == ("succeeded", "failed")
+    assert item.output_preview == runner.next_final_text
+    session_id = store.get_or_create_session(message).session_id
+    assert [entry.direction for entry in store.load_history(session_id)] == ["inbound"]
+    assert store.recover_pending() == ()
+    asyncio.run(run())
+    assert len(runner.prompts) == 1
     asyncio.run(service.stop())
 
 
@@ -1123,6 +1138,172 @@ def reload_message(event_id: str, *, chat_id: str = "oc-reload") -> InboundMessa
         sender_id="ou-1",
         sender_type="user",
     )
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_unconfirmed_final_reply_is_not_replayed_after_restart(
+    reload_runtime: ReloadRuntime, monkeypatch: pytest.MonkeyPatch, interrupted: bool
+) -> None:
+    runtime = reload_runtime
+    service = runtime.service
+    workspace = service.registry.list()[0].workspace_id
+    history = AgentChatHistory(service.registry.layout.root)
+    store = service.session_store
+    request = reload_message("uncertain")
+
+    async def reply(message: InboundMessage, text: str) -> None:
+        if text != "Workspace 已检查":
+            return
+        if interrupted:
+            raise asyncio.CancelledError
+        raise TimeoutError
+
+    monkeypatch.setattr(runtime.channel, "reply", reply)
+
+    async def run() -> None:
+        await service.handle_message(request)
+        await service.wait_for_idle()
+        await service.stop()
+
+    asyncio.run(run())
+    (item,) = history.conversations(workspace).items
+    assert (item.status, item.reply_status) == ("succeeded", "unknown")
+    assert runtime.telemetry.traces[0].finished == (
+        "failed",
+        "feishu_reply_unknown",
+        "Workspace 已检查",
+    )
+    reopened = AgentSessionStore(db_path=store.path)
+    assert reopened.recover_pending() == ()
+    assert reopened.claim_failed_reply(workspace, item.run_id, "cli_test") is None
+    session = reopened.get_or_create_session(request)
+    assert [entry.direction for entry in reopened.load_history(session.session_id)] == ["inbound"]
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+def test_failure_notice_delivery_is_independent_of_execution(
+    reload_runtime: ReloadRuntime, rejected: bool
+) -> None:
+    runtime = reload_runtime
+    service = runtime.service
+    service.agent_runner = ProviderFailingRunner()
+    runtime.channel.fail_replies = rejected
+    request = reload_message("failed")
+
+    async def run() -> None:
+        await service.handle_message(request)
+        await service.wait_for_idle()
+        await service.stop()
+
+    asyncio.run(run())
+    workspace = service.registry.list()[0].workspace_id
+    history = AgentChatHistory(service.registry.layout.root)
+    (item,) = history.conversations(workspace).items
+    assert item.status == "failed" and item.reply_status == ("failed" if rejected else "sent")
+    assert item.output_preview.startswith("Agent 暂时无法完成")
+    assert "secret-value" not in item.output_preview
+    if rejected:
+        retry = service.session_store.claim_failed_reply(workspace, item.run_id, "cli_test")
+        assert retry is not None and retry[1] == item.output_preview
+    else:
+        assert runtime.channel.replies == [item.output_preview]
+
+
+@pytest.mark.parametrize("group", [False, True])
+def test_dashboard_resends_the_saved_reply_once_without_running_agent(
+    reload_runtime: ReloadRuntime, monkeypatch: pytest.MonkeyPatch, group: bool
+) -> None:
+    runtime = reload_runtime
+    service = runtime.service
+    store = service.session_store
+    runtime.channel.fail_replies = True
+    message = reload_message("resend")
+    if group:
+        message = replace(message, chat_type="group", mentioned_agent=True, thread_id="thread")
+
+    async def run() -> None:
+        await service.handle_message(message)
+        await service.wait_for_idle()
+        await service.stop()
+
+    asyncio.run(run())
+    workspace = service.registry.list()[0].workspace_id
+    dashboard = DashboardService(registry=service.registry)
+    client = TestClient(create_app(dashboard))
+    (item,) = dashboard.chat_history.conversations(workspace).items
+    assert (item.status, item.reply_status) == ("succeeded", "failed")
+    base = f"/api/workspaces/{workspace}/conversations/{item.run_id}"
+    assert client.get(base).json()["reply_status"] == "failed"
+    # A second Dashboard request can race the original HTTP response.
+    other_store = AgentSessionStore(db_path=store.path)
+    assert other_store.claim_failed_reply(UUID(int=0), item.run_id, "cli_test") is None
+    assert other_store.claim_failed_reply(workspace, item.run_id, "other-app") is None
+
+    async def during_send(message: InboundMessage, text: str) -> None:
+        assert other_store.claim_failed_reply(workspace, item.run_id, "cli_test") is None
+
+    send = AsyncMock(side_effect=during_send)
+    monkeypatch.setattr(AgentFeishuChannel, "reply", send)
+    url = f"{base}/resend"
+    assert client.post(url, headers={"Origin": "https://other.example"}).status_code == 403
+    assert not send.called
+    response = client.post(url, json={"text": "different", "chat_id": "another"})
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json()["reply_status"] == "sent"
+    assert client.post(url).status_code == 409
+    send.assert_awaited_once()
+    target, answer = send.call_args.args
+    assert target.chat_id == message.chat_id and target.message_id == message.message_id
+    assert target.thread_id == message.thread_id and target.is_group == group
+    assert answer == "Workspace 已检查"
+    assert len(runtime.runners) == 1 and len(runtime.runners[0][1].prompts) == 1
+    session = store.get_or_create_session(message)
+    assert [entry.text for entry in store.load_history(session.session_id)] == [
+        message.text,
+        answer,
+    ]
+    (updated,) = dashboard.chat_history.conversations(workspace).items
+    assert updated == replace(item, reply_status="sent")
+
+
+@pytest.mark.parametrize("outcome", ["recalled", "revoked", "timeout", "disabled"])
+def test_resend_does_not_revive_stale_replies(
+    reload_runtime: ReloadRuntime, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    runtime = reload_runtime
+    service = runtime.service
+    store = service.session_store
+    message = reload_message("request")
+    runtime.channel.fail_replies = True
+
+    async def run() -> None:
+        await service.handle_message(message)
+        await service.wait_for_idle()
+        if outcome == "recalled":
+            await service.handle_recalled(RecalledMessage("recall", message.message_id))
+        await service.stop()
+
+    asyncio.run(run())
+    workspace = service.registry.list()[0].workspace_id
+    dashboard = DashboardService(registry=service.registry)
+    client = TestClient(create_app(dashboard))
+    run_id = runtime.telemetry.traces[0].arguments["run_id"]
+    url = f"/api/workspaces/{workspace}/conversations/{run_id}/resend"
+    send = AsyncMock(side_effect=TimeoutError())
+    monkeypatch.setattr(AgentFeishuChannel, "reply", send)
+    if outcome == "revoked":
+        assert store.access.update("cli_test", "user", message.sender_id, "ignored")
+        assert store.access.update("cli_test", "user", message.sender_id, "allowed")
+    elif outcome == "disabled":
+        runtime.config_store.save(replace(runtime.config, enabled=False))
+    elif outcome == "timeout":
+        assert client.post(url).json()["reply_status"] == "unknown"
+    assert client.post(url).status_code == 409
+    assert send.await_count == int(outcome == "timeout")
+    assert store.recover_pending() == ()
+    session = store.get_or_create_session(message)
+    assert all(item.direction == "inbound" for item in store.load_history(session.session_id))
 
 
 @pytest.mark.parametrize("missing_image", [False, True])

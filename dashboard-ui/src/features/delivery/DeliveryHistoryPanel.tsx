@@ -3,11 +3,11 @@ import { WorkflowStage, type StageState } from "../../shared/WorkflowStage";
 import { SectionTabs } from "../../shared/SectionTabs";
 import { Fragment, useEffect, useRef, useState } from "react";
 import { ApiError, dashboardApi } from "../../app/api";
+import { stageDuration } from "../../shared/duration";
 import { useI18n, type Translator } from "../../shared/i18n";
 import type { DeliveryActivity, DeliveryHistory, DeliveryPoll, DeliveryRun } from "../../shared/types";
 import { DeliveryRework, deliveryReworks } from "./DeliveryRework";
-
-const stages = ["discover", "claim", "implementation", "verification", "handoff"] as const;
+import { attemptStart, deliveryStage, deliveryTimings, stages } from "./deliveryTiming";
 
 export function DeliveryHistoryPanel({ workspaceId, onError }: {
   workspaceId: string; onError: (message: string | null) => void;
@@ -60,12 +60,11 @@ export function DeliveryHistoryPanel({ workspaceId, onError }: {
     : undefined;
   const currentActivity = useDeliveryActivity(workspaceId, current, onError);
   const inspectedActivity = useDeliveryActivity(workspaceId, inspected, onError);
-  const phase = current?.phase === "publish" ? "handoff" : current?.phase ?? "discover";
-  const stageIndex = stages.findIndex((stage) => stage === phase);
+  const startedAt = current ? attemptStart(current, history.polls) : "";
   const reworks = deliveryReworks(currentActivity);
-  const live = current?.state === "running";
+  const live = current !== undefined && isLive(current);
   const pollRunning = history.polls.some((poll) => poll.state === "running");
-  const hasRunning = history.runs.some((item) => item.state === "running") || pollRunning;
+  const hasRunning = history.runs.some(isLive) || pollRunning;
 
   useEffect(() => {
     if (!hasRunning) return;
@@ -91,7 +90,7 @@ export function DeliveryHistoryPanel({ workspaceId, onError }: {
     const expanded = item.run_id === selectedId;
     return <button type="button" className="delivery-inspect" aria-expanded={expanded}
       aria-label={t("autoDelivery.inspect") + " " + label} onClick={() => setSelectedId(expanded ? null : item.run_id)}>
-      <DeliveryStatus state={item.state} /><ChevronDown size={14} />
+      <DeliveryStatus item={item} /><ChevronDown size={14} />
     </button>;
   }
 
@@ -111,7 +110,7 @@ export function DeliveryHistoryPanel({ workspaceId, onError }: {
 
   function controlButton(item: DeliveryRun): React.JSX.Element | null {
     const action = item.state === "running" ? "stop" : "resume";
-    if (item.state === "completed" || (action === "stop" && item.stopping == null)) return null;
+    if (item.state === "completed" || item.recovery === "unconfirmed" || (action === "stop" && item.stopping == null)) return null;
     return <button className="button button-secondary" type="button" disabled={controlling !== null || deleting !== null || Boolean(item.stopping) || (action === "resume" && (loading !== null || hasRunning))} onClick={() => void control(item, action)}>
       {controlling === item.run_id || item.stopping ? <LoaderCircle size={14} className="spin" /> : action === "stop" ? <Square size={14} /> : <Play size={14} />}
       {t(item.stopping ? "autoDelivery.stopping" : `autoDelivery.${action}`)}
@@ -139,9 +138,9 @@ export function DeliveryHistoryPanel({ workspaceId, onError }: {
         <thead><tr><th scope="col">{t("autoDelivery.story")}</th><th scope="col">{t("autoScan.started")}</th><th scope="col">{t("autoScan.status")}</th><th scope="col">{t("autoScan.duration")}</th><th scope="col">{t("autoDelivery.actions")}</th></tr></thead>
         <tbody>{history.runs.length ? history.runs.map((item) => <Fragment key={item.run_id}><tr>
           <td className="delivery-story-cell"><StoryLink run={item} className="delivery-story-line" showKey={false} /><small className="muted delivery-story-metadata">{item.story_key}</small></td>
-          <td>{timeLabel(item.started_at)}</td>
+          <td>{timeLabel(attemptStart(item, history.polls))}</td>
           <td>{inspectButton(item, item.story_key)}</td>
-          <td>{duration(item, now)}</td>
+          <td>{duration(item, now, attemptStart(item, history.polls))}</td>
           <td><div className="panel-actions">{item.state !== "running" && controlButton(item)}<button className="button button-secondary delivery-history-delete" title={t("autoDelivery.delete")} type="button" aria-label={`${t("autoDelivery.delete")} ${item.story_key}`} disabled={loading !== null || deleting !== null || controlling !== null || item.state === "running" || pollRunning} onClick={() => void deleteHistory(item)}>
             {deleting === item.run_id ? <LoaderCircle size={14} className="spin" /> : <Trash2 size={15} />}<span className="sr-only">{t("autoDelivery.delete")}</span>
           </button></div></td>
@@ -175,20 +174,11 @@ export function DeliveryHistoryPanel({ workspaceId, onError }: {
         : current ? <div className="delivery-progress-body">
           <div className="delivery-facts">
             <div><span>{t("autoDelivery.story")}</span><strong><StoryLink run={current} className="delivery-progress-story" /></strong></div>
-            <div><span>{t("autoScan.status")}</span><DeliveryStatus state={current.state} /></div>
-            <div><span>{t("autoScan.started")}</span><strong>{timeLabel(current.started_at)}</strong></div>
-            <div><span>{t("autoDelivery.attempt", { count: current.attempt ?? 1 })}</span><strong>{duration(current, now)}</strong></div>
+            <div><span>{t("autoScan.status")}</span><DeliveryStatus item={current} /></div>
+            <div><span>{t("autoScan.started")}</span><strong>{timeLabel(startedAt)}</strong></div>
+            <div><span>{t("autoDelivery.attempt", { count: current.attempt ?? 1 })}</span><strong>{duration(current, now, startedAt)}</strong></div>
           </div>
-          <ol className="delivery-stages" aria-label={t("autoDelivery.stages")}>
-            {stages.map((stage, index) => {
-              const active = index === stageIndex && current.state !== "completed";
-              let state: StageState = "pending";
-              if (current.state === "completed" || index < stageIndex) state = "complete";
-              else if (index === stageIndex) state = current.state;
-              else if (stage === "verification" && phase === "implementation" && reworks.length > 0 && live) state = "returned";
-              return <WorkflowStage key={stage} label={t(`autoDelivery.stage.${stage}`)} current={active} state={state} />;
-            })}
-          </ol>
+          <DeliveryStages run={current} activity={currentActivity} startedAt={startedAt} now={now} />
           <DeliveryRework run={current} reworks={reworks} timeLabel={timeLabel} />
           <DeliveryActivityDetails activity={currentActivity} live={live} timeLabel={timeLabel} />
         </div> : <p className="delivery-empty">{t("autoDelivery.noProgress")}</p>}
@@ -201,6 +191,34 @@ export function DeliveryHistoryPanel({ workspaceId, onError }: {
   </>;
 }
 
+function DeliveryStages({ run, activity, startedAt, now }: {
+  run: DeliveryRun; activity: DeliveryActivity[]; startedAt: string; now: number;
+}): React.JSX.Element {
+  const { t } = useI18n();
+  const timings = deliveryTimings(run, activity, startedAt);
+  const phase = deliveryStage(run.phase) ?? timings.at(-1)?.stage;
+  const currentIndex = stages.findIndex(stage => stage === phase);
+  const first = timings[0];
+  // A truncated log cannot prove that the earlier stages were skipped.
+  const resumed = (run.attempt ?? 1) > 1 && first && Date.parse(first.started_at) === Date.parse(startedAt);
+  const resumeIndex = resumed ? stages.indexOf(first.stage) : -1;
+
+  return <ol className="delivery-stages" aria-label={t("autoDelivery.stages")}>
+    {stages.map((stage, index) => {
+      const visits = timings.filter(entry => entry.stage === stage);
+      const active = index === currentIndex && run.state !== "completed";
+      let state: StageState = "pending";
+      if (!active && index < resumeIndex && !visits.length) state = "skipped";
+      else if (run.state === "completed" || index < currentIndex) state = "complete";
+      else if (active) state = run.recovery === "unconfirmed" ? "unknown" : run.state;
+      else if (visits.length) state = "returned";
+      const missing = state === "skipped" ? "—" : t("autoScan.stage.notRecorded");
+      const elapsed = state === "pending" ? undefined : stageDuration(visits, state === "running" ? now : undefined, missing);
+      return <WorkflowStage key={stage} label={t(`autoDelivery.stage.${stage}`)} current={active} state={state} duration={elapsed} />;
+    })}
+  </ol>;
+}
+
 function useDeliveryActivity(
   workspaceId: string, item: DeliveryRun | DeliveryPoll | undefined, onError: (message: string | null) => void,
 ): DeliveryActivity[] {
@@ -211,7 +229,7 @@ function useDeliveryActivity(
     let cancelled = false;
     const id = item.run_id;
     void dashboardApi.getDeliveryActivity(workspaceId, id).then((events) => {
-      if (!cancelled) setActivity({ id, events: events.sort((a, b) => a.at.localeCompare(b.at)).slice(-200) });
+      if (!cancelled) setActivity({ id, events: events.sort((a, b) => Date.parse(a.at) - Date.parse(b.at)).slice(-200) });
     }).catch((reason: unknown) => {
       if (!cancelled) onError(reason instanceof ApiError ? reason.message : t("app.dashboardRequestFailed"));
     });
@@ -220,9 +238,13 @@ function useDeliveryActivity(
   return activity && activity.id === item?.run_id ? activity.events : [];
 }
 
+function isLive(item: DeliveryRun | DeliveryPoll): boolean {
+  return item.state === "running" && !("recovery" in item && item.recovery === "unconfirmed");
+}
+
 function latestDeliveryRun(runs: DeliveryRun[]): DeliveryRun | undefined {
   const latest = [...runs].sort((a, b) => Date.parse(b.attempt_started_at ?? b.started_at) - Date.parse(a.attempt_started_at ?? a.started_at));
-  return latest.find((run) => run.state === "running") ?? latest[0];
+  return latest.find(isLive) ?? latest[0];
 }
 
 function DeliveryInspection({ run, activity, timeLabel, onClose }: {
@@ -283,20 +305,24 @@ function StoryLink({ run, className, showKey = true }: {
   return run.jira_url ? <a className={className} title={label} href={run.jira_url} target="_blank" rel="noreferrer">{content}</a> : <span className={className} title={label}>{content}</span>;
 }
 
-function DeliveryStatus({ state }: { state: DeliveryRun["state"] | DeliveryPoll["state"] }): React.JSX.Element {
+function DeliveryStatus({ item }: { item: DeliveryRun | DeliveryPoll }): React.JSX.Element {
   const { t } = useI18n();
-  const tones = { completed: "ready", failed: "danger", running: "live", idle: "neutral", stopped: "neutral", blocked: "warning" };
+  const state = "story_key" in item ? item.recovery ?? item.state : item.state;
+  const tones = { completed: "ready", failed: "danger", running: "live", idle: "neutral", stopped: "neutral", blocked: "warning", interrupted: "warning", unconfirmed: "warning" };
   const tone = tones[state];
   return <span className={`status-pill status-${tone}`}>{t(`autoDelivery.status.${state}`)}</span>;
 }
 
 function stageLabel(phase: string, t: Translator): string {
-  const stage = stages.find((value) => value === (phase === "publish" ? "handoff" : phase));
+  const stage = deliveryStage(phase);
   return stage ? t(`autoDelivery.stage.${stage}`) : phase;
 }
 
-function duration(run: DeliveryRun | DeliveryPoll, now: number): string {
-  const startedAt = "attempt_started_at" in run ? run.attempt_started_at ?? run.started_at : run.started_at;
-  const seconds = run.state === "running" ? Math.max(0, Math.floor((now - Date.parse(startedAt)) / 1000)) : run.duration_seconds;
+function duration(run: DeliveryRun | DeliveryPoll, now: number, startedAt = run.started_at): string {
+  let seconds = run.duration_seconds;
+  if (isLive(run)) seconds = Math.max(0, Math.floor((now - Date.parse(startedAt)) / 1000));
+  else if (run.finished_at && Date.parse(startedAt) < Date.parse(run.started_at)) {
+    seconds = Math.floor((Date.parse(run.finished_at) - Date.parse(startedAt)) / 1000);
+  }
   return seconds === null ? "—" : `${Math.floor(seconds / 60)}m${seconds % 60}s`;
 }

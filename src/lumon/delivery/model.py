@@ -5,8 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict
 
 from lumon.tools.safety import sanitize_command, sanitize_output
 
@@ -18,6 +21,9 @@ class DeliveryEvent(StrEnum):
     DEV_DONE = "delivery.dev_done"
     FAILED = "delivery.failed"
     BLOCKED = "delivery.blocked"
+
+
+type DeliveryRecovery = Literal["interrupted", "unconfirmed"]
 
 
 class DeliveryState(StrEnum):
@@ -93,6 +99,24 @@ class DeliveryResult:
     verification_summary: str | None = None
 
 
+class DeliveryStageTiming(BaseModel):
+    """One visit to a stage, independent of the bounded activity log."""
+
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+
+    stage: Literal["discover", "claim", "implementation", "verification", "handoff"]
+    started_at: AwareDatetime
+    finished_at: AwareDatetime | None = None
+
+
+def start_stage(phase: str, at: datetime) -> tuple[DeliveryStageTiming, ...]:
+    stage = "handoff" if phase == "publish" else phase
+    if stage in ("discover", "claim", "implementation", "verification", "handoff"):
+        return (DeliveryStageTiming(stage=stage, started_at=at),)
+    # Old failure receipts can have a free-form phase when resumed.
+    return ()
+
+
 @dataclass(frozen=True, slots=True)
 class DeliveryRun:
     """The state needed to render and persist a Delivery lifecycle."""
@@ -121,6 +145,8 @@ class DeliveryRun:
     result_comment_id: str | None = None
     jira_reentry_id: str | None = None
     blocker_comment_id: str | None = None
+    stage_timings: tuple[DeliveryStageTiming, ...] = ()
+    recovery: DeliveryRecovery | None = None
 
     def __post_init__(self) -> None:
         self._sanitize()
@@ -196,7 +222,21 @@ class DeliveryRun:
             workspace_id=workspace_id,
             jira_url=jira_url,
             poll_id=poll_id,
+            stage_timings=start_stage("claim", timestamp),
         )
+
+    def closed_timings(self, at: datetime) -> tuple[DeliveryStageTiming, ...]:
+        if not self.stage_timings or self.stage_timings[-1].finished_at is not None:
+            return self.stage_timings
+        last = self.stage_timings[-1].model_copy(update={"finished_at": at})
+        return (*self.stage_timings[:-1], last)
+
+    def with_progress(self, phase: str, detail: str, at: datetime) -> DeliveryRun:
+        timings = self.stage_timings
+        stage = "handoff" if phase == "publish" else phase
+        if not timings or timings[-1].stage != stage:
+            timings = (*self.closed_timings(at), *start_stage(stage, at))
+        return replace(self, phase=phase, detail=detail, stage_timings=timings)
 
     def with_result(
         self,
@@ -221,6 +261,7 @@ class DeliveryRun:
             state=result.state,
             phase=result.phase,
             finished_at=finished_at if terminal else None,
+            stage_timings=self.closed_timings(finished_at) if terminal else self.stage_timings,
             repository=repository if repository is not None else self.repository,
             branch=branch if branch is not None else self.branch,
             pull_request_url=(

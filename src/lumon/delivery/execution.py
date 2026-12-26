@@ -237,6 +237,10 @@ async def _interruptible_poll(
 
 
 def _fail_poll(workspace: Path, poll: DeliveryPoll, service: DeliveryService, detail: str) -> None:
+    # Keep the poll recoverable if a Story write or notification is interrupted.
+    for run in service.run_store.for_poll(workspace, poll.run_id):
+        if run.workspace_id == poll.workspace_id and run.state == DeliveryState.RUNNING:
+            service.fail(workspace, poll.workspace_id, run, detail, phase=run.phase)
     service.run_store.save_poll(
         workspace,
         replace(
@@ -246,9 +250,6 @@ def _fail_poll(workspace: Path, poll: DeliveryPoll, service: DeliveryService, de
             detail=detail,
         ),
     )
-    for run in service.run_store.for_poll(workspace, poll.run_id):
-        if run.state == DeliveryState.RUNNING:
-            service.fail(workspace, poll.workspace_id, run, detail, phase=run.phase)
 
 
 async def _execute_poll(
