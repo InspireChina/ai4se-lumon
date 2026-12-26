@@ -612,6 +612,25 @@ def test_attachment_retry_and_evidence_integrity(worker: RunControl) -> None:
     asyncio.run(check())
 
 
+def test_accepts_unhyphenated_ac_ids_end_to_end(worker: RunControl) -> None:
+    async def check() -> None:
+        uid = worker.run.run_id
+        async with worker.listen():
+            await asyncio.to_thread(send, uid, _FILE.model_copy(update={"ac": ("AC1",)}))
+            payload = _submit()
+            report = dict(payload.report) if isinstance(payload.report, dict) else {}
+            report["criteria"] = [{"id": "AC1", "quote": "Draft is visible."}]
+            cases = report["cases"]
+            assert isinstance(cases, list) and isinstance(cases[0], dict)
+            report["cases"] = [{**cases[0], "ac_refs": ["AC1"]}]
+            await asyncio.to_thread(send, uid, Submit(report=report))
+        assert worker.run.report is not None
+        assert worker.run.report.criteria[0].id == "AC1"
+        assert worker.run.artifacts[0].ac_refs == ("AC1",)
+
+    asyncio.run(check())
+
+
 def test_qa_variables_are_private_to_worker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

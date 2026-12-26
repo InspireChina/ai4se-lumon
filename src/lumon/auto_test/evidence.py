@@ -14,6 +14,7 @@ from pydantic import Field, JsonValue, TypeAdapter, ValidationError
 from lumon.auto_test.config import ProfileName
 from lumon.auto_test.diagnostics import TestRedactor, redact_diagnostic
 from lumon.auto_test.model import (
+    AC_ID_PATTERN,
     Artifact,
     BackendEvidenceRecord,
     CasePlatform,
@@ -39,7 +40,7 @@ class Attachment(Record):
     step: int | None = Field(default=None, ge=1, le=12)
     attempt: int = Field(default=1, ge=1, le=999)
     purpose: EvidencePurpose = "acceptance"
-    ac: tuple[Annotated[str, Field(pattern=r"^AC-[1-9][0-9]*$")], ...] = Field(
+    ac: tuple[Annotated[str, Field(pattern=AC_ID_PATTERN)], ...] = Field(
         min_length=1, max_length=12
     )
 

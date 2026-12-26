@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 from lumon.auto_test.config import Platform, ProfileName
 
 ISSUE_PATTERN = r"^[A-Z][A-Z0-9_]*-[1-9][0-9]*$"
+AC_ID_PATTERN = r"^AC-?[1-9][0-9]*$"
 CasePlatform = Platform | Literal["backend"]
 BackendEvidenceSource = Literal["api", "database", "log", "job", "k8s", "jenkins", "other"]
 CaseStatus = Literal["passed", "failed", "review", "blocked", "not_run"]
@@ -25,7 +26,7 @@ class Record(BaseModel):
 
 
 class AcceptanceCriterion(Record):
-    id: Annotated[str, Field(pattern=r"^AC-[1-9][0-9]*$")]
+    id: Annotated[str, Field(pattern=AC_ID_PATTERN)]
     quote: Text
     gap: str | None = None
 
