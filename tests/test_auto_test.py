@@ -2958,6 +2958,10 @@ def test_agent_prepares_selected_platform_and_submits_evidence(
         assert "步骤序号" in prompt and "自行安装依赖" in prompt and "独立临时目录" in prompt
         assert "自主恢复" in prompt and "AC1" in prompt and "### 可用 Flows" in prompt
         assert "授权界面或 API" in prompt and "后端与 API 验收" in prompt
+        assert "项目技术栈" in prompt and "自主选择或组合测试工具" in prompt
+        assert "优先复用" in prompt and "现有测试覆盖不足" in prompt
+        assert "无需为选择框架额外拉取源码或重新构建" in prompt
+        assert "换用 Computer Use" in prompt
         reference = Path(targets[2]["fetch_url_file"])
         files.append(reference)
         assert reference.parent != inbox and reference.stat().st_mode & 0o077 == 0
