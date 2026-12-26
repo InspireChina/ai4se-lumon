@@ -11,6 +11,9 @@ export const changelog: Series[] = [
   {
     version: "2.9", firstReleased: "2026-12-17",
     highlights: [
+      { en: "Search the compact repository list by name or branch and filter by Auto Scan or Auto Delivery status",
+        "zh-CN": "在紧凑的仓库列表中按名称或分支搜索，按 Auto Scan 或 Auto Delivery 启用状态筛选",
+        "zh-TW": "在緊湊的儲存庫清單中依名稱或分支搜尋，依 Auto Scan 或 Auto Delivery 啟用狀態篩選" },
       { en: "Read each Feishu message and Agent reply together and expand the row to see the full exchange",
         "zh-CN": "在 Agent 对话记录中同时预览飞书消息和回复，展开整行即可查看全文",
         "zh-TW": "在 Agent 對話記錄中同時預覽飛書訊息和回覆，展開整列即可查看全文" },

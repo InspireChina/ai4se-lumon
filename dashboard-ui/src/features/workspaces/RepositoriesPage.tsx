@@ -1,10 +1,11 @@
-import { Check, LoaderCircle, Plus, RefreshCw, Search } from "lucide-react";
+import { Check, Github, LoaderCircle, Plus, RefreshCw, Search } from "lucide-react";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { dashboardApi } from "../../app/api";
 import { DashboardIcon } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import type { RemoteRepository, WorkspaceOverview } from "../../shared/types";
 import "./RepositoriesPage.css";
+import { WorkspaceRepositoryList } from "./WorkspaceRepositoryList";
 import { useRepositoryCatalog } from "./useRepositoryCatalog";
 
 type Scope = { name: string; auto_scan: boolean; auto_delivery: boolean };
@@ -38,6 +39,28 @@ export function RepositoriesPage({ overview, onRefresh, onDirtyChange, onNotice 
   const [sourceError, setSourceError] = useState("");
   const { results, setResults, query, setQuery, loading, hasMore, search, loadMore, error: searchError } = useRepositoryCatalog(host, "");
   const catalogError = sourceError || searchError;
+  const searchInput = useRef<HTMLInputElement>(null);
+  const scopesByName = new Map(scopes.map(scope => [scope.name, scope]));
+  const repositories = overview.repositories.map(item => {
+    const scope = scopesByName.get(item.name);
+    return {
+      ...item, branch: targetBranches[item.name] ?? item.branch,
+      auto_scan: scope?.auto_scan ?? item.auto_scan ?? true,
+      auto_delivery: scope?.auto_delivery ?? item.auto_delivery ?? true,
+    };
+  });
+
+  useEffect(() => {
+    function focusSearch(event: globalThis.KeyboardEvent) {
+      if (event.key !== "/" || event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey || event.isComposing) return;
+      if (event.target instanceof HTMLElement && (event.target.isContentEditable || event.target.closest("input, textarea, select, [role=dialog], dialog"))) return;
+      if (!searchInput.current) return;
+      event.preventDefault();
+      searchInput.current.focus();
+    }
+    document.addEventListener("keydown", focusSearch);
+    return () => document.removeEventListener("keydown", focusSearch);
+  }, []);
 
   useEffect(() => {
     setScopeVersion(overview.repositories_version);
@@ -136,13 +159,12 @@ export function RepositoriesPage({ overview, onRefresh, onDirtyChange, onNotice 
     mutationPending.current = true;
     setConnecting(item.clone_url);
     setError("");
-    const existing = overview.repositories.find((repository) => repository.name === item.name);
-    const scope = scopes.find((repository) => repository.name === item.name);
+    const existing = repositories.find(repository => repository.name === item.name);
     try {
       await dashboardApi.addRepositories(overview.workspace_id, scopeVersion, [{
-        ...item, branch: targetBranches[item.name] ?? existing?.branch ?? item.branch,
-        auto_scan: scope?.auto_scan ?? existing?.auto_scan ?? true,
-        auto_delivery: scope?.auto_delivery ?? existing?.auto_delivery ?? true,
+        ...item, branch: existing?.branch ?? item.branch,
+        auto_scan: existing?.auto_scan ?? true,
+        auto_delivery: existing?.auto_delivery ?? true,
       }]);
       await onRefresh();
       onNotice(t("app.settingsSaved"));
@@ -158,39 +180,33 @@ export function RepositoriesPage({ overview, onRefresh, onDirtyChange, onNotice 
     <div className="page-heading">
       <h1>{t("app.repositories")}</h1>
     </div>
-    <section className="panel repository-panel">
-      <div className="panel-heading">
-        <div className="segmented-control" role="tablist" aria-label={t("app.repositories")} onKeyDown={navigateTabs}>
-          <button id="workspace-repositories-tab" role="tab" tabIndex={tab === "workspace" ? 0 : -1} aria-selected={tab === "workspace"} aria-controls="workspace-repositories" className={tab === "workspace" ? "active" : ""} type="button" onClick={() => setTab("workspace")}>{t("app.currentWorkspace")} <span className="repository-tab-count">{overview.repositories.length}</span></button>
-          <button id="github-repositories-tab" role="tab" tabIndex={tab === "github" ? 0 : -1} aria-selected={tab === "github"} aria-controls="github-repositories" className={tab === "github" ? "active" : ""} type="button" onClick={() => setTab("github")}>GitHub MCP</button>
-        </div>
-        {tab === "github" && hosts.length > 0 && <select className="text-input repository-source" aria-label={t("onboarding.source")} value={host} disabled={busy} onChange={(event) => setHost(event.target.value)}>{hosts.map((item) => <option key={item} value={item}>{item}</option>)}</select>}
+    <section className="repository-panel">
+      <div className="section-tabs" role="tablist" aria-label={t("app.repositories")} onKeyDown={navigateTabs}>
+        <button id="workspace-repositories-tab" role="tab" tabIndex={tab === "workspace" ? 0 : -1}
+          aria-selected={tab === "workspace"} aria-controls="workspace-repositories" type="button" onClick={() => setTab("workspace")}>
+          <DashboardIcon name="workspace" size={16} />{t("app.currentWorkspace")}
+          <span className="section-count">{repositories.length}</span>
+        </button>
+        <button id="github-repositories-tab" role="tab" tabIndex={tab === "github" ? 0 : -1}
+          aria-selected={tab === "github"} aria-controls="github-repositories" type="button" onClick={() => setTab("github")}>
+          <Github size={16} aria-hidden="true" />GitHub MCP
+        </button>
       </div>
+      {tab === "github" && hosts.length > 0 && <select className="text-input repository-source" aria-label={t("onboarding.source")}
+        value={host} disabled={busy} onChange={event => setHost(event.target.value)}>
+        {hosts.map(item => <option key={item} value={item}>{item}</option>)}
+      </select>}
       {error && <p className="repository-error" role="alert">{error}</p>}
-      {tab === "workspace" && <div id="workspace-repositories" role="tabpanel" aria-labelledby="workspace-repositories-tab" aria-busy={saving}>
-        {overview.repositories.length === 0 ? <p className="repository-empty">{t("overview.emptyTitle")}</p> : <div className="table-scroll" tabIndex={0}><table className="repository-table">
-          <thead><tr><th scope="col">{t("repository.name")}</th><th scope="col">{t("onboarding.repoBranch")}</th><th scope="col" className="repository-toggle-cell">Auto Scan</th><th scope="col" className="repository-toggle-cell">Auto Delivery</th></tr></thead>
-          <tbody>{overview.repositories.map((item) => {
-            const scope = scopes.find((entry) => entry.name === item.name);
-            const branch = targetBranches[item.name] ?? item.branch;
-            const options = [...new Set([branch, ...(branchOptions[item.name] ?? [])])];
-            return <tr key={item.name}>
-              <td><strong title={item.remote_name ?? item.path}>{item.name}</strong></td>
-              <td><select className="text-input repository-branch-input" aria-label={`${item.name} ${t("onboarding.repoBranch")}`} aria-busy={loadingBranches[item.name] ?? false} value={branch} disabled={busy || !scopeVersion} onFocus={() => void loadBranches(item.name)} onPointerDown={() => void loadBranches(item.name)} onChange={(event) => void setBranch(item.name, event.target.value)}>
-                {options.map((name) => <option key={name} value={name}>{name}</option>)}
-                {loadingBranches[item.name] && <option disabled>{t("app.loading")}</option>}
-              </select></td>
-              {(["auto_scan", "auto_delivery"] as const).map((field) => <td className="repository-toggle-cell" key={field}><label className="settings-toggle">
-                <input type="checkbox" role="switch" aria-label={`${item.name} ${field === "auto_scan" ? "Auto Scan" : "Auto Delivery"}`} checked={scope?.[field] ?? item[field] ?? true} disabled={busy || !scopeVersion} onChange={(event) => void setScope(item.name, field, event.target.checked)} />
-                <span className="settings-switch" aria-hidden="true"><span className="settings-switch-thumb" /></span>
-              </label></td>)}
-            </tr>;
-          })}</tbody>
-        </table></div>}
-      </div>}
-      {tab === "github" && <div id="github-repositories" role="tabpanel" aria-labelledby="github-repositories-tab" aria-busy={loading || loadingSources}>
+      <WorkspaceRepositoryList active={tab === "workspace"} repositories={repositories} searchRef={searchInput}
+        disabled={busy || !scopeVersion} busy={saving} branchOptions={branchOptions} loadingBranches={loadingBranches}
+        onLoadBranches={loadBranches} onScope={setScope} onBranch={setBranch} onBrowse={() => setTab("github")} />
+      {tab === "github" && <div id="github-repositories" className="repository-results" role="tabpanel" aria-labelledby="github-repositories-tab" aria-busy={loading || loadingSources}>
         {host && <form className="repository-search" onSubmit={(event) => { event.preventDefault(); void search(query.trim()); }}>
-          <div className="repository-search-input"><Search size={16} aria-hidden="true" /><input className="text-input" aria-label={t("onboarding.repoSearch")} value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("onboarding.repoSearchPlaceholder")} /></div>
+          <label className="repository-search-input"><Search size={16} aria-hidden="true" />
+            <input type="search" ref={searchInput} aria-keyshortcuts="/" aria-label={t("onboarding.repoSearch")}
+              value={query} onChange={event => setQuery(event.target.value)} placeholder={t("onboarding.repoSearchPlaceholder")} />
+            <kbd aria-hidden="true">/</kbd>
+          </label>
           <button className="button button-secondary" type="submit" disabled={loading}>{t("onboarding.repoSearchAction")}</button>
           <button className="button button-secondary repository-refresh" type="button" aria-label={t("overview.refresh")} title={t("overview.refresh")} disabled={loading} onClick={() => void search(query.trim())}><RefreshCw size={16} /></button>
         </form>}
@@ -198,18 +214,18 @@ export function RepositoriesPage({ overview, onRefresh, onDirtyChange, onNotice 
         {loadingSources || (loading && !results.length) ? <div className="repository-empty" role="status"><LoaderCircle size={18} className="spin" />{t("app.loading")}</div>
           : !host ? <p className="repository-empty">{!catalogError && t("onboarding.noSource")}</p>
           : !results.length ? <p className="repository-empty">{!catalogError && t("onboarding.repoEmpty")}</p>
-          : <div className="table-scroll" tabIndex={0}><table className="repository-table repository-catalog">
+          : <table className="repository-compact repository-catalog">
             <thead><tr><th scope="col">{t("repository.name")}</th><th scope="col">{t("onboarding.repoBranch")}</th><th scope="col"><span className="sr-only">{t("repository.connect")}</span></th></tr></thead>
             <tbody>{results.map((item) => {
-              const existing = overview.repositories.find((repository) => repository.name === item.name);
+              const existing = repositories.find(repository => repository.name === item.name);
               const connected = existing?.mcp_server === item.mcp_server && existing?.remote_name === item.full_name;
               return <tr key={item.clone_url}>
                 <td><strong>{item.full_name}</strong></td>
-                <td>{existing ? <code className="repository-branch"><DashboardIcon name="branch" size={13} />{targetBranches[existing.name] ?? existing.branch}</code> : <input className="text-input repository-branch-input" value={item.branch} aria-label={`${item.full_name} ${t("onboarding.repoBranch")}`} disabled={busy} onChange={(event) => setResults((current) => current.map((entry) => entry.clone_url === item.clone_url ? { ...entry, branch: event.target.value } : entry))} />}</td>
+                <td>{existing ? <code className="repository-branch"><DashboardIcon name="branch" size={13} />{existing.branch}</code> : <input className="text-input repository-branch-input" value={item.branch} aria-label={`${item.full_name} ${t("onboarding.repoBranch")}`} disabled={busy} onChange={(event) => setResults((current) => current.map((entry) => entry.clone_url === item.clone_url ? { ...entry, branch: event.target.value } : entry))} />}</td>
                 <td className="repository-connect-cell">{connected ? <span className="repository-connected"><Check size={14} />{t("repository.connected")}</span> : <button className="button button-secondary" type="button" aria-label={`${t("repository.connect")} ${item.full_name}`} disabled={busy || !item.branch.trim() || !scopeVersion} onClick={() => void connect(item)}>{connecting === item.clone_url ? <LoaderCircle size={14} className="spin" /> : <Plus size={14} />}{t("repository.connect")}</button>}</td>
               </tr>;
             })}</tbody>
-          </table></div>}
+          </table>}
         {hasMore && <div className="repository-pagination"><button className="button button-secondary" type="button" disabled={loading || busy} onClick={() => void loadMore()}>{loading && <LoaderCircle size={15} className="spin" />}{t("repository.loadMore")}</button></div>}
       </div>}
     </section>

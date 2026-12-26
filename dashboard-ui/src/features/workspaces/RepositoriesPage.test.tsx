@@ -42,20 +42,25 @@ async function edit(field: HTMLInputElement, text: string): Promise<void> {
   });
 }
 
-async function selectBranch(select: HTMLSelectElement, branch: string): Promise<void> {
-  await act(async () => { select.value = branch; select.dispatchEvent(new Event("change", { bubbles: true })); });
+async function press(element: Element, key: string): Promise<void> {
+  await act(async () => { element.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })); });
+}
+
+async function selectBranch(container: HTMLElement, branch: string): Promise<void> {
+  const option = [...container.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(item => item.textContent === branch)!;
+  await act(async () => option.click());
 }
 
 it("loads branches on demand and saves a selection before the next scope change", async () => {
   const { container, root, onRefresh, onDirtyChange } = await mount();
   try {
-    const branch = container.querySelector<HTMLSelectElement>('select[aria-label="app Target branch"]')!;
-    expect(branch.value).toBe("release");
+    const branch = container.querySelector<HTMLButtonElement>('button[aria-label="app Target branch"]')!;
+    expect(branch.textContent).toBe("release");
     expect(dashboardApi.repositoryBranches).not.toHaveBeenCalled();
-    await act(async () => branch.focus());
+    await act(async () => branch.click());
     expect(dashboardApi.repositoryBranches).toHaveBeenCalledExactlyOnceWith("workspace", "app");
-    expect([...branch.options].map((item) => item.value)).toEqual(["release", "main", "release/next"]);
-    await selectBranch(branch, "release/next");
+    expect([...container.querySelectorAll('[role="dialog"] button')].map(item => item.textContent)).toEqual(["release", "main", "release/next"]);
+    await selectBranch(container, "release/next");
     expect(dashboardApi.updateRepositoryBranch).toHaveBeenCalledExactlyOnceWith("workspace", "app", "abc", "release/next");
     expect(onRefresh).toHaveBeenCalledOnce();
     expect(onDirtyChange).toHaveBeenLastCalledWith(false);
@@ -69,18 +74,18 @@ it("blocks conflicting edits during a branch save and restores a failed selectio
   vi.mocked(dashboardApi.updateRepositoryBranch).mockReturnValue(new Promise((_resolve, reject) => { rejectSave = reject; }));
   const { container, root, onDirtyChange } = await mount();
   try {
-    const branch = container.querySelector<HTMLSelectElement>('select[aria-label="app Target branch"]')!;
-    await act(async () => branch.focus());
-    await selectBranch(branch, "main");
+    const branch = container.querySelector<HTMLButtonElement>('button[aria-label="app Target branch"]')!;
+    await act(async () => branch.click());
+    await selectBranch(container, "main");
     expect(branch.disabled).toBe(true);
     expect(container.querySelector<HTMLInputElement>('input[role="switch"]')!.disabled).toBe(true);
     expect(onDirtyChange).toHaveBeenLastCalledWith(true);
     await act(async () => rejectSave(new Error("Target branch no longer exists")));
-    expect(branch.value).toBe("release");
+    expect(branch.textContent).toBe("release");
     expect(branch.disabled).toBe(false);
     expect(onDirtyChange).toHaveBeenLastCalledWith(false);
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("Target branch no longer exists");
-    await act(async () => branch.dispatchEvent(new Event("pointerdown", { bubbles: true })));
+    await act(async () => branch.click());
     expect(dashboardApi.repositoryBranches).toHaveBeenCalledTimes(2);
   } finally { await act(async () => root.unmount()); }
 });
@@ -90,14 +95,16 @@ it("can retry loading branches and preserves a confirmed branch if refreshing fa
   const { container, root, button, onRefresh } = await mount();
   const add = vi.spyOn(dashboardApi, "addRepositories").mockResolvedValue();
   try {
-    const branch = container.querySelector<HTMLSelectElement>('select[aria-label="app Target branch"]')!;
-    await act(async () => branch.focus());
-    expect(branch.value).toBe("release");
+    const branch = container.querySelector<HTMLButtonElement>('button[aria-label="app Target branch"]')!;
+    await act(async () => branch.click());
+    expect(branch.textContent).toBe("release");
     expect(container.querySelector('[role="alert"]')?.textContent).toBe("Connection failed");
-    await act(async () => branch.dispatchEvent(new Event("pointerdown", { bubbles: true })));
+    await press(document.activeElement!, "Escape");
+    expect(document.activeElement).toBe(branch);
+    await act(async () => branch.click());
     onRefresh.mockRejectedValueOnce(new Error("Refresh failed"));
-    await selectBranch(branch, "main");
-    expect(branch.value).toBe("main");
+    await selectBranch(container, "main");
+    expect(branch.textContent).toBe("main");
     await act(async () => button("GitHub MCP").click());
     await act(async () => button("Connect").click());
     expect(add).toHaveBeenLastCalledWith("workspace", "branch-version", [{ ...repository, branch: "main", auto_scan: false }]);
@@ -276,5 +283,114 @@ it("moves keyboard focus between tabs with arrows and Home", async () => {
     await act(async () => github.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true })));
     expect(document.activeElement).toBe(workspace);
     expect(workspace.getAttribute("aria-selected")).toBe("true");
+  } finally { await act(async () => root.unmount()); }
+});
+
+it("finds branches with the keyboard and only saves a confirmed choice", async () => {
+  const { container, root } = await mount();
+  try {
+    const branch = container.querySelector<HTMLButtonElement>('[aria-label="app Target branch"]')!;
+    await press(branch, "ArrowDown");
+    const input = container.querySelector<HTMLInputElement>('[aria-label="Find a branch"]')!;
+    expect(document.activeElement).toBe(input);
+    await edit(input, "unknown");
+    expect(container.querySelector('[role="status"]')?.textContent).toBe("No matching branches");
+    await press(input, "Enter");
+    expect(dashboardApi.updateRepositoryBranch).not.toHaveBeenCalled();
+    await edit(input, "NEXT");
+    await press(input, "Enter");
+    expect(dashboardApi.updateRepositoryBranch).toHaveBeenCalledExactlyOnceWith("workspace", "app", "abc", "release/next");
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(branch.textContent).toBe("release/next");
+  } finally { await act(async () => root.unmount()); }
+});
+
+const multiple = { ...overview, repositories: [
+  { ...overview.repositories[0], name: "worker-10", branch: "main", auto_scan: true },
+  overview.repositories[0],
+  { ...overview.repositories[0], name: "worker-2", branch: "release", auto_delivery: false },
+] };
+
+it("searches the workspace independently of the GitHub catalog and sorts by name or branch", async () => {
+  const { container, root, button } = await mount(multiple);
+  const names = () => [...container.querySelectorAll("tbody strong")].map(s => s.textContent);
+  try {
+    const search = container.querySelector<HTMLInputElement>('[aria-label="Search name or branch"]')!;
+    await press(document.body, "/");
+    expect(document.activeElement).toBe(search);
+    await edit(search, "  WORKER ");
+    expect(names()).toEqual(["worker-10", "worker-2"]);
+    await act(async () => button("Repository").click());
+    expect(names()).toEqual(["worker-2", "worker-10"]);
+    expect(container.querySelector("th")?.getAttribute("aria-sort")).toBe("ascending");
+    await act(async () => button("Target branch").click());
+    expect(names()).toEqual(["worker-10", "worker-2"]);
+    await act(async () => button("Target branch").click());
+    expect(names()).toEqual(["worker-2", "worker-10"]);
+    await edit(search, "release");
+    expect(names()).toEqual(["app", "worker-2"]);
+    expect(dashboardApi.searchRepositories).toHaveBeenCalledOnce();
+    await act(async () => button("GitHub MCP").click());
+    const github = container.querySelector<HTMLInputElement>('[aria-label="Search repositories"]')!;
+    await press(document.body, "/");
+    expect(document.activeElement).toBe(github);
+    expect(github.value).toBe("");
+    await act(async () => container.querySelector<HTMLButtonElement>("#workspace-repositories-tab")!.click());
+    expect(names()).toEqual(["app", "worker-2"]);
+    await edit(container.querySelector<HTMLInputElement>('[aria-label="Search name or branch"]')!, "no-match");
+    await act(async () => button("Clear filters").click());
+    expect(names()).toHaveLength(3);
+  } finally { await act(async () => root.unmount()); }
+});
+
+it("filters by automation status and saves all scope entries in their original order", async () => {
+  const { container, root } = await mount(multiple);
+  const filter = container.querySelector<HTMLButtonElement>('[aria-label="Filter"]')!;
+  async function choose(label: string) {
+    await act(async () => filter.click());
+    const options = [...container.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')];
+    await act(async () => options.find(item => item.textContent?.startsWith(label))!.click());
+  }
+  try {
+    await choose("Auto Scan on");
+    expect(container.querySelector("tbody strong")?.textContent).toBe("worker-10");
+    await choose("Auto Delivery off");
+    expect(container.querySelectorAll("tbody tr")).toHaveLength(1);
+    const toggle = container.querySelector<HTMLInputElement>('[aria-label="worker-2 Auto Delivery"]')!;
+    await act(async () => toggle.click());
+    expect(dashboardApi.updateRepositoryScopes).toHaveBeenCalledExactlyOnceWith("workspace", "abc", [
+      { name: "worker-10", auto_scan: true, auto_delivery: true },
+      { name: "app", auto_scan: false, auto_delivery: true },
+      { name: "worker-2", auto_scan: false, auto_delivery: true },
+    ]);
+    expect(container.querySelector('[role="status"]')?.textContent).toContain("No repositories found");
+    await choose("Auto Delivery on");
+    expect(container.querySelectorAll("tbody tr")).toHaveLength(3);
+  } finally { await act(async () => root.unmount()); }
+});
+
+it("paginates long lists and resets to the first page when the query changes", async () => {
+  const repositories = Array.from({ length: 65 }, (_, i) => ({ ...overview.repositories[0], name: "repo-" + i }));
+  const { container, root } = await mount({ ...overview, repositories });
+  try {
+    const next = container.querySelector<HTMLButtonElement>('[aria-label="Next"]')!;
+    expect(container.querySelectorAll("tbody tr")).toHaveLength(30);
+    await act(async () => next.click());
+    expect(container.querySelector("tbody strong")?.textContent).toBe("repo-30");
+    await act(async () => next.click());
+    expect(next.disabled).toBe(true);
+    expect(container.querySelectorAll("tbody tr")).toHaveLength(5);
+    await edit(container.querySelector<HTMLInputElement>('[aria-label="Search name or branch"]')!, "release");
+    expect(container.querySelector("tbody strong")?.textContent).toBe("repo-0");
+    expect(dashboardApi.repositoryBranches).not.toHaveBeenCalled();
+  } finally { await act(async () => root.unmount()); }
+});
+
+it("links the empty workspace to the GitHub catalog", async () => {
+  const { container, root, button } = await mount({ ...overview, repositories: [] });
+  try {
+    await act(async () => container.querySelector<HTMLButtonElement>("#workspace-repositories-tab")!.click());
+    await act(async () => button("Browse GitHub MCP").click());
+    expect(container.querySelector('[role="tab"][aria-selected=true]')?.textContent).toBe("GitHub MCP");
   } finally { await act(async () => root.unmount()); }
 });
