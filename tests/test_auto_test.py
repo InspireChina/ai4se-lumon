@@ -34,7 +34,7 @@ from lumon.auto_test.config import (
     PlatformEnvironment,
     PlatformProfile,
 )
-from lumon.auto_test.control import Progress, Submit, send
+from lumon.auto_test.control import PrepareRepo, Progress, Submit, send
 from lumon.auto_test.evidence import Attachment
 from lumon.auto_test.jira import JiraError, allow_status_retest
 from lumon.auto_test.jira import TestJira as Jira
@@ -2576,12 +2576,14 @@ def test_single_agent_cli_and_private_context(
     diagram.parent.mkdir(exist_ok=True)
     diagram.write_text("@startuml\n' Private comment\nA -> B: Check draft $price\n@enduml\n")
     seen: list[UUID] = []
+    prepared_paths: list[Path] = []
     secrets = (secret, encoded, other, env_encoded)
 
     async def execute(workspace: Path, prompt: str) -> AgentResult:
         run_id, inbox = _run_inputs(prompt)
         seen.append(run_id)
-        assert sha in prompt and "npm run dev" in prompt and "Check draft $price" in prompt
+        assert sha not in prompt and "npm run dev" in prompt and "Check draft $price" in prompt
+        assert "- repository: app; branch: main" in prompt and "prepare-repo" in prompt
         assert "### 可用 Capabilities" in prompt and "id: drafts; name: Draft tools" in prompt
         assert "禁止向真实用户发送" in prompt and "manual_checks" in prompt
         assert "卡片将转至阻塞待人工核验" in prompt
@@ -2593,7 +2595,7 @@ def test_single_agent_cli_and_private_context(
         assert secret not in prompt and other not in prompt and "tester@example.test" not in prompt
         assert encoded in prompt and env_encoded in prompt
 
-        async def command(name: str, *args: str, body: bytes = b"", ok: bool = True) -> None:
+        async def command(name: str, *args: str, body: bytes = b"", ok: bool = True) -> str:
             process = await asyncio.create_subprocess_exec(
                 sys.executable,
                 "-m",
@@ -2610,6 +2612,18 @@ def test_single_agent_cli_and_private_context(
             out, err = await process.communicate(body)
             assert all(token.encode() not in out + err for token in secrets)
             assert (process.returncode == 0) == ok, (out, err)
+            return out.decode()
+
+        assert service.store(uid).load(run_id).revisions == ()
+        prepared = json.loads(await command("prepare-repo", "--repo", "app"))
+        assert prepared["repository"] == "app" and prepared["branch"] == "main"
+        assert prepared["sha"] == sha
+        prepared_path = Path(prepared["path"])
+        assert prepared_path.is_dir()
+        assert (prepared_path / "index.html").read_text() == "latest registered branch"
+        prepared_paths.append(prepared_path)
+        assert json.loads(await command("prepare-repo", "--repo", "app")) == prepared
+        await command("prepare-repo", "--repo", "missing-repo", ok=False)
 
         await command(
             "progress", "--detail", "Checking " + " ".join(secrets), "--case-id", "TC-001"
@@ -2662,6 +2676,7 @@ def test_single_agent_cli_and_private_context(
     run = store.load(poll.run_id)
     assert run.acceptance_passed and jira.transitions == ["qa", "done"]
     assert run.revisions[0].sha == sha and run.results[0].artifacts[0].sha256
+    assert prepared_paths and not prepared_paths[0].exists()
     assert not (root / "repos" / "app" / "index.html").read_text().startswith("latest")
     assert "Checking" in store.log(run.run_id).read()
     saved_text = run.model_dump_json() + store.log(run.run_id).path.read_text() + str(jira.posts)
@@ -3017,3 +3032,162 @@ def test_legacy_web_settings_provide_the_build_and_login_in_one_request(
     assert asyncio.run(service.poll(uid)).run_id
     assert len(prompts) == 1 and "compile" in prompts[0] and "#pw" in prompts[0]
     assert secret not in prompts[0] and base64.b64encode(secret.encode()).decode() in prompts[0]
+
+
+def test_render_registered_repositories_strips_credentials_and_handles_ssh() -> None:
+    from lumon.auto_test.prompts import render_registered_repositories
+
+    records = (
+        RepositoryRecord(
+            name="api",
+            url="https://user:super-secret@github.com/acme/api.git",
+            path="repos/api",
+            branch="dev",
+            mcp_server="github",
+        ),
+        RepositoryRecord(
+            name="mobile",
+            url="git@github.com:acme/mobile-app.git",
+            path="repos/mobile",
+            branch="main",
+        ),
+        RepositoryRecord(
+            name="local",
+            url="file:///tmp/private/local-repo",
+            path="repos/local",
+            branch="main",
+        ),
+    )
+    rendered = render_registered_repositories(records, lambda text: text)
+    assert "- repository: api; branch: dev; mcp: github; remote: acme/api" in rendered
+    assert "- repository: mobile; branch: main; remote: acme/mobile-app" in rendered
+    assert "- repository: local; branch: main" in rendered
+    assert "super-secret" not in rendered and "/tmp/private" not in rendered
+    assert render_registered_repositories((), lambda text: text) == "(当前无已登记仓库)"
+
+
+def test_on_demand_prepare_repo_skips_unrelated_and_detects_tampering(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lumon.workspace.config import load_workspace_config
+
+    registry, uid, root, _, _ = workspace
+    config_path = root / "lumon" / "workspace.toml"
+    existing = load_workspace_config(config_path)
+    broken = RepositoryRecord(
+        name="broken",
+        url=(root / "does-not-exist.git").as_uri(),
+        path="repos/broken",
+        branch="main",
+    )
+    WorkspaceConfig(existing.name, (*existing.repositories, broken)).write(config_path)
+
+    jira = FakeJira()
+    service = _service(registry, uid, jira)
+    monkeypatch.setattr("lumon.auto_test.jira.embed", AsyncMock())
+
+    backend_proof = json.dumps(
+        {
+            "environment": "DEV",
+            "service": "draft-api",
+            "source": "api",
+            "action": "Call GET /api/drafts with DEV session",
+            "observed": "Returned HTTP 200 with draft id 12.",
+        }
+    )
+
+    def _backend_report() -> dict[str, object]:
+        payload = _submission()
+        payload["cases"] = [
+            {
+                "case_id": "TC-001",
+                "ac_refs": ["AC-1"],
+                "title": "Query drafts API in DEV and verify expected draft record",
+                "path": "Happy",
+                "primary_platform": "backend",
+                "preconditions": "Valid DEV admin session; draft-api healthy.",
+                "steps": [
+                    {
+                        "platform": "backend",
+                        "target": "draft-api",
+                        "action": "Call GET /api/drafts and verify response payload.",
+                    }
+                ],
+                "expected": "API returns HTTP 200 with draft id 12.",
+                "actual": "API returned HTTP 200 with draft id 12.",
+                "mode": "real",
+                "status": "passed",
+            }
+        ]
+        return payload
+
+    async def execute_without_repo(workspace_root: Path, prompt: str) -> AgentResult:
+        del workspace_root
+        run_id, inbox = _run_inputs(prompt)
+        assert "- repository: app; branch: main" in prompt
+        assert "- repository: broken; branch: main" in prompt
+        (inbox / "api.json").write_text(backend_proof)
+        await asyncio.to_thread(
+            send,
+            run_id,
+            Attachment(
+                file="api.json",
+                case_id="TC-001",
+                ac=("AC-1",),
+                platform="backend",
+                target="draft-api",
+                step=1,
+                mode="real",
+            ),
+        )
+        await asyncio.to_thread(send, run_id, Submit.model_validate({"report": _backend_report()}))
+        return AgentResult(status="succeeded", final_text="Done")
+
+    monkeypatch.setattr(
+        auto_test, "create_agent_runner", Mock(return_value=Mock(run=execute_without_repo))
+    )
+    first = asyncio.run(service.poll(uid))
+    assert first.run_id
+    first_run = service.store(uid).load(first.run_id)
+    assert first_run.acceptance_passed and first_run.revisions == ()
+    assert jira.transitions == ["qa", "done"]
+
+    # Second run prepares 'app' on demand and tampers with it; Lumon must block and clean up.
+    tampered_paths: list[Path] = []
+    jira.status = "Ready for Test"
+    jira.transitions.clear()
+
+    async def execute_with_tamper(workspace_root: Path, prompt: str) -> AgentResult:
+        del workspace_root
+        run_id, inbox = _run_inputs(prompt)
+        reply = await asyncio.to_thread(send, run_id, PrepareRepo(repository="app"))
+        worktree = Path(json.loads(reply)["path"])
+        tampered_paths.append(worktree)
+        (worktree / "index.html").write_text("tampered by agent")
+        (inbox / "api.json").write_text(backend_proof)
+        await asyncio.to_thread(
+            send,
+            run_id,
+            Attachment(
+                file="api.json",
+                case_id="TC-001",
+                ac=("AC-1",),
+                platform="backend",
+                target="draft-api",
+                step=1,
+                mode="real",
+            ),
+        )
+        await asyncio.to_thread(send, run_id, Submit.model_validate({"report": _backend_report()}))
+        return AgentResult(status="succeeded", final_text="Done")
+
+    monkeypatch.setattr(
+        auto_test, "create_agent_runner", Mock(return_value=Mock(run=execute_with_tamper))
+    )
+    second = asyncio.run(service.poll(uid, pilot_issue=_KEY))
+    assert second.run_id
+    second_run = service.store(uid).load(second.run_id)
+    assert second_run.status == "blocked" and not second_run.acceptance_passed
+    assert "The pinned source changed during testing." in second_run.detail
+    assert "done" not in jira.transitions
+    assert tampered_paths and tampered_paths[0].exists()

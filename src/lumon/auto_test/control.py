@@ -1,6 +1,7 @@
 """Run-scoped CLI callbacks. Only the worker owns settings and writes receipts."""
 
 import asyncio
+import json
 import os
 import select
 import stat
@@ -13,17 +14,20 @@ from uuid import UUID, uuid4
 
 from pydantic import Field, JsonValue, TypeAdapter, ValidationError
 
-from lumon.auto_test.config import Platform
+from lumon.auto_test.config import Identifier, Platform
 from lumon.auto_test.diagnostics import TestRedactor, redact_diagnostic
 from lumon.auto_test.evidence import Attachment, archive
 from lumon.auto_test.jira import JiraIssue
 from lumon.auto_test.model import PlatformTarget, Record, TestRun, Text
 from lumon.auto_test.report import Submission, accept_report, resolve_target
+from lumon.auto_test.sources import Sources
 from lumon.auto_test.store import RunStore
 from lumon.errors import PreflightError
 from lumon.tools.storage import file_lock
 
 LIMIT = 1024 * 1024
+_DEFAULT_REPLY_TIMEOUT = 90.0
+_PREPARE_REPO_TIMEOUT = 300.0
 
 
 class Progress(Record):
@@ -32,25 +36,36 @@ class Progress(Record):
     case_id: str | None = Field(default=None, pattern=r"^TC-[0-9]{3}$")
 
 
+class PrepareRepo(Record):
+    action: Literal["prepare_repo"] = "prepare_repo"
+    repository: Identifier
+
+
 class Submit(Record):
     action: Literal["submit"] = "submit"
     report: JsonValue
 
 
-_REQUEST: TypeAdapter[Progress | Attachment | Submit] = TypeAdapter(Progress | Attachment | Submit)
+ControlRequest = Progress | PrepareRepo | Attachment | Submit
+_REQUEST: TypeAdapter[ControlRequest] = TypeAdapter(ControlRequest)
 
 
 def _endpoint(run_id: UUID) -> Path:
     return Path("/tmp") / f"lumon-test-{run_id}"
 
 
-def send(run_id: UUID, request: Progress | Attachment | Submit) -> None:
+def send(run_id: UUID, request: ControlRequest, *, timeout: float | None = None) -> str:
     # Reports travel in memory. A private return pipe prevents lost clients from
     # consuming the acknowledgment for a different request.
     root = _endpoint(run_id)
     payload = request.model_dump_json().encode()
     if len(payload) > LIMIT:
         raise PreflightError("The Auto Test request exceeds 1 MiB.")
+    wait_seconds = (
+        timeout
+        if timeout is not None
+        else (_PREPARE_REPO_TIMEOUT if isinstance(request, PrepareRepo) else _DEFAULT_REPLY_TIMEOUT)
+    )
     reply = root / uuid4().hex
     try:
         info = root.lstat()
@@ -68,15 +83,18 @@ def send(run_id: UUID, request: Progress | Attachment | Submit) -> None:
                             raise PreflightError("Invalid Auto Test control pipe.")
                         os.set_blocking(fd, True)
                         channel.write(reply.name.encode() + b" " + payload + b"\n")
-                if not select.select([response], [], [], 90)[0]:
+                if not select.select([response], [], [], wait_seconds)[0]:
                     raise PreflightError("Auto Test worker did not acknowledge the request.")
-                message = response.read(2048)
+                message = response.read(8192)
         finally:
             reply.unlink(missing_ok=True)
     except OSError:
         raise PreflightError("Auto Test worker unavailable. Check the active run ID.") from None
-    if message != b"ok":
-        raise PreflightError(message.decode(errors="replace") or "No Auto Test receipt.")
+    if message == b"ok":
+        return ""
+    if message.startswith(b"ok "):
+        return message[3:].decode(errors="replace")
+    raise PreflightError(message.decode(errors="replace") or "No Auto Test receipt.")
 
 
 def _clean(item: JsonValue, redact: TestRedactor) -> JsonValue:
@@ -98,6 +116,7 @@ class RunControl:
     inbox: Path
     redact: TestRedactor
     targets: frozenset[PlatformTarget] = frozenset()
+    sources: Sources | None = None
     _closed: bool = False
 
     @asynccontextmanager
@@ -136,8 +155,7 @@ class RunControl:
             except ValueError:
                 continue
             try:
-                await self._apply(_REQUEST.validate_json(body))
-                response = b"ok"
+                response = await self._apply(_REQUEST.validate_json(body))
             except PreflightError as exc:
                 response = redact_diagnostic(str(exc), self.redact).encode()[:500]
             except (OSError, ValueError, RecursionError):
@@ -154,9 +172,10 @@ class RunControl:
         if self._closed or self.store.stopping(self.run.run_id) or self.run.report:
             raise PreflightError("This run no longer accepts updates.")
 
-    async def _apply(self, request: Progress | Attachment | Submit) -> None:
+    async def _apply(self, request: ControlRequest) -> bytes:
         self._check_active()
         run = self.run
+        reply = b"ok"
         if isinstance(request, Progress):
             detail = redact_diagnostic(request.detail, self.redact)[:1200]
             prefix = f"[{request.case_id}] " if request.case_id else ""
@@ -164,6 +183,16 @@ class RunControl:
             updated = run.model_copy(
                 update={"detail": detail, "current_case_id": request.case_id, "has_log": True}
             )
+        elif isinstance(request, PrepareRepo):
+            if self.sources is None:
+                raise PreflightError("Repository preparation is unavailable for this run.")
+            source = await self.sources.pin(request.repository)
+            updated = run.model_copy(update={"revisions": self.sources.revisions})
+            payload = json.dumps(
+                {**source.revision.model_dump(), "path": str(source.path)},
+                ensure_ascii=False,
+            )
+            reply = b"ok " + payload.encode()
         elif isinstance(request, Attachment):
             if request.platform != "backend":
                 if self.platforms and request.platform not in self.platforms:
@@ -177,7 +206,7 @@ class RunControl:
             evidence = self.store.directory(run.run_id) / "evidence"
             receipt = await archive(run, request, self.inbox, evidence, self.redact)
             if receipt in run.pending_evidence:
-                return
+                return reply
             updated = run.model_copy(update={"pending_evidence": (*run.pending_evidence, receipt)})
         else:
             try:
@@ -198,3 +227,4 @@ class RunControl:
         self._check_active()
         self.store.save(updated)
         self.run = updated
+        return reply

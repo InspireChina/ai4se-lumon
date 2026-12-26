@@ -403,6 +403,7 @@ class AutoTestService:
             directory / "inbox",
             redact,
             targets=frozenset((p.platform, redact(p.name)) for p in profiles),
+            sources=sources,
         )
         try:
             with TemporaryDirectory(prefix="test-", dir=directory) as scratch:
@@ -511,9 +512,8 @@ async def _execute(
     registered = sources.registered()
     if not registered:
         raise PreflightError("Register a Workspace repository before testing.")
-    for repo in registered:
-        await sources.pin(repo.name)
-    if any(profile.repository not in sources.pinned for profile in platform_profiles(settings)):
+    registered_names = {repo.name for repo in registered}
+    if any(profile.repository not in registered_names for profile in platform_profiles(settings)):
         raise PreflightError("Select registered Workspace repositories.")
     control.run = _transition(
         control.store, control.run, phase="testing", revisions=sources.revisions

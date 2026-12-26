@@ -5,6 +5,7 @@ from base64 import b64encode
 from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from lumon.agents.agent.prompt import render_automation_prompt
 from lumon.auto_test.config import AutoTestSettings, PlatformEnvironment, SavedLoginProfile
@@ -18,6 +19,37 @@ from lumon.capabilities.catalog import CapabilityCatalog
 from lumon.capabilities.model import CapabilityDefinition
 from lumon.flows.catalog import FlowCatalog
 from lumon.flows.model import FlowDefinition
+from lumon.workspace.model import RepositoryRecord
+
+
+def _remote_slug(url: str) -> str | None:
+    parsed = urlsplit(url)
+    if parsed.scheme in {"http", "https", "ssh"}:
+        slug = parsed.path.strip("/").removesuffix(".git")
+        return slug or None
+    if not parsed.scheme and ":" in parsed.path:
+        _, raw_path = parsed.path.split(":", 1)
+        slug = raw_path.strip("/").removesuffix(".git")
+        return slug or None
+    return None
+
+
+def render_registered_repositories(
+    repositories: tuple[RepositoryRecord, ...],
+    redact: Redact,
+) -> str:
+    if not repositories:
+        return "(当前无已登记仓库)"
+    lines: list[str] = []
+    for record in repositories:
+        parts = [f"repository: {redact(record.name)}", f"branch: {redact(record.branch)}"]
+        if record.mcp_server:
+            parts.append(f"mcp: {redact(record.mcp_server)}")
+        remote = _remote_slug(record.url)
+        if remote:
+            parts.append(f"remote: {redact(remote)}")
+        lines.append("- " + "; ".join(parts))
+    return "\n".join(lines)
 
 
 def render_available_flows(
@@ -147,9 +179,7 @@ def test_prompt(
     workspace = sources.workspace
     capabilities = CapabilityCatalog(workspace).discover().enabled
     flows = FlowCatalog(workspace).discover().enabled
-    repositories = [
-        {**item.revision.model_dump(), "path": item.path} for item in sources.pinned.values()
-    ]
+    repositories = render_registered_repositories(sources.registered(), redact)
     jira = {
         **asdict(issue),
         "answers": [a.model_dump() for a in issue.answers],
@@ -163,7 +193,7 @@ def test_prompt(
         inbox=str(inbox),
         jira=redact(_json(jira)),
         workflow=redact(validate_workflow(read_workflow(workspace).source)),
-        repositories=_json(repositories),
+        repositories=repositories,
         platforms=_json(_targets(settings, variables, redact, fetch_url_files)),
         origins=redact(_json(settings.qa_environments)),
         flows=render_available_flows(flows, redact),

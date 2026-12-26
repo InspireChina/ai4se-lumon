@@ -12,7 +12,7 @@ from uuid import UUID
 import typer
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
-from lumon.auto_test.control import LIMIT, Progress, Submit, send
+from lumon.auto_test.control import LIMIT, ControlRequest, PrepareRepo, Progress, Submit, send
 from lumon.auto_test.evidence import Attachment
 from lumon.auto_test.model import BackendEvidenceRecord, PollResult
 from lumon.auto_test.report import Submission
@@ -117,13 +117,26 @@ def publish(workspace_id: WorkspaceId, run_id: UUID) -> None:
 RunId = Annotated[UUID, typer.Option("--run-id")]
 
 
-def _send(run_id: UUID, request: Progress | Attachment | Submit) -> None:
+def _send(run_id: UUID, request: ControlRequest) -> None:
     try:
-        send(run_id, request)
+        reply = send(run_id, request)
     except PreflightError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from None
-    typer.echo("Accepted.")
+    typer.echo(reply or "Accepted.")
+
+
+@test_app.command("prepare-repo")
+def prepare_repo(
+    run_id: RunId,
+    repo: Annotated[str, typer.Option("--repo", help="Registered Workspace repository name.")],
+) -> None:
+    """Prepare one read-only pinned repository worktree on demand for this run."""
+    try:
+        _send(run_id, PrepareRepo(repository=repo))
+    except ValidationError:
+        typer.echo("Invalid repository name.", err=True)
+        raise typer.Exit(1) from None
 
 
 @test_app.command("progress")
