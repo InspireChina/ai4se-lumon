@@ -125,6 +125,7 @@ class AutoTestService:
                     PollResult(status="busy", detail="An Auto Test run is active.")
                 )
             store.reconcile_interrupted()
+            store.prune_expired_evidence()
             try:
                 return await self._poll(
                     store, workspace, workspace_id, settings, retest, pilot_issue

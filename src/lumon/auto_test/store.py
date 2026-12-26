@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
+import shutil
 import tempfile
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
 
@@ -17,6 +19,10 @@ from lumon.auto_test.diagnostics import Redact, RunLog, TestRedactor
 from lumon.auto_test.model import Artifact, PollResult, TestRun
 from lumon.errors import PreflightError
 from lumon.tools.storage import atomic_write, file_lock
+
+DEFAULT_EVIDENCE_RETENTION_DAYS = 14
+DEFAULT_MIN_KEEP_RUNS = 10
+_ARCHIVE_TIMESTAMP = re.compile(r"^([0-9]{8}-[0-9]{6})-")
 
 
 class RunStore:
@@ -165,6 +171,87 @@ class RunStore:
                         }
                     )
                 )
+
+    def prune_expired_evidence(
+        self,
+        *,
+        retention_days: int = DEFAULT_EVIDENCE_RETENTION_DAYS,
+        min_keep_runs: int = DEFAULT_MIN_KEEP_RUNS,
+        now: datetime | None = None,
+    ) -> tuple[int, int]:
+        """Expire old local evidence while preserving run receipts and active/recent runs."""
+        if retention_days <= 0:
+            return 0, 0
+        current = now or datetime.now(UTC)
+        cutoff = current - timedelta(days=retention_days)
+        expired_runs = self._expire_old_runs(cutoff, current, min_keep_runs=max(0, min_keep_runs))
+        removed_archives = self._remove_old_archives(cutoff)
+        return expired_runs, removed_archives
+
+    def _expire_old_runs(self, cutoff: datetime, current: datetime, *, min_keep_runs: int) -> int:
+        expired = 0
+        for index, run in enumerate(self.list()):
+            if index < min_keep_runs or not _can_expire_evidence(run, cutoff):
+                continue
+            run_dir = self.directory(run.run_id)
+            evidence_dir = run_dir / "evidence"
+            log_path = run_dir / "run.log"
+            marker = run_dir / "evidence.expired"
+            try:
+                if evidence_dir.is_dir() and not evidence_dir.is_symlink():
+                    shutil.rmtree(evidence_dir)
+                if log_path.is_file() and not log_path.is_symlink():
+                    log_path.unlink()
+                atomic_write(marker, f"{current.isoformat()}\n".encode())
+            except OSError:
+                continue
+            expired += 1
+        return expired
+
+    def _remove_old_archives(self, cutoff: datetime) -> int:
+        archive_root = self.root.parent / "test-archive"
+        if not archive_root.is_dir() or archive_root.is_symlink():
+            return 0
+        removed = 0
+        for issue_dir in archive_root.iterdir():
+            if not issue_dir.is_dir() or issue_dir.is_symlink():
+                continue
+            for snapshot in issue_dir.iterdir():
+                if not snapshot.is_dir() or snapshot.is_symlink():
+                    continue
+                if _archive_timestamp(snapshot) < cutoff:
+                    shutil.rmtree(snapshot, ignore_errors=True)
+                    removed += 1
+            try:
+                if not any(issue_dir.iterdir()):
+                    issue_dir.rmdir()
+            except OSError:
+                continue
+        return removed
+
+
+def _can_expire_evidence(run: TestRun, cutoff: datetime) -> bool:
+    if run.status == "running" or run.waiting_for_reply or run.evidence_expired:
+        return False
+    publish_pending = (
+        run.status in {"completed", "blocked"}
+        and not run.pilot
+        and run.jira.status in {"pending", "partial", "failed"}
+    )
+    if publish_pending:
+        return False
+    completed_at = run.finished_at or run.started_at
+    return completed_at < cutoff
+
+
+def _archive_timestamp(snapshot: Path) -> datetime:
+    match = _ARCHIVE_TIMESTAMP.match(snapshot.name)
+    if match is not None:
+        try:
+            return datetime.strptime(match.group(1), "%Y%m%d-%H%M%S").replace(tzinfo=UTC)
+        except ValueError:
+            pass
+    return datetime.fromtimestamp(snapshot.stat().st_mtime, UTC)
 
 
 @contextmanager

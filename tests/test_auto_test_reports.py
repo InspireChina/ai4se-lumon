@@ -631,6 +631,101 @@ def test_accepts_unhyphenated_ac_ids_end_to_end(worker: RunControl) -> None:
     asyncio.run(check())
 
 
+def test_prune_expired_evidence_protects_recent_active_and_pending_runs(tmp_path: Path) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from lumon.auto_test.model import JiraInquiry, JiraReceipt, TestRun
+    from lumon.auto_test.store import RunStore
+
+    store = RunStore(tmp_path)
+    now = datetime(2026, 12, 26, 12, 0, tzinfo=UTC)
+    old = now - timedelta(days=20)
+    recent = now - timedelta(days=2)
+
+    def seed(run: TestRun) -> Path:
+        store.save(run)
+        run_dir = store.directory(run.run_id)
+        (run_dir / "evidence").mkdir()
+        (run_dir / "evidence" / "proof.png").write_bytes(b"png")
+        (run_dir / "run.log").write_text("log\n", encoding="utf-8")
+        return run_dir
+
+    workspace_id = uuid4()
+    expired_run = TestRun(
+        run_id=uuid4(),
+        workspace_id=workspace_id,
+        jira_site="example.atlassian.net",
+        issue_key="PROJ-1",
+        issue_title="Old published run",
+        started_at=old,
+        finished_at=old,
+        status="completed",
+        has_log=True,
+        jira=JiraReceipt(status="published", done_confirmed=True),
+    )
+    pending_publish_run = expired_run.model_copy(
+        update={
+            "run_id": uuid4(),
+            "issue_key": "PROJ-2",
+            "jira": JiraReceipt(status="failed"),
+        }
+    )
+    waiting_reply_run = expired_run.model_copy(
+        update={
+            "run_id": uuid4(),
+            "issue_key": "PROJ-3",
+            "inquiry": JiraInquiry(questions=("Need role?",)),
+            "jira": JiraReceipt(
+                status="published",
+                qa_claim_status="confirmed",
+                block_confirmed=True,
+                comment_id="100",
+                comment_revision="rev1",
+            ),
+        }
+    )
+    running_run = expired_run.model_copy(
+        update={"run_id": uuid4(), "issue_key": "PROJ-4", "status": "running", "finished_at": None}
+    )
+    recent_run = expired_run.model_copy(
+        update={
+            "run_id": uuid4(),
+            "issue_key": "PROJ-5",
+            "started_at": recent,
+            "finished_at": recent,
+        }
+    )
+
+    expired_dir = seed(expired_run)
+    pending_dir = seed(pending_publish_run)
+    waiting_dir = seed(waiting_reply_run)
+    running_dir = seed(running_run)
+    recent_dir = seed(recent_run)
+
+    # Seed one old (>14d) archive and one recent (<14d) archive.
+    old_archive = tmp_path / "lumon" / "runs" / "test-archive" / "PROJ-1" / "20261201-100000-abc"
+    old_archive.mkdir(parents=True)
+    (old_archive / "file.bin").write_bytes(b"old")
+    new_archive = tmp_path / "lumon" / "runs" / "test-archive" / "PROJ-5" / "20261224-100000-def"
+    new_archive.mkdir(parents=True)
+    (new_archive / "file.bin").write_bytes(b"new")
+
+    expired_count, removed_archives = store.prune_expired_evidence(
+        retention_days=14, min_keep_runs=1, now=now
+    )
+    assert expired_count == 1
+    assert removed_archives == 1
+    assert not (expired_dir / "evidence").exists()
+    assert not (expired_dir / "run.log").exists()
+    assert (expired_dir / "evidence.expired").is_file()
+    assert store.load(expired_run.run_id).evidence_expired is True
+    for protected in (pending_dir, waiting_dir, running_dir, recent_dir):
+        assert (protected / "evidence" / "proof.png").is_file()
+    assert not old_archive.exists()
+    assert not old_archive.parent.exists()
+    assert (new_archive / "file.bin").is_file()
+
+
 def test_jira_evidence_truncation_preserves_header_and_newest_comments() -> None:
     from lumon.auto_test.jira import assemble_evidence
 
