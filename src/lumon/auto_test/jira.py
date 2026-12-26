@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
@@ -116,7 +117,7 @@ class TestJira:
             for body in comments
             if not _RESULT_MARKER.search(body) and "Lumon Auto Test follow-up" not in body
         ]
-        evidence = sanitize_output("\n\n".join((title, description, *bodies)))[:32000]
+        evidence = assemble_evidence(title, description, bodies)
         files = item.get("attachment", item.get("attachments", []))
         references, unread = await self._read_references(_records(files) if files else [])
         return JiraIssue(
@@ -848,3 +849,46 @@ async def question_replies(gateway: TestJira, run: TestRun) -> tuple[ThreadReply
             parents.add(str(comment.get("id")))
     replies = [reply for c in comments if (reply := _human_reply(c, parents, since))]
     return tuple(sorted(replies, key=lambda r: (r.created, r.identifier))[-10:])
+
+
+_EVIDENCE_LIMIT = 32_000
+_EVIDENCE_HEADER_LIMIT = 18_000
+_OMITTED_COMMENTS_MARKER = "\n\n[... earlier comments omitted ...]\n\n"
+
+
+def assemble_evidence(
+    title: str,
+    description: str,
+    comments: Sequence[str],
+    *,
+    limit: int = _EVIDENCE_LIMIT,
+    header_limit: int = _EVIDENCE_HEADER_LIMIT,
+) -> str:
+    """Keep title/description and newest comments within the prompt evidence budget."""
+    full = sanitize_output("\n\n".join((title, description, *comments)))
+    if len(full) <= limit:
+        return full
+    header = sanitize_output("\n\n".join((title, description)))[: min(header_limit, limit)]
+    if not comments:
+        return header[:limit]
+    budget = limit - len(header) - len(_OMITTED_COMMENTS_MARKER)
+    if budget <= 0:
+        return header[:limit]
+    kept: list[str] = []
+    used = 0
+    for raw in reversed(comments):
+        cleaned = sanitize_output(raw)
+        if not cleaned:
+            continue
+        sep = 2 if kept else 0
+        if used + sep + len(cleaned) <= budget:
+            kept.append(cleaned)
+            used += sep + len(cleaned)
+            continue
+        if not kept:
+            kept.append(cleaned[-budget:])
+        break
+    if not kept:
+        return header[:limit]
+    kept.reverse()
+    return f"{header}{_OMITTED_COMMENTS_MARKER}" + "\n\n".join(kept)

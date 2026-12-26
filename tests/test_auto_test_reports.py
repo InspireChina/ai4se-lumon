@@ -631,6 +631,53 @@ def test_accepts_unhyphenated_ac_ids_end_to_end(worker: RunControl) -> None:
     asyncio.run(check())
 
 
+def test_jira_evidence_truncation_preserves_header_and_newest_comments() -> None:
+    from lumon.auto_test.jira import assemble_evidence
+
+    old_comment = "OLD_DECISION " + ("x" * 20_000)
+    middle_comment = "MIDDLE_NOISE " + ("y" * 20_000)
+    latest_comment = "LATEST_CLARIFICATION: use admin role in DEV."
+    evidence = assemble_evidence(
+        "Card title",
+        "Core requirement description.",
+        [old_comment, middle_comment, latest_comment],
+        limit=32_000,
+    )
+    assert len(evidence) <= 32_000
+    assert "Card title" in evidence
+    assert "Core requirement description." in evidence
+    assert "LATEST_CLARIFICATION: use admin role in DEV." in evidence
+    assert "[... earlier comments omitted ...]" in evidence
+    assert "OLD_DECISION" not in evidence
+
+
+def test_ac_quote_normalization_ignores_markdown_decorations(worker: RunControl) -> None:
+    from dataclasses import replace
+
+    worker.issue = replace(
+        worker.issue,
+        evidence="Title\n\n| **AC1** | Calling `POST /api/orders` saves **COMPLETED** status |",
+    )
+
+    async def check() -> None:
+        uid = worker.run.run_id
+        async with worker.listen():
+            await asyncio.to_thread(send, uid, _FILE.model_copy(update={"ac": ("AC1",)}))
+            payload = _submit()
+            report = dict(payload.report) if isinstance(payload.report, dict) else {}
+            report["criteria"] = [
+                {"id": "AC1", "quote": "Calling POST /api/orders saves COMPLETED status"}
+            ]
+            cases = report["cases"]
+            assert isinstance(cases, list) and isinstance(cases[0], dict)
+            report["cases"] = [{**cases[0], "ac_refs": ["AC1"]}]
+            await asyncio.to_thread(send, uid, Submit(report=report))
+        assert worker.run.report is not None
+        assert worker.run.report.criteria[0].id == "AC1"
+
+    asyncio.run(check())
+
+
 def test_qa_variables_are_private_to_worker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

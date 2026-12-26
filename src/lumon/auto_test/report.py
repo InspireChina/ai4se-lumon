@@ -65,11 +65,13 @@ def _has_quote(quote: str, sources: tuple[str, ...]) -> bool:
 
 _QUOTE_PUNCTUATION = str.maketrans("，。；：！？（）［］“”‘’．", ",.;:!?()[]\"\"''.")
 _LIST_PREFIX = re.compile(r"(?m)^[ \t]*(?:[-*•][ \t]+|\(?[0-9０-９]+(?:[.)][ \t]+|、[ \t]*))")
+_MARKDOWN_DECORATION = re.compile(r"\*\*|__|`|(?<!\\)\|")
 _PUNCTUATION_SPACES = re.compile(r"(?<![\d\s])\s*([,.;:!?])\s*(?=[^\W\d_])")
 
 
 def _normalize_quote(text: str) -> str:
-    normalized = _LIST_PREFIX.sub("", text.translate(_QUOTE_PUNCTUATION))
+    cleaned = _MARKDOWN_DECORATION.sub(" ", text.translate(_QUOTE_PUNCTUATION))
+    normalized = _LIST_PREFIX.sub("", cleaned)
     return _PUNCTUATION_SPACES.sub(r"\1", " ".join(normalized.split()))
 
 
