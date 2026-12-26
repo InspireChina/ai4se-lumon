@@ -1,6 +1,6 @@
 # Lumon Auto Test
 
-每轮只启动一个临时 Codex CLI 会话。Lumon 领取一张 Jira 卡，固定工作区仓库的版本，并把平台配置和验收上下文交给 Agent。Agent 决定如何读码、拆分用例、构建和启动应用、准备及清理数据、操作设备、复核结果和取证。Lumon 保存进度与证据，校验最终报告，再回写 Jira。
+每轮只启动一个临时 Codex CLI 会话。Lumon 领取一张 Jira 卡，把已登记仓库清单、平台配置和验收上下文交给 Agent。Agent 优先通过 GitHub MCP 读码，仅在需要本地运行或构建时按需拉取目标仓库的只读副本，自主拆分用例、准备及清理数据、操作设备、复核结果和取证。Lumon 保存进度与证据，校验最终报告，再回写 Jira。
 
 ## 开始前
 
@@ -34,9 +34,9 @@
 
 - **Fetch URL** 填写 HTTPS 下载链接。如需鉴权，可通过地址的用户名和密码部分提供；避免在命令行、聊天或仓库中粘贴完整地址。平台配置在本机加密，密钥保存在同一用户的受限目录。
 - 有下载地址时，Lumon 将地址写入本轮私有临时文件，只将文件路径交给 Agent，本轮结束后清理。Agent 优先使用下载链接，按需解包。若同时配置了构建命令，可用于组装应用或在下载失败时回退。
-- 没有下载地址时，Agent 在固定版本的临时副本中运行构建命令。命令也为空时按仓库指南准备依赖和构建。Agent 自行选择设备、安装和启动应用，在执行时处理工具或环境问题。
+- 没有下载地址时，Agent 按需调用 `lumon auto-test prepare-repo` 获取目标仓库的只读副本，将其复制到独立临时目录后再运行构建命令（命令为空时按仓库指南准备依赖和构建），并保持原只读副本不被修改或写入构建产物。Agent 自行选择设备、安装和启动应用，在执行时处理工具或环境问题。
 
-Lumon 固定工作区仓库版本。Agent 根据 Jira 验收条件和代码选择目标。Web 专属用例不会准备 App。同一仓库的共享功能默认分别测试已配置的 iOS 和 Android，单端需求只测对应平台。未指定环境时使用各平台的首个环境。
+Lumon 默认不预先拉取所有仓库。Agent 根据 Jira 验收条件和仓库信息按需准备目标：纯后端与仅需看代码的任务可直接通过 GitHub MCP 完成；Web 专属用例不会准备 App。同一仓库的共享功能默认分别测试已配置的 iOS 和 Android，单端需求只测对应平台。未指定环境时使用各平台的首个环境。
 
 跨端用例按业务顺序在同一环境中追踪同一条记录。例如在 Web 创建草稿，再在 App 中检查。若两端都适用，分别记录 Web → iOS 和 Web → Android 的结果。每条路径都需要对应平台的证据。准备或安装失败时，查看用例的实际结果和运行日志，定位平台和步骤。
 
@@ -44,15 +44,16 @@ Lumon 固定工作区仓库版本。Agent 根据 Jira 验收条件和代码选�
 
 在 **配置 → 自动测试 → 测试工具 → 流程** 编辑 PlantUML 时序图。预览在 Dashboard 中随输入刷新。选择 **展开时序图** 可使用整个对话框查看细节。按 Esc 返回编辑器。保存后，下次 Auto Test 会读取当前工作区的 `lumon/flows/auto-test-case-generation.puml`。
 
-每轮使用一份[内置提示词](../src/lumon/agents/agent/templates/auto_test.md)。模板以 `${var}` 装入 Jira 正文、参考资料与已核对的回复、时序图、Flow、仓库路径与提交、平台命令、账号和本轮证据目录。`### 可用 Capabilities` 列出启用的能力及完整指南路径。Agent 按需阅读。旧版自定义图仍会加载。如图中引用了旧代理命令，请更新流程或恢复默认图。
+每轮使用一份[内置提示词](../src/lumon/agents/agent/templates/auto_test.md)。模板以 `${var}` 装入 Jira 正文、参考资料与已核对的回复、时序图、Flow、已登记仓库清单、平台命令、账号和本轮证据目录。`### 可用 Capabilities` 列出启用的能力及完整指南路径。Agent 按需阅读。旧版自定义图仍会加载。如图中引用了旧代理命令，请更新流程或恢复默认图。
 
-Agent 只读固定版本，在临时副本中构建。提交代码不能证明服务已部署。同一用例可跨平台。Agent 需在 `test_data` 中记录数据来源、核对和清理情况。只清理本轮创建的资源。中断后请检查是否有遗留资源。
+Agent 按需拉取的仓库副本严格只读（禁止修改或在目录内遗留 `node_modules`、构建产物等文件），需构建或本地启动时在独立临时目录中执行；本轮结束后 Lumon 校验只读副本未被修改并自动清理。提交代码不能证明服务已部署。同一用例可跨平台。Agent 需在 `test_data` 中记录数据来源、核对和清理情况。只清理本轮创建的资源。中断后请检查是否有遗留资源。
 
 ## Agent 回报
 
 `RUN` 是本轮 UUID。只在该会话运行时接收更新。控制命令使用本机私有管道，只有工作进程写入收据。
 
 ```bash
+lumon auto-test prepare-repo --run-id "$RUN" --repo "<repository>"
 lumon auto-test progress --run-id "$RUN" --case-id TC-001 --detail "已验证草稿弹窗关闭"
 lumon auto-test attach --run-id "$RUN" --file screen.png --case-id TC-001 --ac AC-1 --platform web --target "Admin Portal" --step 1 --attempt 1 --purpose acceptance --mode real
 lumon auto-test attach --run-id "$RUN" --file api-sync.json --case-id TC-002 --ac AC-2 --platform backend --target "order-service" --step 1 --attempt 1 --purpose acceptance --mode real

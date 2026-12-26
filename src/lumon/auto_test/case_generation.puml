@@ -5,8 +5,12 @@ participant Lumon
 participant "測試 Agent" as Agent
 participant "測試環境" as QA
 Lumon -> Jira: 認領並確認狀態
-Lumon -> Agent: 提供需求、固定版本、平台、流程與 Capabilities
+Lumon -> Agent: 提供需求、倉庫清單、平台、流程與 Capabilities
 Agent -> Agent: 依驗收條件設計完整用例並選擇 UI 或後端驗收方式
+opt 需要本機執行或建置源碼
+  Agent -> Lumon: 按需執行 prepare-repo 取得唯讀源碼副本
+  Agent -> Agent: 複製到獨立暫存目錄安裝依賴、啟動或建置（保持唯讀副本乾淨）
+end
 opt 需要行動應用
   Agent -> Agent: 有下載網址時取得成品，否則在本機建置
   Agent -> QA: 選擇裝置、安裝並啟動應用

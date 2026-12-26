@@ -2910,7 +2910,7 @@ def test_agent_prepares_selected_platform_and_submits_evidence(
         assert targets[2]["build_command"] == "yarn build:android"
         assert "fetch_url_file" not in targets[3] and not targets[3]["build_command"]
         assert "同一条业务记录" in prompt and "独立取证" in prompt
-        assert "步骤序号" in prompt and "自行安装依赖" in prompt
+        assert "步骤序号" in prompt and "自行安装依赖" in prompt and "独立临时目录" in prompt
         assert "自主恢复" in prompt and "AC1" in prompt and "### 可用 Flows" in prompt
         assert "授权界面或 API" in prompt and "后端与 API 验收" in prompt
         reference = Path(targets[2]["fetch_url_file"])
