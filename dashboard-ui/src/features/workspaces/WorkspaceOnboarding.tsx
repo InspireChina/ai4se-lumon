@@ -168,7 +168,7 @@ export function WorkspaceOnboarding({ onReady, onError, onCancel }: WorkspaceOnb
 
   return <main className="onboarding-wrap"><section className={`onboarding-card onboarding-v2 ${created ? "onboarding-complete" : ""}`}>
     <LanguagePicker className="onboarding-language" />
-    <div className="onboarding-brand"><img className="onboarding-logo" src="/lumon-mark.png" alt={t("app.brandAlt")} /><strong>Lumon</strong></div>
+    <div className="onboarding-brand"><img className="onboarding-logo" src="/lumon-mark.svg" alt={t("app.brandAlt")} /><strong>Lumon</strong></div>
     <div className="onboarding-heading"><h1>{created ? t("onboarding.created") : title}</h1>
       {onCancel && !created && <button type="button" className="button button-secondary" disabled={submitting} onClick={onCancel}>{t("onboarding.cancel")}</button>}
     </div>

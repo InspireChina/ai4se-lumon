@@ -321,7 +321,7 @@ export function App(): React.JSX.Element {
       <aside className="sidebar" id="dashboard-navigation">
         <div className="brand-lockup">
           <div className="brand-lockup-main">
-            <img className="brand-logo" src="/lumon-mark.png" alt={t("app.brandAlt")} />
+            <img className="brand-logo" src="/lumon-mark.svg" alt={t("app.brandAlt")} />
             <div className="brand-copy">
               <strong>Lumon</strong>
               <small>{t("app.slogan")}</small>

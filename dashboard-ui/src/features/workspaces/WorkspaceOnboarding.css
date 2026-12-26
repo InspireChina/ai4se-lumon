@@ -1,7 +1,6 @@
 .onboarding-card.onboarding-v2::before { display: none; }
 .onboarding-card.onboarding-v2 { width: min(100%, 1060px); padding: 32px; border-radius: 16px; }
 .onboarding-v2 .onboarding-brand { margin-bottom: 20px; }
-.onboarding-v2 .onboarding-brand > strong { font-size: 22px; letter-spacing: -0.6px; }
 .onboarding-card.onboarding-v2 h1 { margin-bottom: 24px; font-size: 30px; }
 .onboarding-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 24px; }
 .onboarding-card.onboarding-v2 .onboarding-heading h1 { margin-bottom: 0; }

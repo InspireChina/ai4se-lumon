@@ -13,7 +13,7 @@ def main() -> int:
     index = static / "index.html"
     for asset in (
         index,
-        static / "lumon-mark.png",
+        static / "lumon-mark.svg",
         static / "inspire-group-logo-white.png",
         static / "fonts/InterVariable.woff2",
         static / "fonts/Inter-LICENSE.txt",

@@ -11,6 +11,9 @@ export const changelog: Series[] = [
   {
     version: "2.9", firstReleased: "2026-12-17",
     highlights: [
+      { en: "See the new Lumon logo and Inter typeface throughout the Dashboard",
+        "zh-CN": "Dashboard 采用新版 Lumon 标志和 Inter 字体",
+        "zh-TW": "Dashboard 採用新版 Lumon 標誌與 Inter 字體" },
       { en: "Restrict Feishu Agent requests to Workspace work and periodically refresh the initial rules prompt every 10 turns",
         "zh-CN": "飞书 Agent 明确限定仅处理当前 Workspace 工作并拒绝宿主机探测，长对话每 10 轮自动重发初始化规则以防遗忘",
         "zh-TW": "飛書 Agent 明確限定僅處理目前 Workspace 工作並拒絕宿主機探測，長對話每 10 輪自動重發初始化規則以防遺忘" },
