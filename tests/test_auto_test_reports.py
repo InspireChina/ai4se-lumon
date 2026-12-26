@@ -751,24 +751,60 @@ def test_ac_quote_normalization_ignores_markdown_decorations(worker: RunControl)
 
     worker.issue = replace(
         worker.issue,
-        evidence="Title\n\n| **AC1** | Calling `POST /api/orders` saves **COMPLETED** status |",
+        evidence=(
+            "Title\n\n"
+            "| **AC1** | Calling **`POST /api/orders`** saves **COMPLETED** status |\n"
+            "点击**提交**按钮后，状态变为 `COMPLETED`（`draft`），**AC2**: 100 items。\n"
+            "将__旧值__替换为~~临时~~新值"
+        ),
     )
 
     async def check() -> None:
         uid = worker.run.run_id
         async with worker.listen():
-            await asyncio.to_thread(send, uid, _FILE.model_copy(update={"ac": ("AC1",)}))
+            await asyncio.to_thread(send, uid, _FILE.model_copy(update={"ac": ("AC1", "AC2")}))
             payload = _submit()
             report = dict(payload.report) if isinstance(payload.report, dict) else {}
             report["criteria"] = [
-                {"id": "AC1", "quote": "Calling POST /api/orders saves COMPLETED status"}
+                {"id": "AC1", "quote": "Calling POST /api/orders saves COMPLETED status"},
+                {
+                    "id": "AC2",
+                    "quote": (
+                        "点击提交按钮后，状态变为 COMPLETED（draft），AC2: 100 items。 "
+                        "将旧值替换为临时新值"
+                    ),
+                },
             ]
             cases = report["cases"]
             assert isinstance(cases, list) and isinstance(cases[0], dict)
-            report["cases"] = [{**cases[0], "ac_refs": ["AC1"]}]
+            report["cases"] = [{**cases[0], "ac_refs": ["AC1", "AC2"]}]
             await asyncio.to_thread(send, uid, Submit(report=report))
         assert worker.run.report is not None
-        assert worker.run.report.criteria[0].id == "AC1"
+        assert [item.id for item in worker.run.report.criteria] == ["AC1", "AC2"]
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize(
+    ("source", "misquote"),
+    [
+        ("Limit the payload to `2**10` bytes.", "Limit the payload to 210 bytes."),
+        ("Use the order__id field.", "Use the orderid field."),
+        ("Use `order__item__id` here.", "Use orderitemid here."),
+        ("Calculate 2**3 + 2**4.", "Calculate 23 + 24."),
+    ],
+)
+def test_ac_quote_preserves_literal_symbols(worker: RunControl, source: str, misquote: str) -> None:
+    worker.issue = JiraIssue("QA-1", "Save draft", source)
+
+    async def check() -> None:
+        uid = worker.run.run_id
+        async with worker.listen():
+            await asyncio.to_thread(send, uid, _FILE)
+            with pytest.raises(PreflightError, match="Quote each AC"):
+                await asyncio.to_thread(send, uid, _submit(quote=misquote))
+            await asyncio.to_thread(send, uid, _submit(quote=source.replace("`", "")))
+        assert worker.run.report is not None
 
     asyncio.run(check())
 

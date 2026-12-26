@@ -65,13 +65,20 @@ def _has_quote(quote: str, sources: tuple[str, ...]) -> bool:
 
 _QUOTE_PUNCTUATION = str.maketrans("，。；：！？（）［］“”‘’．", ",.;:!?()[]\"\"''.")
 _LIST_PREFIX = re.compile(r"(?m)^[ \t]*(?:[-*•][ \t]+|\(?[0-9０-９]+(?:[.)][ \t]+|、[ \t]*))")
-_MARKDOWN_DECORATION = re.compile(r"\*\*|__|`|(?<!\\)\|")
+_CODE_SPAN = re.compile(r"(?<!\\)`([^`\n]+)`")
+# Skip code spans and avoid treating operators or parts of identifiers as emphasis.
+_INLINE_MARKDOWN = re.compile(
+    _CODE_SPAN.pattern
+    + r"|(?<![\\A-Za-z0-9_])(?P<mark>\*\*|__|~~)(?=\S)(?P<body>.+?)(?<![\s\\])(?P=mark)"
+)
+_TABLE_PIPE = re.compile(r"(?<!\\)\|")
 _PUNCTUATION_SPACES = re.compile(r"(?<![\d\s])\s*([,.;:!?])\s*(?=[^\W\d_])")
 
 
 def _normalize_quote(text: str) -> str:
-    cleaned = _MARKDOWN_DECORATION.sub(" ", text.translate(_QUOTE_PUNCTUATION))
-    normalized = _LIST_PREFIX.sub("", cleaned)
+    unstyled = _INLINE_MARKDOWN.sub(lambda m: m["body"] or m[0], text.translate(_QUOTE_PUNCTUATION))
+    plain = _CODE_SPAN.sub(r"\1", unstyled)
+    normalized = _LIST_PREFIX.sub("", _TABLE_PIPE.sub(" ", plain))
     return _PUNCTUATION_SPACES.sub(r"\1", " ".join(normalized.split()))
 
 
