@@ -1,10 +1,12 @@
-import { ChevronDown, ChevronUp, ExternalLink, LoaderCircle, MessageSquare, RefreshCw, Search, UserRound, UsersRound } from "lucide-react";
+import { ChevronDown, ChevronRight, CornerDownRight, ExternalLink, ListFilter, LoaderCircle, MessageSquare, RefreshCw, Search, UserRound, UsersRound } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { ApiError, dashboardApi } from "../../app/api";
+import { formatSeconds } from "../../shared/duration";
 import { useI18n } from "../../shared/i18n";
 import type { ChatInteraction, ChatInteractionDetail, ChatInteractionPage, ChatKind } from "../../shared/types";
+import "./ChatHistoryPage.css";
 
 export function ChatHistoryPage({ workspaceId }: { workspaceId: string }): React.JSX.Element {
   const { locale, t } = useI18n();
@@ -29,42 +31,47 @@ export function ChatHistoryPage({ workspaceId }: { workspaceId: string }): React
     return () => { cancelled = true; };
   }, [workspaceId, kind, search, offset, refresh]);
 
-  function timeLabel(timestamp: string): string {
-    const date = new Date(timestamp);
-    return Number.isNaN(date.valueOf()) ? "—" : date.toLocaleString(locale, {
-      month: "short", day: "numeric", year: "numeric", hour: "2-digit", minute: "2-digit",
-    });
-  }
-
-  return <div className="page-stack">
+  return <div className="page-stack chat-history-page">
     <div className="page-heading">
-      <div><h1>{t("app.agentSettings")}</h1><p className="muted">{t("chat.subtitle")}</p></div>
+      <h1>{t("app.agentSettings")}</h1>
       <button className="button button-secondary" type="button" onClick={() => setRefresh((value) => value + 1)} disabled={loading}>
         <RefreshCw size={15} />{t("overview.refresh")}
       </button>
     </div>
     <section className="panel chat-activity" aria-label={t("chat.title")}>
-      <div className="panel-heading"><h2>{t("chat.title")}</h2><span className="muted">{page.total}</span></div>
-      <form className="chat-filters" onSubmit={(event) => { event.preventDefault(); setOffset(0); setSearch(searchInput.trim()); setRefresh((value) => value + 1); }}>
-        <label className="sr-only" htmlFor="chat-kind">{t("chat.type")}</label>
-        <select id="chat-kind" className="text-input" value={kind} onChange={(event) => { setOffset(0); setKind(event.target.value as ChatKind); }}>
-          <option value="all">{t("chat.all")}</option><option value="group">{t("chat.group")}</option><option value="direct">{t("chat.direct")}</option>
-        </select>
-        <div className="chat-search">
-          <label className="sr-only" htmlFor="chat-search">{t("chat.search")}</label>
-          <input id="chat-search" className="text-input" value={searchInput} maxLength={200} placeholder={t("chat.search")} onChange={(event) => setSearchInput(event.target.value)} />
-          <button className="icon-button" type="submit" aria-label={t("chat.search")}><Search size={16} /></button>
-        </div>
-      </form>
+      <div className="panel-heading">
+        <h2>{t("chat.title")}{!loading && !error && <span className="chat-count">{page.total.toLocaleString(locale)}</span>}</h2>
+        <form className="chat-filters" onSubmit={(event) => { event.preventDefault(); setOffset(0); setSearch(searchInput.trim()); setRefresh((value) => value + 1); }}>
+          <div className="chat-search">
+            <button type="submit" aria-label={t("chat.search")}><Search size={16} aria-hidden="true" /></button>
+            <input id="chat-search" type="search" aria-label={t("chat.search")} value={searchInput} maxLength={200} placeholder={t("chat.search")} onChange={(event) => {
+              setSearchInput(event.target.value);
+              if (!event.target.value && search) { setOffset(0); setSearch(""); }
+            }} />
+          </div>
+          <label className="chat-kind">
+            <ListFilter size={15} aria-hidden="true" />
+            <select id="chat-kind" aria-label={t("chat.type")} value={kind} onChange={(event) => { setOffset(0); setKind(event.target.value as ChatKind); }}>
+              <option value="all">{t("chat.all")}</option><option value="group">{t("chat.group")}</option><option value="direct">{t("chat.direct")}</option>
+            </select>
+            <ChevronDown size={14} aria-hidden="true" />
+          </label>
+        </form>
+      </div>
       {error ? <p className="chat-empty" role="alert">{error instanceof ApiError ? error.message : t("app.dashboardRequestFailed")}</p>
         : loading ? <div className="loading-inline" role="status"><LoaderCircle size={18} className="spin" />{t("chat.loading")}</div>
-          : page.items.length ? <div className="table-scroll chat-table-scroll" tabIndex={0} role="region" aria-label={t("chat.title")}>
-            <table className="scan-history-table chat-activity-table">
-              <colgroup><col className="chat-time-column" /><col className="chat-source-column" /><col className="chat-user-column" /><col className="chat-text-column" /><col className="chat-text-column" /><col className="chat-status-column" /><col className="chat-duration-column" /><col className="chat-trace-column" /></colgroup>
-              <thead><tr><th scope="col">{t("autoScan.started")}</th><th scope="col">{t("chat.source")}</th><th scope="col">{t("chat.user")}</th><th scope="col">{t("chat.input")}</th><th scope="col">{t("chat.output")}</th><th scope="col">{t("autoScan.status")}</th><th scope="col">{t("autoScan.duration")}</th><th scope="col">Langfuse</th></tr></thead>
-              <tbody>{page.items.map((interaction) => <InteractionRow key={`${workspaceId}:${interaction.run_id}`} workspaceId={workspaceId} interaction={interaction} timeLabel={timeLabel(interaction.started_at)} />)}</tbody>
-            </table>
-          </div> : <div className="chat-empty"><MessageSquare size={22} /><p>{t("chat.empty")}</p></div>}
+          : page.items.length ? <table className="chat-activity-table" aria-label={t("chat.title")}>
+            <thead><tr>
+              <th scope="col" className="chat-time">{t("autoScan.started")}</th>
+              <th scope="col" className="chat-person">{t("chat.user")}</th>
+              <th scope="col">{t("chat.conversation")}</th>
+              <th scope="col" className="chat-status">{t("autoScan.status")}</th>
+              <th scope="col" className="chat-duration">{t("autoScan.duration")}</th>
+              <th scope="col" className="chat-trace">Langfuse</th>
+              <th className="chat-action" aria-label={t("chat.expand")} />
+            </tr></thead>
+            <tbody>{page.items.map((interaction) => <InteractionRow key={`${workspaceId}:${interaction.run_id}`} workspaceId={workspaceId} interaction={interaction} />)}</tbody>
+          </table> : <div className="chat-empty"><MessageSquare size={22} /><p>{t("chat.empty")}</p></div>}
       {page.total > 20 && <div className="chat-pagination">
         <button className="button button-secondary" type="button" disabled={loading || offset === 0} onClick={() => setOffset((value) => value - 20)}>{t("autoScan.previous")}</button>
         <span className="muted">{Math.floor(offset / 20) + 1} / {Math.ceil(page.total / 20)}</span>
@@ -74,64 +81,110 @@ export function ChatHistoryPage({ workspaceId }: { workspaceId: string }): React
   </div>;
 }
 
-type MessageColumn = "input" | "output";
-
-function InteractionRow({ workspaceId, interaction, timeLabel }: {
-  workspaceId: string; interaction: ChatInteraction; timeLabel: string;
+function InteractionRow({ workspaceId, interaction }: {
+  workspaceId: string; interaction: ChatInteraction;
 }): React.JSX.Element {
-  const { t } = useI18n();
-  const [expanded, setExpanded] = useState({ input: false, output: false });
+  const { locale, t } = useI18n();
+  const id = useId();
+  const [expanded, setExpanded] = useState(false);
   const [detail, setDetail] = useState<ChatInteractionDetail | null>(null);
-  const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
-  const [retry, setRetry] = useState(0);
-  const needsDetail = (expanded.input || expanded.output) && !detail;
 
   useEffect(() => {
-    if (!needsDetail) return;
+    if (!expanded || detail) return;
     let cancelled = false;
-    setLoading(true);
-    setFailed(false);
     dashboardApi.getConversation(workspaceId, interaction.run_id)
       .then((next) => { if (!cancelled) setDetail(next); })
-      .catch(() => { if (!cancelled) setFailed(true); })
-      .finally(() => { if (!cancelled) setLoading(false); });
+      .catch(() => { if (!cancelled) setFailed(true); });
     return () => { cancelled = true; };
-  }, [needsDetail, workspaceId, interaction.run_id, retry]);
+  }, [expanded, detail, workspaceId, interaction.run_id]);
 
+  const date = new Date(interaction.started_at);
+  const valid = Number.isFinite(date.valueOf());
+  const day = valid ? date.toLocaleDateString(locale, { dateStyle: "medium" }) : "";
+  const time = valid ? date.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" }) : "—";
   const direct = ["p2p", "private", "dm"].includes(interaction.chat_type.toLowerCase());
-  const sourceName = direct ? null : interaction.chat_name;
+  const source = direct ? t("chat.direct") : interaction.chat_name || t("chat.group");
+  const user = interaction.sender_name || identifierLabel(interaction.sender_id);
   const traceUrl = interaction.trace_url ? safeLink(interaction.trace_url) : "";
-  return <tr>
-    <td><time dateTime={interaction.started_at}>{timeLabel}</time></td>
-    <td><span className={`chat-source-tag ${direct ? "chat-source-direct" : "chat-source-group"}`}>{direct ? <UserRound size={12} aria-hidden="true" /> : <UsersRound size={12} aria-hidden="true" />}{direct ? t("chat.direct") : t("chat.group")}</span>{sourceName && <span className="chat-display-name" title={sourceName}>{sourceName}</span>}</td>
-    <td>{interaction.sender_name && <span className="chat-display-name" title={interaction.sender_name}>{interaction.sender_name}</span>}<span className="chat-id mono" title={interaction.sender_id}>{identifierLabel(interaction.sender_id)}</span></td>
-    {(["input", "output"] as const).map((column) => <MessageCell key={column} column={column} preview={column === "input" ? interaction.input_preview : interaction.output_preview} text={detail ? (column === "input" ? detail.input_text : detail.output_text) : null} expanded={expanded[column]} loading={loading} failed={failed} onToggle={() => {
-      if (!expanded[column] && failed) setRetry((count) => count + 1);
-      setExpanded((current) => ({ ...current, [column]: !current[column] }));
-    }} />)}
-    <td><RunStatus status={interaction.status} /></td>
-    <td className="chat-duration">{interaction.duration_seconds === null ? "—" : `${Math.floor(interaction.duration_seconds / 60)}m${interaction.duration_seconds % 60}s`}</td>
-    <td className="chat-trace">{traceUrl ? <a className="chat-trace-link" href={traceUrl} target="_blank" rel="noopener noreferrer" aria-label={`${t("chat.viewTrace")} · ${timeLabel}`}>{t("chat.viewTrace")}<ExternalLink size={12} aria-hidden="true" /></a> : "—"}</td>
-  </tr>;
+  const toggle = expanded ? t("chat.collapse") : t("chat.expand");
+  const reply = interaction.output_preview.trim().split(/\n\s*\n/, 1)[0];
+  function toggleDetail() {
+    setFailed(false);
+    setExpanded((open) => !open);
+  }
+  return <>
+    <tr className={expanded ? "chat-row is-open" : "chat-row"} onClick={(event) => {
+      if (event.target instanceof Element && event.target.closest("a, button")) return;
+      if (window.getSelection()?.isCollapsed === false) return;
+      toggleDetail();
+    }}>
+      <td className="chat-time">
+        <time dateTime={interaction.started_at}><span>{time}</span>{day && <span>{day}</span>}</time>
+      </td>
+      <td className="chat-person">
+        <span className="chat-name" title={interaction.sender_id}>{user}</span>
+        <span className="chat-source" title={source}>
+          {direct ? <UserRound size={13} aria-hidden="true" /> : <UsersRound size={13} aria-hidden="true" />}
+          <span>{source}</span>
+        </span>
+      </td>
+      <td className="chat-preview">
+        <span className="chat-question"><span className="sr-only">{t("chat.input")} </span>{inputSummary(interaction.input_preview) || "—"}</span>
+        {reply && <span className="chat-reply">
+          <CornerDownRight size={14} aria-hidden="true" />
+          <span><span className="sr-only">{t("chat.output")} </span>
+            <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml allowedElements={[]} unwrapDisallowed>{reply}</ReactMarkdown>
+          </span>
+        </span>}
+      </td>
+      <td className="chat-status"><RunStatus status={interaction.status} /></td>
+      <td className="chat-duration">{interaction.duration_seconds === null ? "—" : formatSeconds(interaction.duration_seconds)}</td>
+      <td className="chat-trace">{traceUrl ? <a className="chat-trace-link" href={traceUrl} target="_blank" rel="noopener noreferrer"
+        title={t("chat.viewTrace")} aria-label={["Langfuse", t("chat.viewTrace"), user, day, time].join(" · ")}>
+        <ExternalLink size={15} aria-hidden="true" /><span>{t("chat.viewTrace")}</span>
+      </a> : "—"}</td>
+      <td className="chat-action">
+        <button className="chat-toggle" type="button" aria-expanded={expanded} aria-controls={expanded ? id : undefined}
+          aria-label={[toggle, user, day, time].join(" · ")} onClick={toggleDetail}>
+          {expanded ? <ChevronDown size={17} aria-hidden="true" /> : <ChevronRight size={17} aria-hidden="true" />}
+        </button>
+      </td>
+    </tr>
+    {expanded && <tr className="chat-detail" id={id}><td colSpan={7}>
+      {failed ? <p role="alert">{t("chat.messageFailed")}</p>
+        : !detail ? <p role="status"><LoaderCircle size={15} className="spin" aria-hidden="true" />{t("chat.messageLoading")}</p>
+          : <dl>
+            <dt>{t("chat.user")}</dt>
+            <dd className="chat-identity">{interaction.sender_name} <span className="mono">{interaction.sender_id}</span>{!direct && interaction.chat_name && <span>{interaction.chat_name}</span>}</dd>
+            <dt>{t("chat.input")}</dt>
+            <dd className="chat-input"><MessageInput text={detail.input_text} /></dd>
+            <dt>{t("chat.output")}</dt>
+            <dd className="chat-output"><MessageMarkdown text={detail.output_text || "—"} /></dd>
+          </dl>}
+    </td></tr>}
+  </>;
 }
 
-function MessageCell({ column, preview, text, expanded, loading, failed, onToggle }: {
-  column: MessageColumn; preview: string; text: string | null; expanded: boolean;
-  loading: boolean; failed: boolean; onToggle: () => void;
-}): React.JSX.Element {
-  const { t } = useI18n();
-  const id = useId();
-  const content = expanded && text !== null ? text : preview;
-  const action = expanded ? t("chat.collapse") : t("chat.expand");
-  return <td>
-    <div id={id} className={`chat-summary chat-${column}${expanded ? " chat-message-expanded" : ""}`}>
-      {column === "output" ? <MessageMarkdown text={content || "—"} /> : content || "—"}
-    </div>
-    {expanded && loading && <span className="chat-message-note" role="status">{t("chat.messageLoading")}</span>}
-    {expanded && failed && <span className="chat-message-note" role="alert">{t("chat.messageFailed")}</span>}
-    {preview && <button className="chat-message-toggle" type="button" aria-expanded={expanded} aria-controls={id} aria-label={`${action} ${t(`chat.${column}`)}`} onClick={onToggle}>{action}{expanded ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}</button>}
-  </td>;
+// Feishu escapes '<' inside its quoted text, so each block stops at the next tag.
+const feishuContext = /<feishu-(quoted-message|shared-context)>([^<]*)<\/feishu-\1>/g;
+
+// Older records can contain Feishu's context wrappers even in the truncated preview.
+function inputSummary(text: string): string {
+  const request = text.replace(feishuContext, "").trim();
+  return (request || text).replace(/<\/?feishu-(?:quoted-message|shared-context)>/g, "").trim();
+}
+
+function MessageInput({ text }: { text: string }): React.JSX.Element {
+  const blocks = [];
+  let offset = 0;
+  for (const match of text.matchAll(feishuContext)) {
+    const message = text.slice(offset, match.index);
+    if (message.trim()) blocks.push(message);
+    blocks.push(<blockquote key={match.index}>{match[2].trim().replaceAll("&lt;", "<")}</blockquote>);
+    offset = match.index + match[0].length;
+  }
+  return <>{blocks}{text.slice(offset).trimStart() || (!blocks.length && "—")}</>;
 }
 
 function MessageMarkdown({ text }: { text: string }): React.JSX.Element {

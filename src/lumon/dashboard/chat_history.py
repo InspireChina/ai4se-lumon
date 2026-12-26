@@ -100,7 +100,7 @@ class AgentChatHistory:
                 f"SELECT COUNT(*) FROM ({_INTERACTIONS})", parameters
             ).fetchone()[0]
             rows = connection.execute(
-                _with_trace_url(connection)
+                _list_query(connection)
                 + " ORDER BY r.started_at DESC, r.run_id DESC LIMIT :limit OFFSET :offset",
                 parameters,
             ).fetchall()
@@ -168,13 +168,20 @@ def _interaction(row: sqlite3.Row) -> ChatInteraction:
     )
 
 
-def _with_trace_url(connection: sqlite3.Connection) -> str:
+def _list_query(connection: sqlite3.Connection) -> str:
     # The read-only Dashboard must also work before the Agent migrates an older database.
-    columns = {row["name"] for row in connection.execute("PRAGMA table_info(runs)")}
-    trace_column = "r.trace_url" if "trace_url" in columns else "NULL"
-    return _INTERACTIONS.replace(
+    run_columns = {row["name"] for row in connection.execute("PRAGMA table_info(runs)")}
+    event_columns = {row["name"] for row in connection.execute("PRAGMA table_info(events)")}
+    trace_column = "r.trace_url" if "trace_url" in run_columns else "NULL"
+    query = _INTERACTIONS.replace(
         "SELECT r.run_id,", f"SELECT {trace_column} AS trace_url, r.run_id,"
     )
+    # A long Feishu quote can fill the entire preview. Keep the context in the detail view.
+    if "request_text" in event_columns:
+        query = query.replace(
+            "e.text AS input_text", "COALESCE(NULLIF(e.request_text, ''), e.text) AS input_text"
+        )
+    return query
 
 
 def _preview(text: str | None, *, preserve_lines: bool = False) -> str:

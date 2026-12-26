@@ -11,6 +11,9 @@ export const changelog: Series[] = [
   {
     version: "2.9", firstReleased: "2026-12-17",
     highlights: [
+      { en: "Read each Feishu message and Agent reply together and expand the row to see the full exchange",
+        "zh-CN": "在 Agent 对话记录中同时预览飞书消息和回复，展开整行即可查看全文",
+        "zh-TW": "在 Agent 對話記錄中同時預覽飛書訊息和回覆，展開整列即可查看全文" },
       { en: "See elapsed time for each Auto Scan stage during and after a scan",
         "zh-CN": "在 Auto Scan 运行中和结束后查看各阶段的实际耗时",
         "zh-TW": "在 Auto Scan 執行中和結束後查看各階段的實際耗時" },

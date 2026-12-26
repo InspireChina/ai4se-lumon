@@ -20,7 +20,7 @@ const group: ChatInteraction = {
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); localStorage.removeItem("lumon.locale"); });
 
-it("shows a compact table with source tags and keeps full messages unloaded by default", async () => {
+it("pairs each question and reply with the sender and source, keeping full messages unloaded", async () => {
   const list = vi.spyOn(dashboardApi, "listConversations").mockResolvedValue({ items: [direct, group], total: 22 });
   const detail = vi.spyOn(dashboardApi, "getConversation");
   const container = document.createElement("div");
@@ -31,27 +31,28 @@ it("shows a compact table with source tags and keeps full messages unloaded by d
     await act(async () => root.render(<I18nProvider><LanguagePicker /><ChatHistoryPage workspaceId="workspace-one" /></I18nProvider>));
     expect(list).toHaveBeenLastCalledWith("workspace-one", "all", "", 0);
     expect(container.querySelectorAll("table")).toHaveLength(1);
-    expect(Array.from(container.querySelectorAll("th"), (cell) => cell.textContent)).toEqual(["Started", "Source", "User", "Input", "Output", "Status", "Duration", "Langfuse"]);
-    expect(container.querySelectorAll("tbody tr")).toHaveLength(2);
-    expect(container.textContent).toContain("12m13s");
-    expect(container.textContent).toContain("ou_123…abcd");
-    expect(container.textContent).toContain("MBPass Engineering");
-    const directCells = container.querySelectorAll("tbody tr")[0].querySelectorAll("td");
-    const groupSource = container.querySelectorAll("tbody tr")[1].querySelectorAll("td")[1];
-    expect(directCells[1].textContent).toBe("Direct message");
-    expect(directCells[1].querySelectorAll("[title], .chat-display-name, .chat-id")).toHaveLength(0);
-    expect(groupSource.textContent).toBe("Group threadMBPass Engineering");
-    expect(groupSource.querySelector(".chat-id")).toBeNull();
+    expect(Array.from(container.querySelectorAll("th[scope=col]"), (cell) => cell.textContent)).toEqual(["Started", "User", "Conversation", "Status", "Duration", "Langfuse"]);
+    expect(container.querySelector(".chat-count")?.textContent).toBe("22");
+    const rows = container.querySelectorAll("tbody tr");
+    expect(rows).toHaveLength(2);
+    expect(rows[0].querySelectorAll("time span")).toHaveLength(2);
+    expect(rows[0].querySelector("time")?.dateTime).toBe(direct.started_at);
+    expect(rows[0].querySelector(".chat-name")?.textContent).toBe(direct.sender_name);
+    expect(rows[0].querySelector(".chat-name")?.getAttribute("title")).toBe(direct.sender_id);
+    expect(rows[0].querySelector(".chat-source")?.textContent).toBe("Direct message");
+    expect(rows[0].querySelector(".chat-question")?.textContent).toContain(direct.input_preview);
+    expect(rows[0].querySelector(".chat-reply")?.textContent).toContain("Done.");
+    expect(rows[0].querySelector(".chat-duration")?.textContent).toBe("12m 13s");
+    expect(rows[1].querySelector(".chat-source")?.textContent).toBe(group.chat_name);
+    expect(rows[1].querySelector(".chat-name")?.textContent).toBe(group.sender_id);
+    expect(rows[1].querySelector(".chat-reply")).toBeNull();
+    expect(rows[1].querySelector(".chat-duration")?.textContent).toBe("—");
+    expect(container.textContent).not.toContain(direct.sender_id);
     expect(container.textContent).not.toContain(direct.chat_id);
     expect(container.textContent).not.toContain(group.chat_id);
-    expect(directCells[2].textContent).toContain("Xiaobin Zheng");
-    expect(directCells[2].querySelector(".chat-id")?.getAttribute("title")).toBe(direct.sender_id);
-    expect(container.querySelectorAll("tbody tr")[1].lastElementChild?.textContent).toBe("—");
-    expect(directCells[6].textContent).toBe("12m13s");
-    expect(container.querySelectorAll("article, details, img, tbody a")).toHaveLength(0);
-    expect(container.querySelector(".chat-source-direct")?.textContent).toBe("Direct message");
-    expect(container.querySelector(".chat-source-group")?.textContent).toBe("Group thread");
-    expect(container.querySelectorAll(".chat-message-toggle[aria-expanded=false]")).toHaveLength(3);
+    expect(container.textContent).not.toContain("private-image.png");
+    expect(container.querySelectorAll("img, tbody a, .chat-detail")).toHaveLength(0);
+    expect(container.querySelectorAll("tbody button[aria-expanded=false]")).toHaveLength(2);
     expect(detail).not.toHaveBeenCalled();
     expect(container.querySelector("h1")?.textContent).toBe("Agent");
     const requestsBeforeLocaleChange = list.mock.calls.length;
@@ -79,6 +80,12 @@ it("shows a compact table with source tags and keeps full messages unloaded by d
     });
     await act(async () => container.querySelector("form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
     expect(list).toHaveBeenLastCalledWith("workspace-one", "group", "user-two", 0);
+    await act(async () => {
+      const input = container.querySelector<HTMLInputElement>("#chat-search")!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(list).toHaveBeenLastCalledWith("workspace-one", "group", "", 0);
   } finally {
     await act(async () => root.unmount());
   }
@@ -105,7 +112,10 @@ it.each([
     expect(link.getAttribute("rel")).toBe("noopener noreferrer");
     expect(link.getAttribute("aria-label")).toContain(label);
     expect(link.getAttribute("download")).toBeNull();
-    expect(container.querySelectorAll("tbody tr")[1].lastElementChild?.textContent).toBe("—");
+    expect(container.querySelectorAll("tbody tr")[1].querySelector(".chat-trace")?.textContent).toBe("—");
+    link.addEventListener("click", (event) => event.preventDefault());
+    await act(async () => link.click());
+    expect(container.querySelector(".chat-detail")).toBeNull();
     expect(detail).not.toHaveBeenCalled();
     expect(list).toHaveBeenCalledTimes(1);
   } finally {
@@ -122,14 +132,14 @@ it.each(["javascript:alert(1)", "https://user:secret@example.com/trace", "/priva
     try {
       await act(async () => root.render(<I18nProvider><ChatHistoryPage workspaceId="workspace-one" /></I18nProvider>));
       expect(container.querySelector(".chat-trace-link")).toBeNull();
-      expect(container.querySelector("tbody tr")?.lastElementChild?.textContent).toBe("—");
+      expect(container.querySelector("tbody .chat-trace")?.textContent).toBe("—");
     } finally {
       await act(async () => root.unmount());
     }
   },
 );
 
-it("expands input and Markdown output independently using one lazy, cached message read", async () => {
+it("opens the entire conversation from the row and reuses the result when reopened by button", async () => {
   vi.spyOn(dashboardApi, "listConversations").mockResolvedValue({ items: [direct], total: 1 });
   let resolveDetail!: (detail: ChatInteractionDetail) => void;
   const detail = vi.spyOn(dashboardApi, "getConversation").mockReturnValue(new Promise((resolve) => { resolveDetail = resolve; }));
@@ -139,25 +149,31 @@ it("expands input and Markdown output independently using one lazy, cached messa
   localStorage.setItem("lumon.locale", "en");
   try {
     await act(async () => root.render(<I18nProvider><ChatHistoryPage workspaceId="workspace-one" /></I18nProvider>));
-    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Expand Output"]')!.click());
+    const toggle = container.querySelector<HTMLButtonElement>(".chat-toggle")!;
+    expect(toggle.getAttribute("aria-label")).toContain("Expand conversation");
+    await act(async () => container.querySelector<HTMLElement>(".chat-question")!.click());
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
     expect(container.querySelector('[role="status"]')?.textContent).toBe("Loading full message…");
     expect(detail).toHaveBeenCalledExactlyOnceWith("workspace-one", direct.run_id);
-    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Expand Input"]')!.click());
-    expect(detail).toHaveBeenCalledTimes(1);
     const input = "Original question\n".repeat(30) + "FULL INPUT END";
     const output = "**Complete**\n\n1. `Ready`\n2. FULL OUTPUT END\n\n![private](https://example.com/private.png)<script>alert(1)</script>";
     await act(async () => resolveDetail({ run_id: direct.run_id, input_text: input, output_text: output }));
-    expect(container.querySelectorAll(".chat-message-expanded")).toHaveLength(2);
+    expect(container.querySelectorAll(".chat-detail")).toHaveLength(1);
+    expect(container.querySelector<HTMLTableCellElement>(".chat-detail > td")?.colSpan).toBe(7);
+    expect(container.querySelector(".chat-identity")?.textContent).toContain(direct.sender_id);
     expect(container.querySelector(".chat-input")?.textContent).toBe(input);
     expect(container.querySelector(".chat-output strong")?.textContent).toBe("Complete");
     expect(container.querySelector(".chat-output")?.textContent).toContain("FULL OUTPUT END");
     expect(container.querySelectorAll("img, script")).toHaveLength(0);
-    const collapse = container.querySelector<HTMLButtonElement>('[aria-label="Collapse Output"]')!;
-    expect(collapse.getAttribute("aria-controls")).toBe(container.querySelector(".chat-output")!.id);
-    await act(async () => collapse.click());
-    expect(container.querySelector(".chat-output")?.textContent).not.toContain("FULL OUTPUT END");
-    expect(container.querySelector(".chat-input")?.textContent).toContain("FULL INPUT END");
-    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Expand Output"]')!.click());
+    expect(toggle.getAttribute("aria-controls")).toBe(container.querySelector(".chat-detail")!.id);
+    expect(toggle.getAttribute("aria-label")).toContain("Collapse conversation");
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelector(".chat-detail")).toBeNull();
+    expect(container.textContent).not.toContain("FULL OUTPUT END");
+    expect(container.textContent).not.toContain("FULL INPUT END");
+    expect(container.textContent).toContain(direct.input_preview);
+    await act(async () => toggle.click());
     expect(detail).toHaveBeenCalledTimes(1);
     expect(container.querySelector(".chat-output")?.textContent).toContain("FULL OUTPUT END");
   } finally {
@@ -177,31 +193,51 @@ it("keeps previews after a failed detail read and ignores details from a previou
   localStorage.setItem("lumon.locale", "en");
   try {
     await act(async () => root.render(<I18nProvider><ChatHistoryPage workspaceId="workspace-one" /></I18nProvider>));
-    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Expand Input"]')!.click());
+    const toggle = container.querySelector<HTMLButtonElement>(".chat-toggle")!;
+    await act(async () => toggle.click());
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("Could not load the message");
-    expect(container.querySelector(".chat-input")?.textContent).toBe(direct.input_preview);
-    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Expand Output"]')!.click());
+    expect(container.querySelector(".chat-question")?.textContent).toContain(direct.input_preview);
+    await act(async () => toggle.click());
+    await act(async () => toggle.click());
     expect(detail).toHaveBeenCalledTimes(2);
-    expect(container.querySelectorAll(".chat-message-expanded")).toHaveLength(2);
+    expect(container.querySelector(".chat-detail [role=status]")).not.toBeNull();
     expect(container.querySelector('[role="alert"]')).toBeNull();
     await act(async () => root.render(<I18nProvider><ChatHistoryPage workspaceId="workspace-two" /></I18nProvider>));
     await act(async () => resolveDetail({ run_id: direct.run_id, input_text: "STALE PRIVATE INPUT", output_text: "STALE PRIVATE OUTPUT" }));
     expect(container.textContent).not.toContain("STALE PRIVATE");
-    expect(container.querySelectorAll(".chat-message-expanded")).toHaveLength(0);
+    expect(container.querySelector(".chat-detail")).toBeNull();
   } finally {
     await act(async () => root.unmount());
   }
 });
 
-it("renders compact Markdown outputs without executing HTML or loading remote images", async () => {
+it("keeps Feishu context and formatted Markdown in the detail without loading remote images or HTML", async () => {
+  const input = "<feishu-quoted-message>\nOld message\n</feishu-quoted-message>\n\n<feishu-shared-context>\n&lt;shared file>\n</feishu-shared-context>\n\nWhat changed?";
   const output = '**Result**: `Ready`\n\n1. First check\n2. Second check\n\n[Report](https://example.com/report) [unsafe](javascript:alert) [relative](/api/private) [credential](https://user:password@example.com)\n\n![private](https://example.com/image.png)\n<script>alert(1)</script>';
-  vi.spyOn(dashboardApi, "listConversations").mockResolvedValue({ items: [{ ...direct, output_preview: output }], total: 1 });
+  const table = "\n\n| Stage | Status |\n|---|---|\n| Build | OK |";
+  vi.spyOn(dashboardApi, "listConversations").mockResolvedValue({
+    items: [{ ...direct, input_preview: input, output_preview: output, sender_name: null, duration_seconds: 5 }], total: 1,
+  });
+  vi.spyOn(dashboardApi, "getConversation").mockResolvedValue({
+    run_id: direct.run_id, input_text: input, output_text: output + table,
+  });
   const container = document.createElement("div");
   const root = createRoot(container);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   try {
     await act(async () => root.render(<I18nProvider><ChatHistoryPage workspaceId="workspace-one" /></I18nProvider>));
+    expect(container.querySelector(".chat-name")?.textContent).toBe("ou_123…abcd");
+    expect(container.querySelector("td.chat-duration")?.textContent).toBe("5s");
+    const preview = container.querySelector(".chat-preview")!;
+    expect(preview.textContent).toContain("What changed?");
+    expect(preview.textContent).toContain("Result: Ready");
+    expect(preview.textContent).not.toMatch(/feishu-|Old message|shared file|First check|\*\*/);
+    expect(preview.querySelector("strong, code, a, table, script, img")).toBeNull();
+    await act(async () => container.querySelector<HTMLButtonElement>(".chat-toggle")!.click());
+    expect(Array.from(container.querySelectorAll(".chat-input blockquote"), node => node.textContent)).toEqual(["Old message", "<shared file>"]);
+    expect(container.querySelector(".chat-input")?.textContent).not.toContain("feishu-");
     const cell = container.querySelector(".chat-output")!;
+    expect(cell.querySelector("table tbody td")?.textContent).toBe("Build");
     expect(cell.querySelector("strong")?.textContent).toBe("Result");
     expect(cell.querySelector("code")?.textContent).toBe("Ready");
     expect(cell.querySelectorAll("ol li")).toHaveLength(2);

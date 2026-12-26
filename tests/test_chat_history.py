@@ -129,6 +129,7 @@ def test_legacy_file_and_null_session_links_remain_readable(tmp_path: Path) -> N
         connection.execute("UPDATE events SET session_id = NULL")
         connection.execute("UPDATE runs SET session_id = NULL")
         connection.execute("ALTER TABLE runs DROP COLUMN trace_url")
+        connection.execute("ALTER TABLE events DROP COLUMN request_text")
     snapshot = store.path.read_bytes()
     assert AgentChatHistory(tmp_path).conversations(workspace, search="user-one").total == 1
     assert AgentChatHistory(tmp_path).conversations(workspace).items[0].trace_url is None
@@ -242,6 +243,30 @@ def test_missing_and_incomplete_databases_are_not_created_or_upgraded(tmp_path: 
     assert AgentChatHistory(tmp_path).conversations(uuid4()).total == 0
     assert AgentChatHistory(tmp_path).interaction(uuid4(), "missing-run") is None
     assert (tmp_path / "agent.sqlite3").read_bytes() == snapshot
+
+
+def test_preview_prefers_the_question_and_keeps_quoted_context_in_details(tmp_path: Path) -> None:
+    store = AgentSessionStore(tmp_path)
+    workspace = uuid4()
+    run_id = _turn(store, workspace, chat_id="direct-one")
+    question = "Check this again\ntoken=private-value"
+    quote = "<feishu-quoted-message>\n" + "Old reply " * 40 + "\n</feishu-quoted-message>"
+    with sqlite3.connect(store.path) as connection:
+        connection.execute(
+            "UPDATE events SET text = ?, request_text = ?", (f"{quote}\n\n{question}", question)
+        )
+    history = AgentChatHistory(tmp_path)
+    assert (
+        history.conversations(workspace).items[0].input_preview
+        == "Check this again token=[REDACTED]"
+    )
+    detail = history.interaction(workspace, run_id)
+    assert (
+        detail is not None and detail.input_text == f"{quote}\n\nCheck this again\ntoken=[REDACTED]"
+    )
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("UPDATE events SET text = '[image]', request_text = ''")
+    assert history.conversations(workspace).items[0].input_preview == "[image]"
 
 
 def test_output_preview_preserves_markdown_structure_and_redaction(tmp_path: Path) -> None:
