@@ -2779,7 +2779,24 @@ def test_jira_retest_passes_natural_replies_and_history_to_one_agent(
     ]
 
 
-@pytest.mark.parametrize("change", ["status", "jql", "reply", "reviewed"])
+def _replied_attempt(uid: UUID, jira: FakeJira, *, reviewed: bool = False) -> RunReceipt:
+    run = _blocked_attempt(uid)
+    jira.posts["100"] = f"Lumon Auto Test run {run.run_id}\nWhich draft?\nrevision"
+    jira.replies = [
+        {"id": "201", "parentId": "100", "created": "2026-10-12T10:01:00Z", "body": "Draft 12"}
+    ]
+    digest = sha256(json.dumps({"201": "Draft 12"}).encode()).hexdigest()
+    inquiry = JiraInquiry(questions=("Which draft?",), reviewed_digest=digest if reviewed else "")
+    receipt = JiraReceipt(
+        qa_claim_status="confirmed",
+        block_confirmed=True,
+        comment_id="100",
+        comment_revision="revision",
+    )
+    return run.model_copy(update={"inquiry": inquiry, "jira": receipt})
+
+
+@pytest.mark.parametrize("change", ["status", "returned", "jql", "reply", "reviewed"])
 def test_jira_retest_defers_changed_or_reviewed_replies(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
     monkeypatch: pytest.MonkeyPatch,
@@ -2792,6 +2809,8 @@ def test_jira_retest_defers_changed_or_reviewed_replies(
             if arguments == ("get", _KEY, "--full"):
                 if change == "status":
                     self.status = "Done"
+                elif change == "returned":
+                    self.status = "Ready for Test"
                 elif change == "jql":
                     self.eligible = []
                 elif change == "reply":
@@ -2801,28 +2820,54 @@ def test_jira_retest_defers_changed_or_reviewed_replies(
     jira = ChangingJira()
     service = _service(registry, uid, jira)
     prompts = _fixture_agent(monkeypatch)
-    run = _blocked_attempt(uid)
+    run = _replied_attempt(uid, jira, reviewed=change == "reviewed")
     jira.status = jira.blocked_target
-    jira.posts["100"] = f"Lumon Auto Test run {run.run_id}\nWhich draft?\nrevision"
-    jira.replies = [
-        {"id": "201", "parentId": "100", "created": "2026-10-12T10:01:00Z", "body": "Draft 12"}
-    ]
-    digest = sha256(json.dumps({"201": "Draft 12"}).encode()).hexdigest()
-    inquiry = JiraInquiry(
-        questions=("Which draft?",), reviewed_digest=digest if change == "reviewed" else ""
-    )
-    receipt = JiraReceipt(
-        qa_claim_status="confirmed",
-        block_confirmed=True,
-        comment_id="100",
-        comment_revision="revision",
-    )
     store = service.store(uid)
-    store.save(run.model_copy(update={"inquiry": inquiry, "jira": receipt}))
+    store.save(run)
     assert asyncio.run(service.poll(uid)).status == "idle"
     assert not prompts and not jira.transitions and not jira.comment_writes
-    assert store.load(run.run_id).inquiry == inquiry
+    assert store.load(run.run_id).inquiry == run.inquiry
     assert any("AND key = " in query for query in jira.queries) == (change != "reviewed")
+
+
+@pytest.mark.parametrize(
+    ("jql", "ignored"),
+    [
+        (_QA_JQL, "In Progress"),
+        ("project = QADEMO", "IN QA"),
+        ("project = QADEMO", "Done"),
+    ],
+)
+def test_jira_retest_picks_up_replied_card_moved_back_to_trigger_status(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+    jql: str,
+    ignored: str,
+) -> None:
+    registry, uid, _, _, _ = workspace
+    jira = FakeJira()
+    service = _service(registry, uid, jira)
+    profile = service.settings_store.load(uid)
+    settings = profile.auto_test.model_copy(update={"trigger_jql": jql})
+    service.settings_store.save(replace(profile, auto_test=settings))
+    monkeypatch.setattr("lumon.auto_test.jira.embed", AsyncMock())
+    prompts = _fixture_agent(monkeypatch, _report(_case("Save draft")))
+    run = _replied_attempt(uid, jira)
+    store = service.store(uid)
+    store.save(run)
+
+    jira.status = ignored
+    assert asyncio.run(service.poll(uid)).status == "idle"
+    assert not prompts and not jira.transitions and not jira.comment_writes
+    assert store.load(run.run_id).inquiry == run.inquiry
+
+    jira.status = "Ready for Test"
+    retest = asyncio.run(service.poll(uid))
+    assert retest.run_id and retest.run_id != run.run_id
+    retest_run = store.load(retest.run_id)
+    assert retest_run.answered_run_id == run.run_id
+    assert retest_run.acceptance_passed and jira.transitions == ["qa", "done"]
+    assert len(prompts) == 1 and "Draft 12" in prompts[0]
 
 
 @pytest.mark.parametrize("outcome", ["stop", "no-report", "failure", "exception"])

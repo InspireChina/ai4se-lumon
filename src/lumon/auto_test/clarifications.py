@@ -48,12 +48,16 @@ async def _replies(gateway: TestJira, run: TestRun, redact: TestRedactor) -> dic
 
 async def _eligible(gateway: TestJira, run: TestRun, settings: AutoTestSettings) -> str | None:
     status = await gateway.issue_status(run.issue_key)
-    if not jira_status_matches(status, settings.blocked_status):
+    if jira_status_matches(status, settings.qa_status) or jira_status_matches(
+        status, settings.done_status
+    ):
         return None
-    scoped = settings.model_copy(
-        update={"trigger_jql": allow_status_retest(settings.trigger_jql, status)}
-    )
-    key = await gateway.candidate(scoped, frozenset(), run.issue_key)
+    # Only an existing block can relax the status filter. A returned card must match the full JQL.
+    if jira_status_matches(status, settings.blocked_status):
+        settings = settings.model_copy(
+            update={"trigger_jql": allow_status_retest(settings.trigger_jql, status)}
+        )
+    key = await gateway.candidate(settings, frozenset(), run.issue_key)
     return status if key == run.issue_key else None
 
 
