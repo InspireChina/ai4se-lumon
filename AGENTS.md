@@ -38,7 +38,7 @@
 
 ## Lumon 发布约定
 
-- 主开发分支：`release`。
+- 主开发分支：`main`。
 - Python 包版本唯一来源：`src/lumon/version.py`。
 - Release tag 必须使用 `vX.Y.Z`，并与包版本完全一致。
 - GitHub Actions 的 release workflow 由版本 tag 触发。
