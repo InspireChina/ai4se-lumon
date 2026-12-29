@@ -26,6 +26,9 @@ from lumon.tools.twg_jira import resolve_twg_binary
 
 type Node = dict[str, object]
 
+_SCREENSHOT_MAX_WIDTH = 480
+_SCREENSHOT_MAX_HEIGHT = 400
+
 
 async def prepare_recording(run: TestRun, evidence: Path) -> TestRun:
     """Convert only recordings selected for Jira, one at a time."""
@@ -178,7 +181,13 @@ class Media:
     width: int
     height: int
 
-    def block(self, caption: str) -> Node:
+    def block(self, caption: str, *, screenshot: bool) -> Node:
+        layout: Node = {"layout": "center"}
+        if screenshot:
+            # Jira sizes the container by width. Keep the original media dimensions for its ratio.
+            width_at_max_height = self.width * _SCREENSHOT_MAX_HEIGHT // self.height
+            width = min(self.width, _SCREENSHOT_MAX_WIDTH, width_at_max_height)
+            layout.update(width=max(1, width), widthType="pixel")
         attrs = {
             "type": "file",
             "id": self.identifier,
@@ -189,7 +198,7 @@ class Media:
         }
         return {
             "type": "mediaSingle",
-            "attrs": {"layout": "center"},
+            "attrs": layout,
             "content": [{"type": "media", "attrs": attrs}],
         }
 
@@ -245,9 +254,12 @@ def document(report: Report, media: dict[str, Media], *, blocker_root: bool) -> 
         link = _text(caption, {"type": "link", "attrs": {"href": url}})
         # Keep the attachment link next to its preview in case and step order.
         content.append(_paragraph(link))
-        preview = media.get(url.rsplit("/", 1)[-1])
+        attachment_id = url.rsplit("/", 1)[-1]
+        preview = media.get(attachment_id)
         if preview:
-            content.append(preview.block(caption))
+            content.append(
+                preview.block(caption, screenshot=attachment_id in report.screenshot_ids)
+            )
     trace = [_paragraph(_text(report.marker)), _paragraph(_text(report.revision))]
     if blocker_root:
         trace.insert(0, _paragraph(_text("Lumon Auto Test blocker")))

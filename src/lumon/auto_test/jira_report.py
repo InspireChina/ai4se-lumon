@@ -445,6 +445,7 @@ class Report:
     sections: list[Section]
     links: list[tuple[str, str]]
     marker: str
+    screenshot_ids: frozenset[str] = frozenset()
     steps_label: str = "Steps"
     backend_evidence_label: str = "Backend evidence"
 
@@ -551,9 +552,12 @@ def report(run: TestRun, marker: str) -> Report:
         lines.append((labels.manual, labels.manual_reply))
     cases, sections = _cases_and_sections(run, labels)
     links: list[tuple[str, str]] = []
+    screenshot_ids: set[str] = set()
     for caption, file in _files(run, labels):
         identifier = run.jira.attachments.get(file.filename, "")
         if identifier.isdecimal():
+            if file.kind == "screenshot":
+                screenshot_ids.add(identifier)
             links.append(
                 (caption, f"https://{run.jira_site}/rest/api/3/attachment/content/{identifier}")
             )
@@ -567,6 +571,7 @@ def report(run: TestRun, marker: str) -> Report:
         cases=cases,
         sections=sections,
         links=links,
+        screenshot_ids=frozenset(screenshot_ids),
         marker=marker,
         steps_label=labels.steps,
         backend_evidence_label=labels.backend_evidence,

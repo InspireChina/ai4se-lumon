@@ -2328,6 +2328,31 @@ def test_recording_conversion_keeps_selected_pair_and_falls_back_on_failure(
     assert asyncio.run(jira_media.prepare_recording(saved, tmp_path)) == saved
 
 
+@pytest.mark.parametrize(
+    ("width", "height", "preview_width"),
+    [(1440, 2380, 242), (1500, 950, 480), (320, 640, 200), (160, 90, 160)],
+)
+def test_jira_screenshot_preview_fits_without_resizing_original(
+    width: int, height: int, preview_width: int
+) -> None:
+    image = jira_media.Media(str(uuid4()), width, height)
+    block = image.block("TC-001", screenshot=True)
+    assert block["attrs"] == {"layout": "center", "width": preview_width, "widthType": "pixel"}
+    assert block["content"] == [
+        {
+            "type": "media",
+            "attrs": {
+                "type": "file",
+                "id": image.identifier,
+                "collection": "",
+                "alt": "TC-001",
+                "width": width,
+                "height": height,
+            },
+        }
+    ]
+
+
 def test_jira_embeds_evidence_for_each_current_case(
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
     monkeypatch: pytest.MonkeyPatch,
@@ -2525,6 +2550,11 @@ def test_jira_inline_preview_retries_on_the_same_reply(
     assert jira.uploads == ["preview.mp4", "preview.png"] and not jira.transitions
     body = json.dumps(jira.rich_bodies["102"], ensure_ascii=False)
     assert body.count("mediaSingle") == 2 and all(identifier in body for identifier in ids)
+    blocks = [node for node in json.loads(body)["content"] if node["type"] == "mediaSingle"]
+    video, screenshot = blocks
+    assert video["attrs"] == {"layout": "center"}
+    assert screenshot["attrs"]["widthType"] == "pixel"
+    assert screenshot["content"][0]["attrs"]["id"] == ids[1]
     assert "驗收受阻" in body and "阻塞 1 項" in body and "Mock 1 項" in body
     assert "private" not in body and "tableCell" not in body
     assert body.count("/attachment/content/") == 2
