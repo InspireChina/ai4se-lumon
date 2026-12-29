@@ -20,7 +20,13 @@ from lumon.auto_test.config import AutoTestSettings, jira_status_matches
 from lumon.auto_test.diagnostics import Redact, TestRedactor, redact_diagnostic
 from lumon.auto_test.jira_media import PreviewError, embed
 from lumon.auto_test.jira_reference import MAX_REFERENCE_BYTES, REFERENCE_SUFFIXES, read_reference
-from lumon.auto_test.jira_report import case_previews, previews, questions_match, report
+from lumon.auto_test.jira_report import (
+    case_previews,
+    previews,
+    question_body,
+    questions_match,
+    report,
+)
 from lumon.auto_test.jira_report import comment_body as comment_body
 from lumon.auto_test.model import ISSUE_PATTERN, Artifact, JiraAnswer, JiraInquiry, TestRun
 from lumon.auto_test.store import RunStore
@@ -32,6 +38,7 @@ from lumon.tools.twg_jira import run_twg_jira
 _OBJECT_ID = re.compile(r"^[a-zA-Z0-9:/_.-]{1,240}$")
 _AUTH_ERRORS = {"AUTH_INVALID", "AUTH_REQUIRED", "AUTH_MISSING", "AUTH_EXPIRED"}
 _RESULT_MARKER = re.compile(r"^(?:#+\s*)?Lumon Auto Test run [0-9a-f-]{36}\b", re.M)
+_QUESTION_MARKER = re.compile(r"^Lumon Auto Test questions ([0-9a-f-]{36})\b", re.M)
 _BLOCKER_MARKER = "Lumon Auto Test blocker"
 _BLOCKER_LABEL = re.compile(
     r"^[ \t]*(?:#{1,6}[ \t]*)?(?:\*\*|__)?"
@@ -106,17 +113,13 @@ class TestJira:
         item = await self._get(key, "--full")
         title = sanitize_output(_text(item.get("summary")))[:500]
         description = _text(item.get("description"))
-        # On retest, only the verified blocker thread may supply replies.
+        # On retest, only the verified question thread may supply replies.
         comments = (
             _text(row.get("body")).strip()
             for row in await self.comments(key)
             if not (answers or clarifications) or row.get("parentId") is None
         )
-        bodies = [
-            body
-            for body in comments
-            if not _RESULT_MARKER.search(body) and "Lumon Auto Test follow-up" not in body
-        ]
+        bodies = [body for body in comments if not _generated_comment(body)]
         evidence = assemble_evidence(title, description, bodies)
         files = item.get("attachment", item.get("attachments", []))
         references, unread = await self._read_references(_records(files) if files else [])
@@ -458,6 +461,18 @@ class JiraPublisher:
         except (JiraError, PreviewError) as exc:
             run = self.store.load(run.run_id)
             errors.append(str(exc))
+        # The report can be confirmed even if embedding a preview failed.
+        if (
+            run.inquiry
+            and run.jira.publication_version == 2
+            and run.jira.comment_id
+            and "comment" not in run.jira.uncertain_writes
+        ):
+            try:
+                run = await self._publish_questions(run)
+            except JiraError as exc:
+                run = self.store.load(run.run_id)
+                errors.append(str(exc))
         can_close = (
             not errors
             and not run.pilot
@@ -574,6 +589,38 @@ class JiraPublisher:
                 blocker_root=run.has_blockers and run.jira.blocker_comment_id is None,
             )
         return run
+
+    async def _publish_questions(self, run: TestRun) -> TestRun:
+        body = question_body(run)
+        revision = run.jira.question_revision or body.splitlines()[-1]
+        comments = await self.gateway.comments(run.issue_key)
+        original = _question_root(run, comments, revision)
+        if original is None:
+            self._require_first_write(run, "questions")
+            if run.jira.question_comment_id:
+                raise JiraError("The previously published Auto Test questions are missing.")
+            pending = self._save(
+                run,
+                question_revision=revision,
+                uncertain_writes=(*run.jira.uncertain_writes, "questions"),
+            )
+            try:
+                await self.gateway.write_comment(run.issue_key, body)
+            except JiraError as exc:
+                if exc.rejected:
+                    self.store.save(run)
+                raise
+            run = pending
+            comments = await self.gateway.comments(run.issue_key)
+            original = _question_root(run, comments, revision)
+            if original is None:
+                raise JiraError("The Auto Test question thread could not be verified.")
+        return self._save(
+            run,
+            question_comment_id=str(original["id"]),
+            question_revision=revision,
+            uncertain_writes=tuple(k for k in run.jira.uncertain_writes if k != "questions"),
+        )
 
     def _preview_sizes(
         self, run: TestRun, selected: tuple[Artifact, ...]
@@ -730,6 +777,15 @@ def _latest_blocker(
             for identifier, marker in known
         )
     ]
+    # A tester may start an answer with "Blocker:". Never attach a report to
+    # that answer's question thread, even when it is the newest blocker label.
+    question_roots = {
+        str(item.get("id")) for item in comments if _QUESTION_MARKER.search(_text(item.get("body")))
+    }
+    if question_roots:
+        candidates = [
+            item for item in candidates if _thread_root(item, comments) not in question_roots
+        ]
     if not candidates:
         return None
     if len(candidates) == 1:
@@ -772,6 +828,8 @@ def _verify_blocker_prefix(
 
 
 def _is_blocker_text(text: str) -> bool:
+    if _QUESTION_MARKER.search(text):
+        return False
     if re.search(rf"(?m)^(?:#+\s*)?{re.escape(_BLOCKER_MARKER)}\b", text.strip(), re.I):
         return True
     if re.search(r"(?im)^[ \t]*Lumon Delivery Blocker[ \t]*:", text):
@@ -819,6 +877,14 @@ def _created(comment: dict[str, object]) -> datetime | None:
     return timestamp if timestamp.tzinfo else None
 
 
+def _generated_comment(body: str) -> bool:
+    return bool(
+        _RESULT_MARKER.search(body)
+        or _QUESTION_MARKER.search(body)
+        or "Lumon Auto Test follow-up" in body
+    )
+
+
 def _human_reply(item: dict[str, object], parents: set[str], since: datetime) -> ThreadReply | None:
     if str(item.get("parentId")) not in parents:
         return None
@@ -826,13 +892,13 @@ def _human_reply(item: dict[str, object], parents: set[str], since: datetime) ->
     if not created or created <= since:
         return None
     author = item.get("author")
-    if isinstance(author, dict) and _object(item.get("author")).get("accountType") in (
+    if isinstance(author, dict) and str(_object(item.get("author")).get("accountType")).lower() in (
         "app",
         "bot",
     ):
         return None
     body = _text(item.get("body")).strip()
-    if not body or _RESULT_MARKER.search(body) or "Lumon Auto Test follow-up" in body:
+    if not body or _generated_comment(body):
         return None
     identifier = _matching_id([item])
     if not identifier or len(body) > 6000:
@@ -840,28 +906,74 @@ def _human_reply(item: dict[str, object], parents: set[str], since: datetime) ->
     return ThreadReply(identifier, body, created)
 
 
-async def question_replies(gateway: TestJira, run: TestRun) -> tuple[ThreadReply, ...]:
-    """Accept only replies after the verified publication in this issue's blocker thread."""
-    comments = await gateway.comments(run.issue_key)
+def _question_root(
+    run: TestRun, comments: list[dict[str, object]], revision: str
+) -> dict[str, object] | None:
+    matches = [
+        item
+        for item in comments
+        if str(run.run_id) in _QUESTION_MARKER.findall(_text(item.get("body")))
+    ]
+    identifier = _matching_id(matches)
+    if not identifier:
+        return None
+    source = matches[0]
+    text = _text(source.get("body"))
+    if (
+        source.get("parentId") is not None
+        or not _created(source)
+        or identifier == run.jira.comment_id
+        or (run.jira.question_comment_id and identifier != run.jira.question_comment_id)
+        or revision not in text.splitlines()
+        or not questions_match(run, text)
+    ):
+        raise JiraError("The Auto Test question thread no longer matches this run.")
+    return source
+
+
+def _legacy_question_thread(
+    run: TestRun, comments: list[dict[str, object]]
+) -> tuple[set[str], datetime] | None:
     receipt = run.jira
     source = [c for c in comments if str(c.get("id")) == receipt.comment_id]
     if len(source) != 1 or not receipt.comment_id or not receipt.comment_revision:
-        return ()
+        return None
     original = source[0]
     text = _text(original.get("body"))
     since = _created(original)
     if not since or f"Lumon Auto Test run {run.run_id}" not in text:
-        return ()
+        return None
     if receipt.comment_revision not in text or not questions_match(run, text):
-        return ()
+        return None
     root = _thread_root(original, comments)
     if root != (receipt.blocker_comment_id or receipt.comment_id):
-        return ()
+        return None
     parents = {root, receipt.comment_id}
     reminder = f"Lumon Auto Test follow-up {run.run_id}"
     for comment in comments:
         if str(comment.get("parentId")) == root and reminder in _text(comment.get("body")):
             parents.add(str(comment.get("id")))
+    return parents, since
+
+
+async def question_replies(gateway: TestJira, run: TestRun) -> tuple[ThreadReply, ...]:
+    """Only verified questions can trigger a retest. A missing new root never falls back."""
+    if not run.waiting_for_reply:
+        return ()
+    comments = await gateway.comments(run.issue_key)
+    if run.jira.publication_version == 1:
+        legacy = _legacy_question_thread(run, comments)
+        if not legacy:
+            return ()
+        parents, since = legacy
+    else:
+        identifier, revision = run.jira.question_comment_id, run.jira.question_revision
+        if not identifier or not revision:
+            return ()
+        source = _question_root(run, comments, revision)
+        if not source or not (since := _created(source)):
+            return ()
+        parents = {identifier}
     replies = [reply for c in comments if (reply := _human_reply(c, parents, since))]
     return tuple(sorted(replies, key=lambda r: (r.created, r.identifier))[-10:])
 

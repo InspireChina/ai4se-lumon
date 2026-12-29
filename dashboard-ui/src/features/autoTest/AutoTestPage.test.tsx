@@ -146,6 +146,81 @@ it("preserves the filter across tabs and only navigates between matching test ca
   }
 });
 
+it.each([true, false])("keeps manual tests separate from answers and automatic verdicts (questions: %s)", async withQuestions => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  localStorage.setItem("lumon.locale", "en");
+  const run: AutoTestRunDetail = {
+    run_id: "manual", issue_key: "QA-2", issue_title: "Submit survey", jira_site: "qa.atlassian.net",
+    started_at: "2026-01-01T00:00:00Z", finished_at: "2026-01-01T00:01:00Z", status: "completed",
+    phase: "finished", detail: "", attempt_count: 1, stopping: false, publishable: true,
+    model_name: "", pilot: false, revisions: [], builds: {}, gaps: [], artifacts: [],
+    jira: { status: "published", detail: "", comment_id: "100", publication_version: 2,
+      question_comment_id: withQuestions ? "101" : null },
+    pending_questions: withQuestions ? ["Which test draft?"] : [],
+    counts: withQuestions ? { passed: 1 } : {},
+    cases: withQuestions ? [{
+      case_id: "TC-001", title: "Preview survey", path: "Happy", primary_platform: "web", platforms: ["web"],
+      status: "passed", expected: "Preview", test_data: "", preconditions: "", ac_refs: ["AC-1"],
+      steps: [], detail: "", observations: [], artifacts: [],
+    }] : [],
+    criteria: [{ id: "AC-1", quote: "The participant receives a copy.", gap: null }],
+    manual_count: 2, manual_checks: [{
+      case_id: "MT-001", title: "Verify delivery", ac_refs: ["AC-1"], primary_platform: "web", target: "Portal",
+      environment: "Staging", reason: "Needs a test device", preconditions: ["Sign in"], test_data: ["Draft 17"],
+      steps: [{ action: "Submit draft", expected: "Submission accepted" },
+        { action: "Open inbox", expected: "One copy", platform: "ios", target: "Mail" }],
+    }, { ac_refs: ["AC-1"], action: "Check inbox", expected: "No duplicates" }],
+  };
+  vi.spyOn(dashboardApi, "autoTestSettings").mockResolvedValue({
+    enabled: true, schedule_expression: "", jira_site: run.jira_site, jira_project: "QA",
+    trigger_jql: "project = QA", qa_status: "QA", blocked_status: "Blocked",
+  });
+  vi.spyOn(dashboardApi, "autoTestHistory").mockResolvedValue({
+    runs: [run], active_run: null, attempts: [run], poll: null, starting: false,
+  });
+  vi.spyOn(dashboardApi, "autoTestRun").mockResolvedValue(run);
+  const mount = document.createElement("div");
+  document.body.append(mount);
+  const root = createRoot(mount);
+  const click = async (selector: string) => act(async () => mount.querySelector<HTMLButtonElement>(selector)!.click());
+  try {
+    await act(async () => root.render(<I18nProvider><AutoTestPage workspaceId="ws" onSettings={vi.fn()} onError={vi.fn()} /></I18nProvider>));
+    expect(mount.querySelector(".auto-test-result-summary .is-manual")?.textContent).toBe("2 Manual tests");
+    expect(mount.querySelector(".auto-test-history .status-pill")?.textContent)
+      .toBe(withQuestions ? messages.en.awaitingReply : messages.en.pendingManual);
+    await click(".auto-test-open");
+    expect(mount.querySelector(".auto-test-questions + a")?.getAttribute("href"))
+      .toBe(withQuestions ? "https://qa.atlassian.net/browse/QA-2?focusedCommentId=101" : undefined);
+    expect(mount.querySelector(".auto-test-outcomes .is-passed")?.textContent).toBe(withQuestions ? "1 Passed" : undefined);
+    expect(mount.querySelector("#auto-test-tab-cases")?.textContent).toBe(withQuestions ? "Automated tests1" : undefined);
+    expect(mount.querySelector(".auto-test-outcomes .is-review")?.textContent).toBe(withQuestions ? "0 Review" : undefined);
+    await click(".auto-test-outcomes .is-manual");
+    expect(mount.querySelector("#auto-test-tab-manual_checks")?.getAttribute("aria-selected")).toBe("true");
+    await click("#auto-test-open-case-MT-001");
+    const drawer = () => mount.querySelector(".auto-test-case-view")!;
+    for (const text of ["Staging", "Needs a test device", "Sign in", "Draft 17", "Submission accepted", "iOS · Mail",
+      "One copy", "AC-1", "The participant receives a copy."]) {
+      expect(drawer().textContent).toContain(text);
+    }
+    expect(drawer().textContent).not.toMatch(/Evidence to collect|After testing/);
+    expect(drawer().querySelector(".auto-test-case-observed")).toBeNull();
+    await click('button[aria-label="Next case"]');
+    expect(drawer().textContent).toContain("No duplicates");
+    await click(".auto-test-case-pager .auto-test-back");
+    expect(document.activeElement?.id).toBe("auto-test-open-case-MT-001");
+    await click("#auto-test-tab-criteria");
+    expect(mount.querySelectorAll(".auto-test-linked-cases button")).toHaveLength(withQuestions ? 3 : 2);
+    await click("#auto-test-criterion-0-MT-001");
+    expect(drawer().querySelector("h1")?.textContent).toBe("Verify delivery");
+  } finally {
+    await act(async () => root.unmount());
+    mount.remove();
+    localStorage.removeItem("lumon.locale");
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
+});
+
 it("follows the active step group and preserves distinct result sources after the run", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const item: AutoTestCaseDetail = {

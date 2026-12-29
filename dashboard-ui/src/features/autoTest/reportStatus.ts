@@ -5,7 +5,7 @@ export const stages = ["preflight", "claiming", "preparing", "testing"] as const
 export const caseStates = ["activeData", "active", "queued", ...outcomes] as const;
 export type CaseState = (typeof caseStates)[number];
 
-export function caseTitle({ case_id, title }: AutoTestCaseDetail): string {
+export function caseTitle({ case_id, title }: Pick<AutoTestCaseDetail, "case_id" | "title">): string {
   // Older plans sometimes repeat the visible case number in the title.
   return title.startsWith(`${case_id} `) ? title.slice(case_id.length).trim() || title : title;
 }

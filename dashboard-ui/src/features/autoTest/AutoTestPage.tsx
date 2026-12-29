@@ -22,7 +22,7 @@ type Props = {
   onError: (error: string | null) => void;
 };
 
-const runStatuses = ["running", "awaitingReply", "attention", "blocked", "completed", "stopped", "interrupted"] as const;
+const runStatuses = ["running", "awaitingReply", "pendingManual", "attention", "blocked", "completed", "stopped", "interrupted"] as const;
 
 function issueRowId(run: AutoTestRun): string {
   return `auto-test-open-${run.jira_site.toLowerCase()}-${run.issue_key}`;
@@ -32,15 +32,16 @@ function runLabel(run: AutoTestRun): (typeof runStatuses)[number] {
   if (run.pending_questions?.length) return "awaitingReply";
   const { failed, review, blocked, not_run } = run.counts;
   if (run.status === "completed" && (failed || review || blocked || not_run)) return "attention";
+  if (run.status === "completed" && run.manual_count) return "pendingManual";
   return run.status;
 }
 
 function RunStatus({ run, copy }: { run: AutoTestRun; copy: Copy }): React.JSX.Element {
   const label = runLabel(run);
-  const style = label === "blocked" || label === "attention" || label === "awaitingReply" ? "warning"
+  const style = ["blocked", "attention", "awaitingReply", "pendingManual"].includes(label) ? "warning"
     : run.status === "completed" ? "ready" : run.status === "running" ? "running" : "neutral";
   return <span className={`status-pill status-${style}`}>
-    <span className={`auto-test-dot is-${label === "awaitingReply" ? "blocked" : run.status}`} aria-hidden="true" />
+    <span className={`auto-test-dot is-${style === "warning" ? "blocked" : run.status}`} aria-hidden="true" />
     {run.status === "running" && run.stopping ? copy.stopping : copy[label]}
   </span>;
 }
@@ -306,8 +307,9 @@ function RunProgress({ run, pending, copy, date, now, onOpen, onStop }: {
 function RunResults({ run, copy }: { run: AutoTestRun; copy: Copy }): React.JSX.Element {
   const totals = caseTotals(run);
   const results = caseStates.filter(name => totals[name]);
-  return results.length ? <ul className="auto-test-result-summary">
+  return results.length || run.manual_count ? <ul className="auto-test-result-summary">
     {results.map(name => <li key={name} className={`is-${name}`}><strong>{totals[name]}</strong> {copy[name]}</li>)}
+    {!!run.manual_count && <li className="is-manual"><strong>{run.manual_count}</strong> {copy.manual_checks}</li>}
   </ul> : <span>—</span>;
 }
 

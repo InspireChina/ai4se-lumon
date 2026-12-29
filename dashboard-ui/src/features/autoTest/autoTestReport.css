@@ -162,6 +162,8 @@
 .auto-test-outcomes strong { font-size: 14px; font-variant-numeric: tabular-nums; font-weight: 500; }
 .auto-test-outcomes button.is-passed { color: #14784d; background: #e7f5ee; }
 .auto-test-outcomes button.is-review { color: #6340af; background: #efeafd; }
+.auto-test-outcomes button.is-manual { color: #305c89; background: #eaf2fc; }
+.auto-test-result-summary .is-manual, .auto-test-case-status.is-manual { color: #305c89; }
 .auto-test-outcomes button.is-failed { color: #ad4037; background: #fff0ed; }
 .auto-test-outcomes button.is-blocked { color: #915c13; background: #fff4d9; }
 .auto-test-outcomes button:disabled { color: var(--muted); background: var(--line-soft); opacity: 1; cursor: default; }
@@ -281,6 +283,8 @@
   min-height: 54px;
 }
 .auto-test-tabs { display: flex; max-width: 100%; gap: clamp(14px, 2.1cqi, 30px); }
+.auto-test-tabs:has(:nth-child(4)) { overflow-x: auto; }
+.auto-test-tabs:has(:nth-child(4)) button { white-space: nowrap; }
 .auto-test-tabs button {
   padding: 0;
   margin-bottom: -1px;
@@ -404,6 +408,7 @@
 .auto-test-outcomes .is-passed { --mark: #41a375; }
 .auto-test-outcomes .is-failed { --mark: #d86157; }
 .auto-test-outcomes .is-review { --mark: #8e80c3; }
+.auto-test-outcomes .is-manual { --mark: #4685c7; }
 .auto-test-outcomes .is-blocked { --mark: #dfa148; }
 .auto-test-outcomes :is(.is-not_run, .is-queued) { --mark: #a9b4c5; }
 .auto-test-outcomes :is(.is-active, .is-activeData) { --mark: #4685c7; }

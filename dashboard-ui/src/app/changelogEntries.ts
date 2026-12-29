@@ -11,6 +11,12 @@ export const changelog: Series[] = [
   {
     version: "2.9", firstReleased: "2026-12-17",
     highlights: [
+      { en: "View manual test steps and expected results in Auto Test reports",
+        "zh-CN": "在 Auto Test 报告中查看手工测试步骤和预期结果",
+        "zh-TW": "在 Auto Test 報告中查看手工測試步驟和預期結果" },
+      { en: "Only replies to the latest Auto Test question thread in Jira trigger a retest",
+        "zh-CN": "Auto Test 在 Jira 中单独提问，只有回复最新提问串才会触发补测",
+        "zh-TW": "Auto Test 在 Jira 中單獨提問，只有回覆最新提問串才會觸發補測" },
       { en: "Continue an interrupted Auto Delivery Story from its saved progress",
         "zh-CN": "Auto Delivery 中断后，可从已保存的进度继续执行 Story",
         "zh-TW": "Auto Delivery 中斷後，可從已儲存的進度繼續執行 Story" },
@@ -80,9 +86,6 @@ export const changelog: Series[] = [
       { en: "Preview matching Jira issues before saving a JQL query",
         "zh-CN": "保存 JQL 前可预览匹配的 Jira 卡片",
         "zh-TW": "儲存 JQL 前可預覽符合條件的 Jira 卡片" },
-      { en: "Reply to Auto Test questions in Jira in one or more messages to trigger a scheduled retest",
-        "zh-CN": "启用排程后，可在 Jira 分次回复 Auto Test 的阻塞问题，触发自动重测",
-        "zh-TW": "啟用排程後，可在 Jira 分次回覆 Auto Test 的阻塞問題，觸發自動重測" },
       { en: "Review Auto Test screenshots in Jira comments by test case and step",
         "zh-CN": "在 Jira 评论中按用例和步骤查看 Auto Test 验收截图",
         "zh-TW": "在 Jira 留言中依用例和步驟查看 Auto Test 驗收截圖" },

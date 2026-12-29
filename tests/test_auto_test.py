@@ -38,7 +38,8 @@ from lumon.auto_test.control import PrepareRepo, Progress, Submit, send
 from lumon.auto_test.evidence import Attachment
 from lumon.auto_test.jira import JiraError, allow_status_retest
 from lumon.auto_test.jira import TestJira as Jira
-from lumon.auto_test.jira_report import previews, report
+from lumon.auto_test.jira_media import document
+from lumon.auto_test.jira_report import previews, question_body, report
 from lumon.auto_test.model import (
     AcceptanceCriterion,
     AcceptanceReport,
@@ -48,7 +49,9 @@ from lumon.auto_test.model import (
     JiraInquiry,
     JiraReceipt,
     JiraReply,
+    ManualCase,
     ManualCheck,
+    ManualStep,
     Observation,
     PollResult,
     StageTiming,
@@ -485,7 +488,8 @@ def test_long_comment_keeps_each_case_and_questions_without_test_inputs() -> Non
     )
     text = report(run, "marker").markdown()
     assert len(text) < 30000 and text.endswith("marker")
-    assert "哪個角色可以審批？" in text and "其餘內容請見 Lumon" in text
+    assert "哪個角色可以審批？" not in text and "其餘內容請見 Lumon" in text
+    assert "哪個角色可以審批？" in question_body(run)
     assert all(text.count(item.case_id) == 1 for item in run.results)
     assert "private account" not in text
 
@@ -1022,6 +1026,108 @@ def test_manual_checks_transition_to_block_without_waiting_for_reply(
     assert saved.jira.block_confirmed and not saved.jira.done_confirmed
     assert not saved.waiting_for_reply
     assert jira.status == "Block (migrated)" and jira.transitions == ["block"]
+    assert (
+        jira.comment_writes == ["create"]
+        and "Open the test inbox → Confirmation email arrived" in jira.posts["100"]
+    )
+
+
+def _manual_draft() -> ManualCase:
+    return ManualCase(
+        case_id="MT-001",
+        title="Save while offline",
+        ac_refs=("AC-1",),
+        primary_platform="web",
+        target="Portal",
+        environment="DEV",
+        reason="A dedicated test device is needed",
+        preconditions=("Sign in on the test device",),
+        test_data=("An unpublished draft",),
+        steps=(
+            ManualStep(action="Disconnect the device and save", expected="Draft is retained"),
+            ManualStep(action="Reconnect and retry", expected="One saved draft"),
+        ),
+    )
+
+
+def test_old_manual_cases_keep_steps_without_retired_sections() -> None:
+    draft = _manual_draft()
+    legacy = {
+        **draft.model_dump(),
+        "evidence_required": ["Record the retry"],
+        "cleanup": "Remove the draft",
+    }
+    restored = AcceptanceReport.model_validate(
+        {**_report().model_dump(), "manual_checks": [legacy]}
+    )
+    assert restored.manual_checks == (draft,)
+    assert "evidence_required" not in restored.model_dump_json()
+    assert "cleanup" not in restored.model_dump_json()
+
+
+@pytest.mark.parametrize("failure", ["rejected", "unconfirmed"])
+def test_manual_report_and_questions_retry_independently(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    failure: Literal["rejected", "unconfirmed"],
+) -> None:
+    registry, uid, _, _, _ = workspace
+
+    class PartialJira(FakeJira):
+        async def _call(self, *arguments: str, timeout: float = 30) -> dict[str, object]:
+            if arguments[:2] == ("comment", "create") and self.comment_writes == ["create"]:
+                self.comment_failure = failure
+            return await super()._call(*arguments, timeout=timeout)
+
+    jira = PartialJira()
+    jira.status = "IN QA"
+    service = _service(registry, uid, jira)
+    run = _blocked_attempt(uid).model_copy(
+        update={
+            "inquiry": JiraInquiry(questions=("Which role can publish?",)),
+            "report": _report().model_copy(update={"manual_checks": (_manual_draft(),)}),
+            "jira": JiraReceipt(qa_claim_status="confirmed"),
+        }
+    )
+    service.store(uid).save(run)
+    partial = asyncio.run(service.retry_publication(uid, run.run_id))
+    assert partial.jira.status == "partial" and partial.jira.comment_id == "100"
+    assert partial.jira.question_comment_id is None and not partial.waiting_for_reply
+    assert "MT-001" in jira.posts["100"] and "Which role" not in jira.posts["100"]
+    rich = str(document(report(partial, "marker"), {}, blocker_root=True))
+    assert "Draft is retained" in rich and "One saved draft" in rich
+    assert "Evidence to attach" not in rich and "After testing" not in rich
+    assert "Which role" not in rich
+    jira.replies = [
+        {
+            "parentId": "100",
+            "id": "202",
+            "created": "2026-10-12T11:00:00Z",
+            "body": "Manual test passed",
+        }
+    ]
+    assert asyncio.run(service.poll(uid)).status == "idle"
+    if failure == "unconfirmed":
+        # An accepted write can remain invisible for a while.
+        question = jira.posts.pop("101")
+        assert asyncio.run(service.retry_publication(uid, run.run_id)).jira.status == "partial"
+        assert jira.comment_writes == ["create", "create"]
+        jira.posts["101"] = question
+    for _ in range(2):
+        published = asyncio.run(service.retry_publication(uid, run.run_id))
+        assert published.waiting_for_reply and published.jira.status == "published"
+        assert published.jira.question_comment_id == "101" and published.jira.comment_id == "100"
+    assert "Which role" in jira.posts["101"] and "MT-001" not in jira.posts["101"]
+    assert jira.transitions == ["block"] and len(jira.posts) == 2
+    assert asyncio.run(service.poll(uid)).status == "idle"
+    dashboard = DashboardService(registry=registry, state_root=registry.layout.root)
+    with TestClient(create_app(dashboard)) as client:
+        path = f"/api/workspaces/{uid}/auto-test/runs"
+        detail = client.get(f"{path}/{run.run_id}").json()
+        assert client.get(path).json()["runs"][0]["manual_count"] == 1
+        assert detail["counts"] == {} and detail["criteria"][0]["id"] == "AC-1"
+        assert detail["manual_checks"] == [_manual_draft().model_dump(mode="json")]
+        assert detail["pending_questions"] == ["Which role can publish?"]
+        assert detail["jira"]["question_comment_id"] == "101"
 
 
 def test_backend_record_artifact_skips_jira_upload_and_renders_inline_summary(
@@ -2588,6 +2694,8 @@ def test_single_agent_cli_and_private_context(
         assert "- repository: app; branch: main" in prompt and "prepare-repo" in prompt
         assert "### 可用 Capabilities" in prompt and "id: drafts; name: Draft tools" in prompt
         assert "禁止向真实用户发送" in prompt and "manual_checks" in prompt
+        assert "Offline" in prompt and "MT-001" in prompt
+        assert "evidence_required" not in prompt and "`cleanup`" not in prompt
         assert "卡片将转至阻塞待人工核验" in prompt
         assert "Web 截取完整页面" in prompt and "iOS / Android 截取设备整屏" in prompt
         assert "细红色空心矩形" in prompt and "保持画面原貌" in prompt
@@ -2704,7 +2812,8 @@ def test_jira_retest_passes_natural_replies_and_history_to_one_agent(
         prompts.append(prompt)
         run_id, _ = _run_inputs(prompt)
         payload = {
-            "criteria": [],
+            "criteria": [{"id": "AC-1", "quote": _REQUIREMENT}],
+            "manual_checks": [_manual_draft().model_dump(mode="json")],
             "cases": [],
             "gaps": ["Missing test data."],
             "summary": {"finding": "Blocked", "language": "en"},
@@ -2718,6 +2827,8 @@ def test_jira_retest_passes_natural_replies_and_history_to_one_agent(
     first = asyncio.run(service.poll(uid))
     assert first.run_id and store.load(first.run_id).waiting_for_reply
     assert '"clarifications": []' in prompts[0] and "Answer all" not in jira.posts["100"]
+    assert "Which draft?" not in jira.posts["100"] and "Which draft?" in jira.posts["101"]
+    assert jira.parents == {"100": None, "101": None}
     # Simulate a receipt from the numbered-answer workflow.
     path = store.directory(first.run_id) / "run.json"
     legacy = json.loads(path.read_text())
@@ -2728,12 +2839,13 @@ def test_jira_retest_passes_natural_replies_and_history_to_one_agent(
     path.write_text(json.dumps(legacy))
     reply: dict[str, object] = {
         "id": "201",
-        "parentId": "100",
+        "parentId": "101",
         "created": "2026-10-12T10:01:00Z",
-        "body": "请用草稿 12。\nhttps://example.test/view?private=hidden-query",
+        "body": "阻塞原因：请用草稿 12。\nhttps://example.test/view?private=hidden-query",
     }
     jira.replies.extend(
         [
+            {**reply, "parentId": "100", "id": "200", "body": "Tester verified"},
             {**reply, "parentId": "99", "id": "202", "body": "Unrelated reply"},
             {**reply, "author": {"accountType": "bot"}, "id": "203", "body": "Bot reply"},
             {**reply, "created": "2026-10-12T09:59:00Z", "id": "204", "body": "Old reply"},
@@ -2742,26 +2854,52 @@ def test_jira_retest_passes_natural_replies_and_history_to_one_agent(
         ]
     )
     assert asyncio.run(service.poll(uid)).status == "idle"
-    assert len(prompts) == 1 and jira.comment_writes == ["create"]
+    assert len(prompts) == 1 and jira.comment_writes == ["create", "create"]
 
+    original = jira.posts["101"]
     jira.replies.append(reply)
+    jira.posts["101"] = original.replace("Which draft?", "Which draft? Changed text.")
+    assert asyncio.run(service.poll(uid)).status == "idle"
+    jira.posts["101"] = original
+    jira.parents["101"] = "100"
+    assert asyncio.run(service.poll(uid)).status == "idle"
+    jira.parents["101"] = None
+    jira.posts["104"] = original
+    assert asyncio.run(service.poll(uid)).status == "idle"
+    del jira.posts["104"]
+    jira.rich_bodies["101"] = {
+        "type": "doc",
+        "content": [
+            {"type": "text", "text": line}
+            for line in original.replace("**", "\n").splitlines()
+            if line
+        ],
+    }
     second = asyncio.run(service.poll(uid))
     assert second.run_id and second.run_id != first.run_id
     run = store.load(second.run_id)
     assert run.answered_run_id == first.run_id and run.reply_round == 16
     assert run.status == "blocked" and run.waiting_for_reply
+    jira.replies.append({**reply, "id": "208", "body": "Answer to an older question"})
     assert asyncio.run(service.poll(uid)).status == "idle"
-    assert jira.comment_writes == ["create", "reply:100"]
+    assert jira.comment_writes == ["create", "create", "reply:100", "create"]
     assert len(prompts) == 2 and "补充澄清重测" in prompts[1]
     assert _REQUIREMENT in prompts[1] and "Issue context" in prompts[1]
-    for text in ("Unrelated reply", "Bot reply", "Old reply", "hidden-query", "x" * 6001):
+    for text in (
+        "Tester verified",
+        "Unrelated reply",
+        "Bot reply",
+        "Old reply",
+        "hidden-query",
+        "x" * 6001,
+    ):
         assert text not in prompts[1] and text not in path.read_text()
     reviewed = store.load(first.run_id).inquiry
     assert reviewed and reviewed.reviewed_digest and reviewed.replies[0].comment_id == "201"
     assert "草稿 12" in reviewed.replies[0].body and "[REDACTED]" in reviewed.replies[0].body
 
     # The next read no longer includes the old replies. Their receipt supplies the history.
-    jira.replies = [{**reply, "id": "207", "parentId": "101", "body": "Use the editor role."}]
+    jira.replies = [{**reply, "id": "207", "parentId": "103", "body": "Use the editor role."}]
     monkeypatch.setattr("lumon.auto_test.jira.embed", AsyncMock())
     retests = _fixture_agent(monkeypatch, _report(_case("Save draft")))
     third = asyncio.run(service.poll(uid))
@@ -2798,14 +2936,28 @@ def _replied_attempt(uid: UUID, jira: FakeJira, *, reviewed: bool = False) -> Ru
     return run.model_copy(update={"inquiry": inquiry, "jira": receipt})
 
 
+@pytest.mark.parametrize("separate_thread", [True, False])
 def test_jira_reply_survives_two_failed_logins_without_an_extra_attempt(
-    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str], monkeypatch: pytest.MonkeyPatch
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+    separate_thread: bool,
 ) -> None:
     registry, uid, _, _, _ = workspace
     jira = FakeJira()
     service = _service(registry, uid, jira)
     store = service.store(uid)
     source = _replied_attempt(uid, jira)
+    if separate_thread:
+        source = source.model_copy(
+            update={"jira": JiraReceipt(qa_claim_status="confirmed", block_confirmed=True)}
+        )
+        jira.posts.clear()
+        store.save(source)
+        source = asyncio.run(service.retry_publication(uid, source.run_id))
+        assert source.jira.question_comment_id == "101"
+        assert "Which draft?" not in jira.posts["100"]
+        jira.replies[0]["parentId"] = source.jira.question_comment_id
+        jira.comment_writes.clear()
     store.save(source)
     jira.status = jira.blocked_target
     monkeypatch.setattr("lumon.auto_test.jira.embed", AsyncMock())

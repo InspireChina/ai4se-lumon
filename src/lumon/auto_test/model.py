@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from typing import Annotated, Literal, cast
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, model_validator
 
 from lumon.auto_test.config import JiraStatusName, Platform, ProfileName
 
@@ -86,16 +86,53 @@ MAX_CASES = 80
 
 
 class ManualCheck(Record):
+    """Short instructions from receipts predating structured manual cases."""
+
     ac_refs: tuple[str, ...] = Field(min_length=1, max_length=100)
     action: Annotated[str, Field(min_length=1, max_length=300)]
     expected: Annotated[str, Field(min_length=1, max_length=300)]
+
+
+ManualText = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=600, pattern=r"[^\s–—-]")
+]
+
+
+class ManualStep(Record):
+    action: ManualText
+    expected: ManualText
+    platform: CasePlatform | None = None
+    target: ProfileName | None = None
+
+
+class ManualCase(Record):
+    case_id: Annotated[str, Field(pattern=r"^MT-[0-9]{3}$")]
+    title: ManualText
+    ac_refs: tuple[str, ...] = Field(min_length=1, max_length=12)
+    primary_platform: CasePlatform
+    target: ProfileName
+    environment: ManualText
+    reason: ManualText
+    preconditions: tuple[ManualText, ...] = Field(min_length=1, max_length=8)
+    test_data: tuple[ManualText, ...] = Field(min_length=1, max_length=8)
+    steps: tuple[ManualStep, ...] = Field(min_length=1, max_length=12)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _read_old_manual_case(cls, fields: object) -> object:
+        if not isinstance(fields, dict):
+            return fields
+        case = dict(cast(dict[str, object], fields))
+        case.pop("evidence_required", None)
+        case.pop("cleanup", None)
+        return case
 
 
 class AcceptanceReport(Record):
     criteria: tuple[AcceptanceCriterion, ...] = Field(max_length=100)
     cases: tuple[Case, ...] = Field(max_length=MAX_CASES)
     gaps: tuple[Text, ...] = Field(max_length=180)
-    manual_checks: tuple[ManualCheck, ...] = Field(default=(), max_length=20)
+    manual_checks: tuple[ManualCase | ManualCheck, ...] = Field(default=(), max_length=20)
     legacy_questions: bool = False
 
     @property
@@ -194,6 +231,9 @@ class JiraReceipt(Record):
     qa_claim_status: Literal["none", "pending", "confirmed"] = "none"
     comment_id: str | None = None
     comment_revision: str | None = None
+    publication_version: Literal[1, 2] = 2
+    question_comment_id: str | None = None
+    question_revision: str | None = None
     blocker_comment_id: str | None = None
     blocker_previous_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
     attachments: dict[str, str] = Field(default_factory=dict)
@@ -201,6 +241,19 @@ class JiraReceipt(Record):
     block_confirmed: bool = False
     done_confirmed: bool = False
     detail: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy_publication(cls, fields: object) -> object:
+        if isinstance(fields, dict):
+            receipt = cast(dict[str, object], fields)
+            # Never infer legacy mode from a missing or unconfirmed question ID.
+            if receipt.keys().isdisjoint(
+                {"publication_version", "question_comment_id", "question_revision"}
+            ) and (receipt.get("comment_id") or receipt.get("comment_revision")):
+                return {**receipt, "publication_version": 1}
+            return receipt
+        return fields
 
 
 class StorySummary(Record):
@@ -295,6 +348,14 @@ class TestRun(Record):
             and self.jira.qa_claim_status == "confirmed"
             and self.jira.comment_id
             and self.jira.comment_revision
+            and (
+                self.jira.publication_version == 1
+                or (
+                    self.jira.question_comment_id
+                    and self.jira.question_comment_id != self.jira.comment_id
+                    and self.jira.question_revision
+                )
+            )
             and not self.jira.uncertain_writes
         )
 

@@ -123,7 +123,7 @@ def test_rejected_report_can_be_corrected(worker: RunControl, invalid: Submit) -
 
 
 @pytest.mark.parametrize("with_preview", [True, False])
-def test_manual_receipt_is_reported_without_blocking_or_passing_it(
+def test_manual_case_is_reported_without_an_automatic_verdict_or_question(
     worker: RunControl, with_preview: bool
 ) -> None:
     worker.issue = JiraIssue("QA-1", "Email", "Draft is visible. Check receipt.")
@@ -136,7 +136,26 @@ def test_manual_receipt_is_reported_without_blocking_or_passing_it(
         criteria.clear()
     criteria.append({"id": "AC-2", "quote": "Check receipt."})
     payload["manual_checks"] = [
-        {"ac_refs": ["AC-2"], "action": "Check the inbox", "expected": "Subject matches"}
+        {
+            "case_id": "MT-001",
+            "title": "Verify delivery",
+            "ac_refs": ["AC-1", "AC-2"] if with_preview else ["AC-2"],
+            "primary_platform": "web",
+            "target": "Portal",
+            "environment": "Staging",
+            "reason": "No isolated inbox for automation",
+            "preconditions": ["Use an isolated test mailbox"],
+            "test_data": ["A draft with a unique subject"],
+            "steps": [
+                {"action": "Send to the test address", "expected": "Send accepted"},
+                {
+                    "action": "Check the inbox",
+                    "expected": "Subject matches",
+                    "platform": "ios",
+                    "target": "Mail",
+                },
+            ],
+        }
     ]
 
     async def check() -> None:
@@ -150,7 +169,76 @@ def test_manual_receipt_is_reported_without_blocking_or_passing_it(
     assert run.needs_block_transition
     assert not run.acceptance_passed
     assert not run.waiting_for_reply
-    assert "Check the inbox → Subject matches" in comment_body(run, "marker")
+    body = comment_body(run, "marker")
+    for fragment in (
+        "MT-001",
+        "AC-2",
+        "Staging",
+        "Portal",
+        "No isolated inbox",
+        "isolated test mailbox",
+        "unique subject",
+        "iOS",
+        "Mail",
+        "Check the inbox → Subject matches",
+    ):
+        assert fragment in body
+    assert "Evidence to attach" not in body and "After testing" not in body
+    assert run.report and len(run.report.automatic_criteria) == int(with_preview)
+
+
+def test_incomplete_or_untraceable_manual_cases_can_be_corrected(worker: RunControl) -> None:
+    manual: dict[str, object] = {
+        "case_id": "MT-001",
+        "title": "Offline recovery",
+        "ac_refs": ["AC-1"],
+        "primary_platform": "web",
+        "target": "Portal",
+        "environment": "DEV",
+        "reason": "Physical device required",
+        "preconditions": ["Sign in as QA"],
+        "test_data": ["New draft"],
+        "steps": [{"action": "Reconnect and retry", "expected": "Draft is visible"}],
+    }
+
+    def request(entries: list[dict[str, object]]) -> Submit:
+        return Submit.model_validate(
+            {
+                "report": {
+                    "criteria": [{"id": "AC-1", "quote": "Draft is visible."}],
+                    "cases": [],
+                    "manual_checks": entries,
+                    "summary": {"language": "en", "finding": "Device check pending"},
+                }
+            }
+        )
+
+    async def check() -> None:
+        async with worker.listen():
+            invalid_fields: tuple[dict[str, object], ...] = (
+                {"case_id": "MT-003"},
+                {"ac_refs": ["AC-9"]},
+                {"status": "passed"},
+                {"test_data": ["—"]},
+                {"preconditions": []},
+                {"steps": [{"action": "Save"}]},
+            )
+            for invalid in invalid_fields:
+                with pytest.raises(PreflightError):
+                    await asyncio.to_thread(
+                        send, worker.run.run_id, request([{**manual, **invalid}])
+                    )
+            too_long = [
+                {**manual, "case_id": f"MT-{i:03d}", "test_data": ["x" * 600] * 8}
+                for i in range(1, 9)
+            ]
+            with pytest.raises(PreflightError, match="Shorten"):
+                await asyncio.to_thread(send, worker.run.run_id, request(too_long))
+            assert worker.store.load(worker.run.run_id).report is None
+            await asyncio.to_thread(send, worker.run.run_id, request([manual]))
+
+    asyncio.run(check())
+    assert worker.run.report and worker.run.report.manual_only
 
 
 def test_pure_backend_case_passes_with_structured_json_evidence_and_no_ui_platform(

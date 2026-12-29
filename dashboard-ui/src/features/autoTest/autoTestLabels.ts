@@ -1,6 +1,7 @@
 export const messages = {
   en: {
     manualReview: "Needs manual review", totalTime: "Total time", notRecorded: "Not recorded",
+    automatedCases: "Automated tests", manual_checks: "Manual tests", pendingManual: "Manual testing pending", manualReason: "Why test manually",
     previousImage: "Previous image", nextImage: "Next image",
     awaitingReply: "Waiting for answers", replyInJira: "Reply in Jira",
     attention: "Needs attention", search: "Search by issue key or title", clear: "Clear filters", allCases: "All",
@@ -41,7 +42,7 @@ export const messages = {
     mockMissing: "The page did not request the mock data",
     mockHint: "Check sign-in, the page steps and the API path.",
     dataHint: "Check that this QA role can access a matching test record.",
-    answerHint: "Once you answer in Jira, Auto Test checks for a retry on the next scheduled run.",
+    answerHint: "Reply to the question in Jira. Auto Test checks this thread on the next scheduled run.",
     mockScope: "Only the UI was tested. The real workflow still needs verification.",
     needsCheck: "To confirm", noLinkedCases: "No linked test cases",
     notesLive: "These notes may change as testing continues.", notesFinal: "Test limitations and items still to verify.",
@@ -76,6 +77,7 @@ export const messages = {
   },
   "zh-TW": {
     manualReview: "需手工複核", totalTime: "總耗時", notRecorded: "未記錄",
+    automatedCases: "自動用例", manual_checks: "手工用例", pendingManual: "待手工測試", manualReason: "手工測試原因",
     previousImage: "上一張", nextImage: "下一張",
     awaitingReply: "等待回答", replyInJira: "前往 Jira 回覆",
     attention: "待處理", search: "搜尋卡號或標題", clear: "清除篩選", allCases: "全部",
@@ -116,7 +118,7 @@ export const messages = {
     mockMissing: "頁面未請求 Mock 資料",
     mockHint: "確認登入成功，並核對頁面操作與 API 路徑。",
     dataHint: "確認此 QA 角色能存取符合條件的測試資料。",
-    answerHint: "在 Jira 回覆後，Auto Test 會在下次排程檢查是否可重測。",
+    answerHint: "請在 Jira 回覆提問留言，Auto Test 會在下次排程檢查這個討論串。",
     mockScope: "僅檢查畫面，真實流程仍待驗證。",
     needsCheck: "待確認", noLinkedCases: "尚未關聯測試用例",
     notesLive: "測試仍在進行，這些備註可能會更新。", notesFinal: "本次測試的限制與尚未驗證的事項。",
@@ -151,6 +153,7 @@ export const messages = {
   },
   "zh-CN": {
     manualReview: "需手工复核", totalTime: "总耗时", notRecorded: "未记录",
+    automatedCases: "自动用例", manual_checks: "手工用例", pendingManual: "待手工测试", manualReason: "手工测试原因",
     previousImage: "上一张", nextImage: "下一张",
     awaitingReply: "等待回答", replyInJira: "前往 Jira 回复",
     attention: "待处理", search: "搜索卡号或标题", clear: "清除筛选", allCases: "全部",
@@ -191,7 +194,7 @@ export const messages = {
     mockMissing: "页面未请求 Mock 数据",
     mockHint: "确认登录成功，并核对页面操作和 API 路径。",
     dataHint: "确认此 QA 角色可以访问符合条件的测试数据。",
-    answerHint: "在 Jira 回复后，Auto Test 会在下次调度时检查是否可以重测。",
+    answerHint: "请在 Jira 回复提问评论，Auto Test 会在下次调度时检查这条评论下的回复。",
     mockScope: "仅检查界面，真实流程仍待验证。",
     needsCheck: "待确认", noLinkedCases: "尚未关联测试用例",
     notesLive: "测试仍在进行，这些备注可能会更新。", notesFinal: "本次测试的限制与尚未验证的事项。",

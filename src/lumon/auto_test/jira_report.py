@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 
 from lumon.auto_test.diagnostics import redact_diagnostic, report_text
-from lumon.auto_test.model import Artifact, Case, CaseResult, TestRun
+from lumon.auto_test.model import Artifact, Case, CaseResult, ManualCase, ManualCheck, TestRun
 from lumon.tools.safety import sanitize_output
 
 _CASE_TEXT_BUDGET = 22_000
@@ -35,8 +35,12 @@ class _Labels:
     missing: str
     manual: str
     manual_note: str
+    manual_pending: str
+    manual_reply: str
     automatic_pass: str
     no_automation: str
+    manual_reason: str
+    test_data: str
 
 
 _EN = _Labels(
@@ -60,8 +64,12 @@ _EN = _Labels(
     "available in Lumon",
     "Manual checks",
     "Manual verification is required. Issue moves to Block until confirmed.",
+    "pending manual testing",
+    "Report manual results here. Replies to this report do not trigger a retest.",
     "Automated tests passed",
     "Manual checks only",
+    "Why manual testing is needed",
+    "Test data",
 )
 _HANT = _Labels(
     ("驗收受阻", "測試失敗", "待複核", "測試通過"),
@@ -84,8 +92,12 @@ _HANT = _Labels(
     "可在 Lumon 查看",
     "手動驗收",
     "以下項目需人工核驗；完成前卡片轉至阻塞狀態。",
+    "待手工測試",
+    "請在此回報手工測試結果。回覆本報告不會觸發補測。",
     "自動測試通過",
     "僅需手動驗收",
+    "手工測試原因",
+    "測試資料",
 )
 _HANS = _Labels(
     ("验收受阻", "测试失败", "待复核", "测试通过"),
@@ -108,8 +120,12 @@ _HANS = _Labels(
     "可在 Lumon 查看",
     "手动验收",
     "以下项目需人工核验；完成前卡片转至阻塞状态。",
+    "待手工测试",
+    "请在此反馈手工测试结果。回复本报告不会触发补测。",
     "自动测试通过",
     "仅需手动验收",
+    "手工测试原因",
+    "测试数据",
 )
 
 
@@ -304,6 +320,36 @@ def _compact_case_line(case: Case, result: CaseResult, labels: _Labels, limit: i
     return f"{result.case_id} · {status_text} · {platforms} · {_short(case.title, limit)}"
 
 
+def _manual_case(case: ManualCase, labels: _Labels) -> CaseReport:
+    steps: list[str] = []
+    for step in case.steps:
+        platform = step.platform or case.primary_platform
+        target = step.target
+        if platform == case.primary_platform and target is None:
+            target = case.target
+        prefix = ""
+        if (platform, target) != (case.primary_platform, case.target):
+            prefix = f"[{_platform_label(platform, target)}] "
+        steps.append(f"{prefix}{_plain(step.action)} → {_plain(step.expected)}")
+    return CaseReport(
+        heading=f"{case.case_id} · {labels.manual} · {_plain(case.title)}",
+        meta=" · ".join(
+            (
+                ", ".join(case.ac_refs),
+                _platform_label(case.primary_platform, case.target),
+                _plain(case.environment),
+            )
+        ),
+        fields=(
+            (labels.manual_reason, _plain(case.reason)),
+            (labels.preconditions, " · ".join(map(_plain, case.preconditions))),
+            (labels.test_data, " · ".join(map(_plain, case.test_data))),
+        ),
+        steps=tuple(steps),
+        records=(),
+    )
+
+
 def _cases_and_sections(run: TestRun, labels: _Labels) -> tuple[list[CaseReport], list[Section]]:
     acceptance = run.report
     if not acceptance:
@@ -319,12 +365,17 @@ def _cases_and_sections(run: TestRun, labels: _Labels) -> tuple[list[CaseReport]
             _CASE_ORDER.get(pair[1].status, 9),
         )
     )
-    detailed: list[CaseReport] = []
+    # Reserve the tester's instructions before spending the remaining space on automation.
+    detailed = [
+        _manual_case(item, labels)
+        for item in acceptance.manual_checks
+        if isinstance(item, ManualCase)
+    ]
     overflow_lines: list[str] = []
     compact_limit = min(120, 4000 // max(1, len(pairs)))
     # Reserve space so even an 80-case run lists every case ID within Jira's comment limit.
     budget = max(2000, _CASE_TEXT_BUDGET - len(pairs) * (compact_limit + 40))
-    used = 0
+    used = sum(item.text_size() + 48 for item in detailed)
     for case, outcome in pairs:
         entry = _build_case_report(case, outcome, labels)
         size = entry.text_size()
@@ -344,11 +395,11 @@ def _cases_and_sections(run: TestRun, labels: _Labels) -> tuple[list[CaseReport]
         if len(gaps) > 5:
             gaps[5:] = [f"+{len(gaps) - 5} · {labels.more}"]
         sections.append(Section(labels.gaps, tuple(gaps)))
-    if acceptance.manual_checks:
-        size = min(300, 2300 // len(acceptance.manual_checks))
+    legacy = [item for item in acceptance.manual_checks if isinstance(item, ManualCheck)]
+    if legacy:
+        size = min(300, 2300 // len(legacy))
         items = tuple(
-            _short(item.action, size) + " → " + _short(item.expected, size)
-            for item in acceptance.manual_checks
+            _short(item.action, size) + " → " + _short(item.expected, size) for item in legacy
         )
         sections.append(Section(labels.manual, items, labels.manual_note))
     return detailed, sections
@@ -432,8 +483,14 @@ class Report:
 def questions_match(run: TestRun, body: str) -> bool:
     if not run.inquiry:
         return False
-    text = _plain(body)
-    return all(_plain(q) in text for q in run.inquiry.questions)
+    if run.jira.publication_version == 1:
+        text = _plain(body)
+        return all(_plain(q) in text for q in run.inquiry.questions)
+    # ADF can separate a bold question number from its text. Compare the whole
+    # numbered list, even if an edit left the original revision marker intact.
+    content, _, _ = body.partition(f"Lumon Auto Test questions {run.run_id}")
+    expected = " ".join(f"Q{i} {_plain(q)}" for i, q in enumerate(run.inquiry.questions, 1))
+    return " ".join(_plain(content).split()).endswith(" ".join(expected.split()))
 
 
 def _questions(run: TestRun, labels: _Labels) -> list[tuple[str, str]]:
@@ -453,6 +510,17 @@ def _questions(run: TestRun, labels: _Labels) -> list[tuple[str, str]]:
     ]
 
 
+def question_body(run: TestRun) -> str:
+    """Give each run its own root, independent of report and attachment revisions."""
+    header, *questions = _questions(run, _labels(run))
+    title, instruction = header
+    parts = [f"## Auto Test · {title}", instruction]
+    parts.extend(f"**{label}**  {question}" for label, question in questions)
+    parts.append(f"Lumon Auto Test questions {run.run_id}")
+    body = "\n\n".join(parts)
+    return f"{body}\n\nAuto Test questions revision {sha256(body.encode()).hexdigest()[:20]}"
+
+
 def report(run: TestRun, marker: str) -> Report:
     labels = _labels(run)
     lines: list[tuple[str, str]] = []
@@ -461,7 +529,8 @@ def report(run: TestRun, marker: str) -> Report:
         finding = _plain(run.summary.finding)
         if run.summary.next_step:
             lines.append((labels.action, _plain(run.summary.next_step)))
-    lines.extend(_questions(run, labels))
+    if run.jira.publication_version == 1:
+        lines.extend(_questions(run, labels))
     results = run.primary_results
 
     def count_label(count: int, name: str) -> str:
@@ -477,6 +546,9 @@ def report(run: TestRun, marker: str) -> Report:
     ]
     if simulated := sum(item.simulated is True for item in results):
         counts.append(count_label(simulated, "Mock"))
+    if run.report and run.report.manual_checks and run.jira.publication_version == 2:
+        counts.append(count_label(len(run.report.manual_checks), labels.manual_pending))
+        lines.append((labels.manual, labels.manual_reply))
     cases, sections = _cases_and_sections(run, labels)
     links: list[tuple[str, str]] = []
     for caption, file in _files(run, labels):

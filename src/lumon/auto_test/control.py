@@ -18,7 +18,8 @@ from lumon.auto_test.config import Identifier, Platform
 from lumon.auto_test.diagnostics import TestRedactor, redact_diagnostic
 from lumon.auto_test.evidence import Attachment, archive
 from lumon.auto_test.jira import JiraIssue
-from lumon.auto_test.model import PlatformTarget, Record, TestRun, Text
+from lumon.auto_test.jira_report import comment_body
+from lumon.auto_test.model import ManualCase, ManualStep, PlatformTarget, Record, TestRun, Text
 from lumon.auto_test.report import Submission, accept_report, resolve_target
 from lumon.auto_test.sources import Sources
 from lumon.auto_test.store import RunStore
@@ -78,11 +79,17 @@ def send(run_id: UUID, request: ControlRequest, *, timeout: float | None = None)
             ) as response:
                 with file_lock(root / "send.lock"):
                     fd = os.open(root / "request", os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-                    with os.fdopen(fd, "wb") as channel:
+                    with os.fdopen(fd, "wb", buffering=0) as channel:
                         if not stat.S_ISFIFO(os.fstat(fd).st_mode):
                             raise PreflightError("Invalid Auto Test control pipe.")
                         os.set_blocking(fd, True)
-                        channel.write(reply.name.encode() + b" " + payload + b"\n")
+                        # A single large FIFO write can stall the macOS event reader.
+                        # Keep the lock for the whole frame and flush each atomic write.
+                        frame = reply.name.encode() + b" " + payload + b"\n"
+                        for start in range(0, len(frame), select.PIPE_BUF):
+                            chunk = frame[start : start + select.PIPE_BUF]
+                            if channel.write(chunk) != len(chunk):
+                                raise PreflightError("Incomplete Auto Test control request.")
                 if not select.select([response], [], [], wait_seconds)[0]:
                     raise PreflightError("Auto Test worker did not acknowledge the request.")
                 message = response.read(8192)
@@ -218,12 +225,20 @@ class RunControl:
                     for key in error["loc"]
                     if isinstance(key, int)
                     or key in Submission.model_fields
+                    or key in ManualCase.model_fields
+                    or key in ManualStep.model_fields
                     or key in {"case_id", "mode", "status", "actual"}
                 )
                 raise PreflightError(
                     f"Invalid report at {location or 'root'} ({error['type']})."
                 ) from None
             updated = accept_report(run, report, self.issue, self.platforms, self.targets)
+            # Leave the Agent a chance to shorten instructions before saving a final receipt.
+            if (
+                report.manual_checks
+                and len(comment_body(updated, f"Lumon Auto Test run {run.run_id}")) > 30_000
+            ):
+                raise PreflightError("Shorten the manual cases to fit one complete Jira report.")
         self._check_active()
         self.store.save(updated)
         self.run = updated

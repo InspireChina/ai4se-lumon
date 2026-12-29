@@ -106,6 +106,7 @@ export interface AutoTestRun {
   stopping: boolean;
   publishable: boolean;
   pending_questions?: string[];
+  manual_count?: number;
   attempt_count: number;
   current_case_id?: string | null;
   current_step?: number | null;
@@ -126,7 +127,10 @@ export interface AutoTestRun {
     sha256?: string | null;
     summary?: string | null;
   }[];
-  jira: { status: "pending" | "published" | "partial" | "failed"; detail: string; comment_id: string | null };
+  jira: {
+    status: "pending" | "published" | "partial" | "failed"; detail: string; comment_id: string | null;
+    publication_version?: 1 | 2; question_comment_id?: string | null;
+  };
 }
 
 export interface AutoTestCaseDetail {
@@ -142,11 +146,19 @@ export interface AutoTestCaseDetail {
   artifacts: AutoTestRun["artifacts"];
 }
 
+export interface AutoTestManualCase {
+  case_id: string; title: string; ac_refs: string[];
+  primary_platform: CasePlatform; target: string; environment: string; reason: string;
+  preconditions: string[]; test_data: string[];
+  steps: { action: string; expected: string; platform?: CasePlatform | null; target?: string | null }[];
+}
+
 export interface AutoTestRunDetail extends AutoTestRun {
   model_name: string; pilot: boolean;
   revisions: { repository: string; branch: string; sha: string }[];
   criteria: { id: string; quote: string; gap: string | null }[];
   builds: Record<string, string>; gaps: string[]; cases: AutoTestCaseDetail[];
+  manual_checks?: (AutoTestManualCase | { ac_refs: string[]; action: string; expected: string })[];
   blocked_origins?: string[];
 }
 

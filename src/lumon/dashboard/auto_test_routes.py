@@ -39,6 +39,8 @@ from lumon.auto_test.model import (
     CaseResult,
     CaseStatus,
     JiraReceipt,
+    ManualCase,
+    ManualCheck,
     Observation,
     PollResult,
     PreflightReport,
@@ -122,6 +124,7 @@ class RunSummary(Record):
     stage_timings: tuple[StageTiming, ...]
     detail: str
     counts: dict[CaseStatus, int]
+    manual_count: int = 0
     artifacts: tuple[Artifact, ...]
     jira: JiraReceipt
     stopping: bool
@@ -163,6 +166,7 @@ class RunDetailResponse(RunSummary):
     gaps: tuple[str, ...]
     criteria: tuple[AcceptanceCriterion, ...]
     cases: tuple[RunCaseDetail, ...]
+    manual_checks: tuple[ManualCase | ManualCheck, ...]
     blocked_origins: tuple[str, ...] = ()
 
 
@@ -497,11 +501,12 @@ def add_auto_test_routes(
                         "gap": report_text(ac.gap) if ac.gap else None,
                     }
                 )
-                for ac in report.automatic_criteria
+                for ac in report.criteria
             )
             if report
             else (),
             cases=tuple(cases),
+            manual_checks=report.manual_checks if report else (),
             blocked_origins=run.blocked_origins,
         )
 
@@ -665,6 +670,7 @@ def _summary(
         stage_timings=run.stage_timings,
         detail=report_text(run.detail),
         counts=counts,
+        manual_count=len(run.report.manual_checks) if run.report else 0,
         artifacts=() if run.evidence_expired else run.artifacts,
         jira=run.jira,
         stopping=stopping,

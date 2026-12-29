@@ -17,7 +17,7 @@ from lumon.auto_test.model import (
     CaseResult,
     CaseStatus,
     JiraInquiry,
-    ManualCheck,
+    ManualCase,
     Observation,
     PlatformTarget,
     Record,
@@ -52,7 +52,7 @@ class Submission(Record):
     cases: tuple[ReportedCase, ...] = Field(max_length=MAX_CASES)
     summary: StorySummary
     gaps: tuple[Text, ...] = Field(default=(), max_length=180)
-    manual_checks: tuple[ManualCheck, ...] = Field(default=(), max_length=20)
+    manual_checks: tuple[ManualCase, ...] = Field(default=(), max_length=20)
     questions: tuple[Text, ...] = Field(default=(), max_length=3)
 
 
@@ -201,6 +201,9 @@ def accept_report(
     targets: frozenset[PlatformTarget],
 ) -> TestRun:
     _traceability(submission, issue)
+    for index, manual in enumerate(submission.manual_checks, 1):
+        if manual.case_id != f"MT-{index:03d}":
+            raise PreflightError("Number manual cases consecutively from MT-001.")
     results: list[CaseResult] = []
     cases: list[Case] = []
     for index, case in enumerate(submission.cases, 1):

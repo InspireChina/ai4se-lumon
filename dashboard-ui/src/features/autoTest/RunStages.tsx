@@ -16,7 +16,7 @@ function stageState(run: AutoTestRun | undefined, index: number, current: number
   if (run.status === "completed") {
     if (stages[index] !== "testing") return "complete";
     if (run.counts.failed) return "failed";
-    if (run.pending_questions?.length || run.counts.blocked || run.counts.not_run) return "blocked";
+    if (run.pending_questions?.length || run.manual_count || run.counts.blocked || run.counts.not_run) return "blocked";
     return "complete";
   }
   // Some terminal receipts only say "finished". Do not guess where the run stopped.

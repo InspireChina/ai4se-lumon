@@ -24,20 +24,30 @@ loop 每個情境
     Agent -> QA: 操作應用並保留原貌完整截圖與紅框重點
   else 真實後端／API 測試
     Agent -> QA: 複用登入態與 Capabilities 驗證 API、資料、日誌或任務
+  else 驗證斷網行為
+    Agent -> QA: 僅將隔離的測試端切至 Offline，檢查後恢復網路
   else 獨立 Mock
     Agent -> QA: 僅驗介面，保留驗收缺口
+  else 必須由測試人員驗收
+    Agent -> Agent: 編寫手工用例，列出每一步的操作和預期結果
   else 無法安全執行
     Agent --> Lumon: 回報阻塞，繼續其他情境
   end
-  Agent -> Agent: 複核截圖、錄影關鍵幀或後端結構化證據
-  Agent -> Lumon: 依用例、平台、目標、步驟與執行次數掛載驗收或診斷證據
+  opt 已取得證據
+    Agent -> Agent: 複核截圖、錄影關鍵幀或後端結構化證據
+    Agent -> Lumon: 依用例、平台、目標、步驟與執行次數掛載驗收或診斷證據
+  end
   Agent -> QA: 清理本輪建立的資料與資源並確認還原
 end
 Agent -> Agent: 複核驗收條件，按需補測
 Agent --> Lumon: 提交完整報告、缺口與問題
-Lumon -> Jira: 校驗、發布逐案評論並流轉 Done 或 Block
+Lumon -> Jira: 校驗並發布測試報告與手工用例
+opt 缺少可補充的必要資訊
+  Lumon -> Jira: 另發獨立提問，核對並保存留言編號
+end
+Lumon -> Jira: 流轉 Done 或 Block
 Jira --> Lumon: 排程讀取回覆
-opt 最新一輪阻塞留言下有新的人工回覆
+opt 最新一輪提問留言下有新的人工回覆
   Lumon -> Lumon: 複核阻塞狀態、觸發條件與回覆
   Lumon -> Agent: 符合條件時提供卡片、歷次提問與回覆及重測規則
   alt 回覆已補足必要資訊
