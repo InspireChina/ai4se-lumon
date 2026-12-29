@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import os
 import re
 import sys
@@ -22,11 +21,9 @@ from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import Field, ValidationError
 
 from lumon.auto_test.config import (
-    ApprovedOrigins,
     AutoTestControls,
     AutoTestPlatformSettings,
     AutoTestSettings,
-    TestEnvironment,
     jira_status_matches,
 )
 from lumon.auto_test.diagnostics import TestRedactor, report_text
@@ -81,7 +78,6 @@ def _fetch_url_preview(url: str) -> str:
 
 
 class PlatformControls(AutoTestControls):
-    qa_environments: dict[TestEnvironment, ApprovedOrigins]
     registered_repositories: tuple[str, ...]
     platforms_version: str
     fetch_url_previews: dict[str, dict[str, str]]
@@ -239,9 +235,7 @@ def add_auto_test_routes(
                     url = env.fetch_url.get_secret_value()
                     fingerprint.update(url.encode())
                     previews.setdefault(profile.name, {})[env.name] = _fetch_url_preview(url)
-        fingerprint.update(json.dumps(settings.qa_environments, sort_keys=True).encode())
         return PlatformControls(
-            qa_environments=settings.qa_environments,
             registered_repositories=tuple(
                 repo.name for repo in Sources(workspace, "settings").registered()
             ),
@@ -363,12 +357,11 @@ def add_auto_test_routes(
                 raise PreflightError("Auto Test settings changed. Reload before saving again.")
             current = latest
             platform_update = None
-            before = controls(current.auto_test, workspace_id, registration.path)
-            if payload.model_fields_set.intersection({"platforms", "qa_environments"}):
+            if "platforms" in payload.model_fields_set:
+                before = controls(current.auto_test, workspace_id, registration.path)
                 expected = request.headers.get("If-Match")
                 if expected and expected != f'"{before.platforms_version}"':
                     raise PreflightError("Platform settings changed. Reload before saving.")
-            if "platforms" in payload.model_fields_set:
                 if any(
                     profile.repository not in before.registered_repositories
                     for profile in (payload.platforms or ())

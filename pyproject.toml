@@ -51,6 +51,7 @@ artifacts = ["src/lumon/dashboard/static"]
 "src/lumon/agents/agent/templates/auto_delivery.md" = "lumon/agents/agent/templates/auto_delivery.md"
 "src/lumon/agents/agent/templates/auto_delivery_resume.md" = "lumon/agents/agent/templates/auto_delivery_resume.md"
 "src/lumon/agents/agent/templates/auto_test.md" = "lumon/agents/agent/templates/auto_test.md"
+"src/lumon/agents/agent/templates/auto_test_clarification.md" = "lumon/agents/agent/templates/auto_test_clarification.md"
 
 [tool.hatch.build.targets.sdist]
 artifacts = ["src/lumon/dashboard/static"]
@@ -65,6 +66,7 @@ artifacts = ["src/lumon/dashboard/static"]
 "src/lumon/agents/agent/templates/auto_delivery.md" = "src/lumon/agents/agent/templates/auto_delivery.md"
 "src/lumon/agents/agent/templates/auto_delivery_resume.md" = "src/lumon/agents/agent/templates/auto_delivery_resume.md"
 "src/lumon/agents/agent/templates/auto_test.md" = "src/lumon/agents/agent/templates/auto_test.md"
+"src/lumon/agents/agent/templates/auto_test_clarification.md" = "src/lumon/agents/agent/templates/auto_test_clarification.md"
 
 [tool.hatch.version]
 path = "src/lumon/version.py"

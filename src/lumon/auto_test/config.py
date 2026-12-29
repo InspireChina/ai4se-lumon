@@ -1,4 +1,4 @@
-"""Machine-local Auto Test settings and approved QA targets."""
+"""Machine-local Auto Test settings and platform targets."""
 
 from __future__ import annotations
 
@@ -27,7 +27,6 @@ TestEnvironment = Literal["test", "staging", "development", "uat"]
 IDENTIFIER_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
 Identifier = Annotated[str, Field(pattern=IDENTIFIER_PATTERN)]
 Command = Annotated[tuple[str, ...], Field(min_length=1, max_length=64)]
-ApprovedOrigins = Annotated[tuple[str, ...], Field(max_length=32)]
 JiraStatusName = Annotated[
     str, Field(min_length=1, max_length=100, pattern=r"^[^\x00-\x1f\x7f-\x9f]+$")
 ]
@@ -119,22 +118,6 @@ class IosTarget(BuildTarget):
     def validate_app(cls, value: str) -> str:
         if not value.endswith(".app") or "/" in value or "\\" in value:
             raise ValueError("Specify the simulator .app product name.")
-        return value
-
-
-class QABackend(SettingsModel):
-    """Legacy profile data retained for round trips. Auto Test never requests these URLs."""
-
-    repository: Identifier
-    version_url: str
-    environment: TestEnvironment | None = None
-
-    @field_validator("version_url")
-    @classmethod
-    def validate_version_url(cls, value: str) -> str:
-        https_origin(value)
-        if urlsplit(value).query:
-            raise ValueError("QA version URLs must not contain query parameters.")
         return value
 
 
@@ -336,38 +319,10 @@ class AutoTestControls(AutoTestPlatformSettings):
 
 
 class AutoTestSettings(AutoTestControls):
-    """Keep operator-approved targets and services in the local Workspace profile."""
+    """Support older workspaces with targets defined before shared platforms."""
 
-    qa_origins: ApprovedOrigins = ()  # Read legacy profiles without granting network access.
-    qa_environments: dict[TestEnvironment, ApprovedOrigins] = Field(
-        default_factory=dict[TestEnvironment, ApprovedOrigins]
-    )
     web: WebTarget | None = None
     ios: IosTarget | None = None
-    backends: tuple[QABackend, ...] = Field(default=(), max_length=16)
-
-    @field_validator("qa_origins")
-    @classmethod
-    def validate_origins(cls, values: ApprovedOrigins) -> ApprovedOrigins:
-        _validate_origins(values)
-        return values
-
-    @field_validator("qa_environments")
-    @classmethod
-    def validate_environments(
-        cls, environments: dict[TestEnvironment, ApprovedOrigins]
-    ) -> dict[TestEnvironment, ApprovedOrigins]:
-        registered: set[tuple[str, int]] = set()
-        for origins in environments.values():
-            _validate_origins(origins)
-            for origin in origins:
-                parsed = urlsplit(origin)
-                hostname = parsed.hostname or ""
-                endpoint = (hostname.rstrip("."), parsed.port if parsed.port is not None else 443)
-                if endpoint in registered:
-                    raise ValueError("Register each HTTPS origin in one test environment only.")
-                registered.add(endpoint)
-        return environments
 
 
 def jira_status_matches(value: object, target: str) -> bool:
@@ -382,12 +337,6 @@ def jira_status_matches(value: object, target: str) -> bool:
     }:
         name = name.removesuffix(" (migrated)")
     return name == expected
-
-
-def _validate_origins(origins: ApprovedOrigins) -> None:
-    for origin in origins:
-        if https_origin(origin) != origin:
-            raise ValueError("List HTTPS QA origins without paths or query parameters.")
 
 
 def relative_path(value: str) -> str:
@@ -417,10 +366,3 @@ def http_origin(value: str) -> str:
     if not re.fullmatch(re.escape(host) + r"(?::[0-9]+)?", parsed.netloc, re.IGNORECASE):
         raise ValueError(message)
     return f"{parsed.scheme}://{host}{port}"
-
-
-def https_origin(value: str) -> str:
-    endpoint = http_origin(value)
-    if not endpoint.startswith("https://"):
-        raise ValueError("Specify a credential-free HTTPS URL.")
-    return endpoint

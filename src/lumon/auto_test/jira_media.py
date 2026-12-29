@@ -18,7 +18,7 @@ from uuid import UUID
 import httpx
 from pydantic import BaseModel
 
-from lumon.auto_test.jira_report import Report, previews
+from lumon.auto_test.jira_report import Badge, Report, ResultText, previews
 from lumon.auto_test.model import Artifact, TestRun
 from lumon.auto_test.process import command
 from lumon.errors import PreflightError
@@ -28,6 +28,7 @@ type Node = dict[str, object]
 
 _SCREENSHOT_MAX_WIDTH = 480
 _SCREENSHOT_MAX_HEIGHT = 400
+_BADGE_COLORS = {Badge.PASSED: "#216E4E", Badge.FAILED: "#AE2E24", Badge.MANUAL: "#A54800"}
 
 
 async def prepare_recording(run: TestRun, evidence: Path) -> TestRun:
@@ -203,11 +204,41 @@ class Media:
         }
 
 
-def _text(text: str, mark: Node | None = None) -> Node:
+def _text(text: str, *marks: Node) -> Node:
     node: Node = {"type": "text", "text": text}
-    if mark:
-        node["marks"] = [mark]
+    if marks:
+        node["marks"] = list(marks)
     return node
+
+
+def _color(badge: Badge) -> Node:
+    return {"type": "textColor", "attrs": {"color": _BADGE_COLORS[badge]}}
+
+
+def _result_nodes(*items: ResultText) -> list[Node]:
+    # Jira coalesces adjacent plain text. Emit the same boundaries for read-back verification.
+    nodes: list[Node] = []
+    plain = ""
+    for index, item in enumerate(items):
+        if index:
+            plain += " · "
+        if item.badge:
+            if plain:
+                nodes.append(_text(plain))
+            nodes.append(_text(f"{item.badge} {item.label}", _color(item.badge)))
+            plain = ""
+        else:
+            plain += item.label
+        plain += item.suffix
+    if plain:
+        nodes.append(_text(plain))
+    return nodes
+
+
+def _label(label: str, report: Report) -> Node:
+    if label == report.manual_label:
+        return _text(label, {"type": "strong"}, _color(Badge.MANUAL))
+    return _text(label, {"type": "strong"})
 
 
 def _paragraph(*content: Node) -> Node:
@@ -219,13 +250,15 @@ def document(report: Report, media: dict[str, Media], *, blocker_root: bool) -> 
         {"type": "heading", "attrs": {"level": 3}, "content": [_text(report.title)]}
     ]
     if report.counts:
-        content.append(_paragraph(_text(report.counts)))
+        content.append(_paragraph(*_result_nodes(*report.counts)))
     if report.finding:
         content.append(_paragraph(_text(report.finding)))
     for label, text in report.lines:
-        content.append(_paragraph(_text(label, {"type": "strong"}), _text("  " + text)))
+        content.append(_paragraph(_label(label, report), _text("  " + text)))
     for case in report.cases:
-        content.append({"type": "heading", "attrs": {"level": 4}, "content": [_text(case.heading)]})
+        content.append(
+            {"type": "heading", "attrs": {"level": 4}, "content": _result_nodes(case.heading)}
+        )
         if case.meta:
             content.append(_paragraph(_text(case.meta)))
         for label, value in case.fields:
@@ -236,6 +269,8 @@ def document(report: Report, media: dict[str, Media], *, blocker_root: bool) -> 
                 {"type": "listItem", "content": [_paragraph(_text(step))]} for step in case.steps
             ]
             content.append({"type": "orderedList", "content": step_items})
+        for label, value in case.outcome_fields:
+            content.append(_paragraph(_text(label, {"type": "strong"}), _text("  " + value)))
         if case.records:
             content.append(_paragraph(_text(report.backend_evidence_label, {"type": "strong"})))
             record_items = [
@@ -243,11 +278,12 @@ def document(report: Report, media: dict[str, Media], *, blocker_root: bool) -> 
             ]
             content.append({"type": "bulletList", "content": record_items})
     for section in report.sections:
-        content.append(_paragraph(_text(section.heading, {"type": "strong"})))
+        content.append(_paragraph(_label(section.heading, report)))
         if section.note:
             content.append(_paragraph(_text(section.note)))
         items = [
-            {"type": "listItem", "content": [_paragraph(_text(item))]} for item in section.items
+            {"type": "listItem", "content": [_paragraph(*_result_nodes(item))]}
+            for item in section.items
         ]
         content.append({"type": "bulletList", "content": items})
     for caption, url in report.links:
@@ -349,7 +385,10 @@ async def embed(
     *,
     blocker_root: bool,
 ) -> None:
-    if not sizes:
+    if not sizes and (
+        not any(count.badge for count in report.counts)
+        or original.get("updated") != original.get("created")
+    ):
         return
     if not re.fullmatch(r"[a-z0-9-]+\.atlassian\.net", site):
         raise PreviewError()

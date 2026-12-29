@@ -11,6 +11,15 @@ export const changelog: Series[] = [
   {
     version: "2.9", firstReleased: "2026-12-17",
     highlights: [
+      { en: "Spot passed, failed and manual cases in Auto Test Jira comments with color-coded icons",
+        "zh-CN": "Auto Test 的 Jira 评论用彩色图标标出通过、失败和待手工验收的用例",
+        "zh-TW": "Auto Test 的 Jira 留言以彩色圖示標出通過、失敗和待手工驗收的用例" },
+      { en: "Read Auto Test cases in Jira in execution order, from preconditions and steps to expected and observed results",
+        "zh-CN": "Jira 中的 Auto Test 用例按执行顺序展示前置条件、操作步骤、预期结果和实际结果",
+        "zh-TW": "Jira 中的 Auto Test 用例依執行順序顯示前置條件、操作步驟、預期結果和實際結果" },
+      { en: "Auto Test uses each platform’s environment settings without a separate QA domain list",
+        "zh-CN": "Auto Test 直接使用各平台的环境设置，无需单独维护 QA 域名清单",
+        "zh-TW": "Auto Test 直接使用各平台的環境設定，無需另行維護 QA 網域清單" },
       { en: "View manual test steps and expected results in Auto Test reports",
         "zh-CN": "在 Auto Test 报告中查看手工测试步骤和预期结果",
         "zh-TW": "在 Auto Test 報告中查看手工測試步驟和預期結果" },

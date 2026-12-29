@@ -215,6 +215,7 @@ class PromptRenderer:
 def render_automation_prompt(
     template_name: Literal[
         "auto_test.md",
+        "auto_test_clarification.md",
         "auto_scan.md",
         "auto_delivery.md",
         "auto_delivery_resume.md",

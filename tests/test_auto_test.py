@@ -7,6 +7,7 @@ import base64
 import json
 import re
 import subprocess
+import tomllib
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -20,6 +21,7 @@ from zipfile import ZipFile
 
 import httpx
 import pytest
+import tomli_w
 from fastapi.testclient import TestClient
 from PIL import Image
 from pydantic import ValidationError
@@ -441,14 +443,40 @@ def test_text_report_prioritizes_mismatches_and_uses_only_current_safe_evidence(
     )
     rendered = report(run, "marker")
     text = rendered.markdown()
-    assert "測試失敗" in text and "通過 1 項 · 失敗 1 項 · Mock 1 項" in text
+    assert "測試失敗" in text and "✅ 通過 1 項 · ❌ 失敗 1 項 · Mock 1 項" in text
     assert text.index("TC-002") < text.index("TC-001") < text.index("TC-003")
     rich = json.dumps(jira_media.document(rendered, {}, blocker_root=False), ensure_ascii=False)
     for view in (text, rich):
+        assert "✅ TC-001 · 通過" in view and "❌ TC-002 · 失敗" in view
+        assert view.count("✅") == view.count("❌") == 2
         assert "預期結果" in view and "已儲存" in view
         assert "實際結果" in view and "草稿" in view
+        assert (
+            view.index("前置條件")
+            < view.index("操作步驟")
+            < view.index("預期結果")
+            < view.index("實際結果")
+        )
         assert "模擬畫面（Mock）" in view
         assert "old splash" not in view and "internal" not in view and "Excel" not in view
+
+
+def test_jira_layout_change_preserves_prior_receipts_but_detects_changed_results() -> None:
+    run = RunReceipt(
+        run_id=uuid4(),
+        workspace_id=uuid4(),
+        jira_site=_JIRA,
+        issue_key=_KEY,
+        issue_title="Save draft",
+        status="completed",
+        report=_report(_case("Save draft")),
+        results=(CaseResult(case_id="TC-001", status="passed", simulated=False, detail="Saved"),),
+    )
+    # Published with the expected result before the steps and no icons in v2.9.23.
+    previous = "Auto Test revision 79be490d3d528160b628"
+    assert report(run, "marker").revision == previous
+    failed = run.results[0].model_copy(update={"status": "failed"})
+    assert report(run.model_copy(update={"results": (failed,)}), "marker").revision != previous
 
 
 def test_long_comment_keeps_each_case_and_questions_without_test_inputs() -> None:
@@ -491,6 +519,9 @@ def test_long_comment_keeps_each_case_and_questions_without_test_inputs() -> Non
     assert "哪個角色可以審批？" not in text and "其餘內容請見 Lumon" in text
     assert "哪個角色可以審批？" in question_body(run)
     assert all(text.count(item.case_id) == 1 for item in run.results)
+    assert text.count("❌ TC-") == 80
+    adf = json.dumps(document(report(run, "marker"), {}, blocker_root=False), ensure_ascii=False)
+    assert adf.count("❌ TC-") == 80 and adf.count("#AE2E24") == 81
     assert "private account" not in text
 
 
@@ -1050,6 +1081,104 @@ def _manual_draft() -> ManualCase:
     )
 
 
+@pytest.mark.parametrize(
+    ("language", "passed", "failed", "manual"),
+    [
+        ("en", "Passed", "Failed", "Manual checks"),
+        ("zh-Hant", "通過", "失敗", "手動驗收"),
+        ("zh-Hans", "通过", "失败", "手动验收"),
+    ],
+)
+def test_jira_badges_only_color_the_summary_and_real_case_labels(
+    language: Literal["en", "zh-Hant", "zh-Hans"], passed: str, failed: str, manual: str
+) -> None:
+    cases = _report(_case("Draft · Failed"), _case("Send"), _case("Mock"), _case("Review"))
+    run = RunReceipt(
+        run_id=uuid4(),
+        workspace_id=uuid4(),
+        jira_site=_JIRA,
+        issue_key=_KEY,
+        issue_title="Draft",
+        status="completed",
+        report=cases.model_copy(update={"manual_checks": (_manual_draft(),)}),
+        results=(
+            CaseResult(case_id="TC-001", status="passed", simulated=False, detail=""),
+            CaseResult(case_id="TC-002", status="failed", simulated=False, detail=""),
+            CaseResult(case_id="TC-003", status="failed", simulated=True, detail=""),
+            CaseResult(case_id="TC-004", status="review", simulated=False, detail=""),
+        ),
+        summary=StorySummary(language=language, finding="Check results."),
+    )
+    rendered = report(run, "marker")
+    markdown = rendered.markdown()
+    body = document(rendered, {}, blocker_root=False)
+    blocks = cast(list[dict[str, object]], body["content"])
+    counts = cast(list[dict[str, object]], blocks[1]["content"])
+    labels = [
+        (f"✅ TC-001 · {passed}", "#216E4E"),
+        (f"❌ TC-002 · {failed}", "#AE2E24"),
+        (f"🟠 MT-001 · {manual}", "#A54800"),
+    ]
+    for prefix, color in labels:
+        assert f"### {prefix} · " in markdown and markdown.count(prefix[0]) == 2
+        marks = [{"type": "textColor", "attrs": {"color": color}}]
+        assert [n["marks"] for n in counts if str(n["text"]).startswith(prefix[0])] == [marks]
+        label = {"type": "text", "text": prefix, "marks": marks}
+        assert any(
+            row["type"] == "heading" and cast(list[object], row["content"])[0] == label
+            for row in blocks
+        )
+    assert "❌ TC-003" not in markdown and "🟠 TC-004" not in markdown
+    assert " · Web · Draft · Failed" in json.dumps(body, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("rich", [True, False])
+def test_text_only_manual_comment_keeps_icons_without_republishing(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+    rich: bool,
+) -> None:
+    registry, uid, _, _, _ = workspace
+    jira = FakeJira()
+    service = _service(registry, uid, jira)
+    receipt = RunReceipt(
+        run_id=uuid4(),
+        workspace_id=uid,
+        jira_site=_JIRA,
+        issue_key=_KEY,
+        issue_title="Save draft",
+        status="completed",
+        report=_report().model_copy(update={"manual_checks": (_manual_draft(),)}),
+    )
+    service.store(uid).save(receipt)
+    original = jira.comments
+
+    async def comments(key: str) -> list[dict[str, object]]:
+        rows = await original(key)
+        for row in rows:
+            row.update(author={"accountId": "author"}, updated=row["created"])
+            if isinstance(row["body"], str):
+                row["body"] = {"type": "doc", "content": [{"type": "text", "text": row["body"]}]}
+        return rows
+
+    replace_comment = AsyncMock()
+    token = Mock(return_value="fixture", side_effect=None if rich else jira_media.PreviewError())
+    monkeypatch.setattr(jira, "comments", comments)
+    monkeypatch.setattr(jira_media, "_identity", Mock(return_value="fixture@example.invalid"))
+    monkeypatch.setattr(jira_media, "_preview_token", token)
+    monkeypatch.setattr(jira_media, "replace_verified", replace_comment)
+    for _ in range(2):
+        saved = asyncio.run(service.retry_publication(uid, receipt.run_id))
+        assert saved.jira.status == "published"
+    assert jira.comment_writes == ["create"] and "🟠 MT-001 · Manual checks" in jira.posts["100"]
+    token.assert_called_once()
+    assert replace_comment.await_count == int(rich)
+    if rich:
+        assert replace_comment.await_args is not None
+        body = json.dumps(replace_comment.await_args.args[3], ensure_ascii=False)
+        assert body.count("#A54800") == 3 and "🟠 1 pending manual testing" in body
+
+
 def test_old_manual_cases_keep_steps_without_retired_sections() -> None:
     draft = _manual_draft()
     legacy = {
@@ -1544,16 +1673,13 @@ def test_dashboard_settings_are_workspace_scoped_and_poll_is_off(
     assert initial.json()["enabled"] is False
     assert initial.json()["schedule_expression"] == "*/5 * * * *"
     body = _settings(enabled=False).model_dump(mode="json")
-    body["qa_origins"] = ["https://qa.example.test"]
-    body["qa_environments"] = {"uat": ["https://uat.example.test"]}
     external = client.put(
         prefix + "/settings", headers={"Origin": "https://example.net"}, json=body
     )
     assert external.status_code == 403
     updated = client.put(prefix + "/settings", json=body)
     assert updated.status_code == 200 and updated.json()["trigger_jql"] == _QA_JQL
-    assert updated.json()["qa_environments"] == {"uat": ["https://uat.example.test"]}
-    for internal in ("web", "ios", "qa_origins", "backends", "model", "web_build_override"):
+    for internal in ("web", "ios", "model", "web_build_override"):
         assert internal not in updated.json()
     profile = dashboard.settings_store.path_for(workspace_id)
     profile.write_text(
@@ -1577,11 +1703,40 @@ def test_dashboard_settings_are_workspace_scoped_and_poll_is_off(
         dashboard.settings_store.load_test_platforms(workspace_id).platforms
         == _settings().platforms
     )
-    assert stored.qa_origins == ("https://qa.example.test",)
-    assert stored.qa_environments == {"uat": ("https://uat.example.test",)}
     assert client.get(f"/api/workspaces/{uuid4()}/auto-test/settings").status_code == 404
     assert client.get(prefix + "/runs").json() == {"runs": [], "poll": None, "starting": False}
     assert asyncio.run(auto_test.AutoTestService(registry).poll(workspace_id)).status == "disabled"
+
+
+def test_legacy_qa_domains_load_from_disk_but_cannot_be_saved_again(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+) -> None:
+    registry, workspace_id, _, _, _ = workspace
+    dashboard = DashboardService(registry=registry, state_root=registry.layout.root)
+    client = TestClient(create_app(dashboard))
+    path = f"/api/workspaces/{workspace_id}/auto-test/settings"
+    settings = _settings(enabled=False)
+    saved = client.put(path, json=settings.model_dump(mode="json"))
+    assert saved.status_code == 200
+    retired = {
+        "qa_origins": ["https://qa.example.test"],
+        "qa_environments": {"uat": ["https://uat.example.test"]},
+        "backends": [{"repository": "app", "version_url": "https://uat.example.test/version"}],
+    }
+    assert retired.keys().isdisjoint(saved.json())
+    profile = dashboard.settings_store.path_for(workspace_id)
+    config = tomllib.loads(profile.read_text())
+    config["auto_test"].update(retired)
+    legacy = tomli_w.dumps(config)
+    profile.write_text(legacy)
+    assert client.get(path).json() == saved.json()
+    for field, value in retired.items():
+        assert client.put(path, json={field: value}).status_code == 422
+    assert profile.read_text() == legacy
+    updated = client.put(path, json={"schedule_expression": "*/10 * * * *"})
+    assert updated.json() == {**saved.json(), "schedule_expression": "*/10 * * * *"}
+    assert retired.keys().isdisjoint(tomllib.loads(profile.read_text())["auto_test"])
+    assert dashboard.settings_store.load(workspace_id).auto_test.ios == settings.ios
 
 
 def test_dashboard_has_no_auto_test_mcp_settings(
@@ -1638,13 +1793,10 @@ def test_platform_profiles_round_trip_and_stale_edits(
         "bundle_id": "com.example.fixture",
     }
     platforms[1]["environments"] = [ios_env, environments[1]]
-    origins = {"test": ["https://api.example.test"]}
-    saved = client.put(
-        path, json={"platforms": platforms, "qa_environments": origins}, headers=headers
-    )
+    saved = client.put(path, json={"platforms": platforms}, headers=headers)
     assert saved.status_code == 200
     assert saved.headers["cache-control"] == "no-store"
-    assert saved.json()["qa_environments"] == origins
+    assert saved.json()["platforms_version"] != first["platforms_version"]
     reloaded = client.get(path).json()["platforms"]
     assert reloaded == saved.json()["platforms"]
     assert reloaded[0]["environments"][0]["app_url"] == direct_url
@@ -1652,8 +1804,7 @@ def test_platform_profiles_round_trip_and_stale_edits(
     assert reloaded[1]["environments"][0]["app_path"] == ios_env["app_path"]
     assert reloaded[1]["environments"][0]["bundle_id"] == ios_env["bundle_id"]
     assert client.put(path, json={"platforms": []}, headers=headers).is_error
-    assert client.put(path, json={"qa_environments": {}}, headers=headers).is_error
-    assert client.get(path).json()["qa_environments"] == origins
+    assert client.get(path).json() == saved.json()
     assert client.put(path, json={"platforms": [platforms[0], platforms[0]]}).status_code == 422
     assert client.put(
         path, json={"platforms": [{**platforms[0], "repository": "missing"}]}
@@ -2721,13 +2872,15 @@ def test_single_agent_cli_and_private_context(
         run_id, inbox = _run_inputs(prompt)
         seen.append(run_id)
         assert sha not in prompt and "npm run dev" in prompt and "Check draft $price" in prompt
+        assert "### 测试流程图" in prompt and "## 补充澄清重测" not in prompt
+        assert "### 可用 Flows" not in prompt
         assert "- repository: app; branch: main" in prompt and "prepare-repo" in prompt
         assert "### 可用 Capabilities" in prompt and "id: drafts; name: Draft tools" in prompt
         assert "禁止向真实用户发送" in prompt and "manual_checks" in prompt
         assert "Offline" in prompt and "MT-001" in prompt
         assert "evidence_required" not in prompt and "`cleanup`" not in prompt
-        assert "卡片将转至阻塞待人工核验" in prompt
-        assert "Web 截取完整页面" in prompt and "iOS / Android 截取设备整屏" in prompt
+        assert "转阻塞待人工核验" in prompt
+        assert "Web 截完整页面" in prompt and "iOS / Android 截设备整屏" in prompt
         assert "细红色空心矩形" in prompt and "保持画面原貌" in prompt
         assert 'platform: "backend"' in prompt and "复用已配置平台" in prompt
         assert "lumon/capabilities/drafts.md" in prompt and "hidden-cap" not in prompt
@@ -2856,7 +3009,8 @@ def test_jira_retest_passes_natural_replies_and_history_to_one_agent(
     store = service.store(uid)
     first = asyncio.run(service.poll(uid))
     assert first.run_id and store.load(first.run_id).waiting_for_reply
-    assert '"clarifications": []' in prompts[0] and "Answer all" not in jira.posts["100"]
+    assert '"clarifications": []' in prompts[0] and "## 补充澄清重测" not in prompts[0]
+    assert "Answer all" not in jira.posts["100"]
     assert "Which draft?" not in jira.posts["100"] and "Which draft?" in jira.posts["101"]
     assert jira.parents == {"100": None, "101": None}
     # Simulate a receipt from the numbered-answer workflow.
@@ -3379,19 +3533,21 @@ def test_agent_prepares_selected_platform_and_submits_evidence(
     async def execute(workspace: Path, prompt: str) -> AgentResult:
         run_id, inbox = _run_inputs(prompt)
         assert token not in prompt and "example.test/build.apk" not in prompt
+        assert "QA 环境域名" not in prompt and "${origins}" not in prompt
         targets = json.loads(prompt.split("### 测试平台")[1].split("```json")[1].split("```")[0])
+        assert [target["kind"] for target in targets] == ["development"] * 3 + ["uat"]
         assert targets[1]["build_command"] == "yarn build:ios"
         assert "fetch_url_file" not in targets[1]
         assert targets[2]["build_command"] == "yarn build:android"
         assert "fetch_url_file" not in targets[3] and not targets[3]["build_command"]
-        assert "同一条业务记录" in prompt and "独立取证" in prompt
-        assert "步骤序号" in prompt and "自行安装依赖" in prompt and "独立临时目录" in prompt
-        assert "自主恢复" in prompt and "AC1" in prompt and "### 可用 Flows" in prompt
-        assert "授权界面或 API" in prompt and "后端与 API 验收" in prompt
-        assert "项目技术栈" in prompt and "自主选择或组合测试工具" in prompt
-        assert "优先复用" in prompt and "现有测试覆盖不足" in prompt
-        assert "无需为选择框架额外拉取源码或重新构建" in prompt
-        assert "换用 Computer Use" in prompt
+        assert "同一笔业务记录" in prompt and "独立取证" in prompt
+        assert "自行安装依赖" in prompt and "独立临时目录" in prompt
+        assert "自主恢复" in prompt and "AC1" in prompt
+        assert "### 测试流程图" not in prompt and "## 补充澄清重测" not in prompt
+        assert "### 可用 Flows" not in prompt and "### 可用 Capabilities" not in prompt
+        assert "后端与 API 验收" in prompt and "复用已配置平台" in prompt
+        assert "现场已可用工具" in prompt and "无需为换工具额外安装框架或重新编译" in prompt
+        assert "Computer Use" in prompt
         reference = Path(targets[2]["fetch_url_file"])
         files.append(reference)
         assert reference.parent != inbox and reference.stat().st_mode & 0o077 == 0
@@ -3543,6 +3699,60 @@ def test_render_registered_repositories_strips_credentials_and_handles_ssh() -> 
     assert "- repository: local; branch: main" in rendered
     assert "super-secret" not in rendered and "/tmp/private" not in rendered
     assert render_registered_repositories((), lambda text: text) == "(当前无已登记仓库)"
+
+    grouped_records = (
+        RepositoryRecord(
+            name="api",
+            url="https://github.com/acme/api.git",
+            path="repos/api",
+            branch="master",
+            mcp_server="gh-mcp",
+        ),
+        RepositoryRecord(
+            name="web",
+            url="git@github.com:acme/web.git",
+            path="repos/web",
+            branch="master",
+            mcp_server="gh-mcp",
+        ),
+        RepositoryRecord(
+            name="ops",
+            url="https://github.com/acme/ops.git",
+            path="repos/ops",
+            branch="main",
+            mcp_server="gh-mcp",
+        ),
+    )
+    grouped = render_registered_repositories(grouped_records, lambda text: text)
+    assert grouped == (
+        "(shared MCP: gh-mcp; org: acme)\n- branch master: api, web\n- branch main: ops"
+    )
+
+
+def test_auto_test_prompt_filters_planning_flows_and_keeps_custom_flows(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lumon.flows.catalog import FlowCatalog
+
+    registry, uid, root, _, _ = workspace
+    flows = FlowCatalog(root)
+    flows.create(
+        '---\nid = "lumon-story-planning"\nname = "Story Planning"\nenabled = true\n'
+        'brief = "Draft story."\n---\n\n# Story\n'
+    )
+    flows.create(
+        '---\nid = "test-case-generation"\nname = "Test Cases"\nenabled = true\n'
+        'brief = "Generate cases."\n---\n\n# Cases\n'
+    )
+    service = _service(registry, uid, FakeJira())
+    prompts = _fixture_agent(monkeypatch)
+    assert asyncio.run(service.poll(uid)).run_id
+    assert len(prompts) == 1
+    assert "### 可用 Flows" in prompts[0]
+    assert "id: test-case-generation" in prompts[0]
+    assert "lumon-story-planning" not in prompts[0]
+    assert "### 测试流程图" not in prompts[0]
+    assert "\n\n\n" not in prompts[0]
 
 
 def test_on_demand_prepare_repo_skips_unrelated_and_detects_tampering(

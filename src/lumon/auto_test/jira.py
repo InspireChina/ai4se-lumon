@@ -551,6 +551,7 @@ class JiraPublisher:
         body = comment_body(run, marker)
         comments = await self.gateway.comments(run.issue_key)
         existing, matched = self._read_comment(run, marker, body, comments)
+        new_comment = existing is None
         if not matched:
             self._require_first_write(run, "comment")
             parent_id = None
@@ -578,16 +579,21 @@ class JiraPublisher:
         sizes: dict[str, tuple[int, int]] = {}
         for case in run.primary_results:
             sizes.update(self._preview_sizes(run, case_previews(case)))
-        if sizes:
-            await embed(
-                run.jira_site,
-                self.gateway.binary,
-                run.issue_key,
-                original,
-                report(run, marker),
-                sizes,
-                blocker_root=run.has_blockers and run.jira.blocker_comment_id is None,
-            )
+        if sizes or (new_comment and original.get("author")):
+            try:
+                await embed(
+                    run.jira_site,
+                    self.gateway.binary,
+                    run.issue_key,
+                    original,
+                    report(run, marker),
+                    sizes,
+                    blocker_root=run.has_blockers and run.jira.blocker_comment_id is None,
+                )
+            except PreviewError:
+                # With no attachments, verified Markdown already carries the status icons.
+                if sizes:
+                    raise
         return run
 
     async def _publish_questions(self, run: TestRun) -> TestRun:

@@ -651,11 +651,17 @@ def _parse_settings(
         raise PreflightError(f"Invalid Flow schedules: {source}") from exc
     raw_auto_test = payload.get("auto_test", {})
     if isinstance(raw_auto_test, dict):
-        # Older profiles can contain runner controls that are now automatic.
+        # Accept retired fields only when loading an existing workspace profile.
         auto_test_fields = dict(cast(dict[str, object], raw_auto_test))
-        auto_test_fields.pop("model", None)
-        auto_test_fields.pop("use_capabilities", None)
-        auto_test_fields.pop("allowed_mcp_servers", None)
+        for field in (
+            "model",
+            "use_capabilities",
+            "allowed_mcp_servers",
+            "qa_origins",
+            "qa_environments",
+            "backends",
+        ):
+            auto_test_fields.pop(field, None)
         raw_auto_test = auto_test_fields
     try:
         auto_test = AutoTestSettings.model_validate(raw_auto_test)

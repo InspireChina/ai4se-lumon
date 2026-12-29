@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from enum import StrEnum
 from hashlib import sha256
 
 from lumon.auto_test.diagnostics import redact_diagnostic, report_text
@@ -217,26 +218,51 @@ def _short(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
+class Badge(StrEnum):
+    PASSED = "✅"
+    FAILED = "❌"
+    MANUAL = "🟠"
+
+
+_OUTCOMES = {"passed": Badge.PASSED, "failed": Badge.FAILED}
+
+
+@dataclass(frozen=True)
+class ResultText:
+    """Keep the status separate from the user's title, even when it contains separators."""
+
+    label: str
+    badge: Badge | None = None
+    suffix: str = ""
+
+    def render(self, *, icons: bool) -> str:
+        prefix = f"{self.badge} " if icons and self.badge else ""
+        return f"{prefix}{self.label}{self.suffix}"
+
+
 @dataclass(frozen=True)
 class Section:
     heading: str
-    items: tuple[str, ...]
+    items: tuple[ResultText, ...]
     note: str = ""
 
 
 @dataclass(frozen=True)
 class CaseReport:
-    heading: str
+    heading: ResultText
     meta: str
     fields: tuple[tuple[str, str], ...]
     steps: tuple[str, ...]
-    records: tuple[str, ...]
+    outcome_fields: tuple[tuple[str, str], ...] = ()
+    records: tuple[str, ...] = ()
 
     def text_size(self) -> int:
         return (
-            len(self.heading)
+            len(self.heading.render(icons=False))
             + len(self.meta)
-            + sum(len(label) + len(value) + 4 for label, value in self.fields)
+            + sum(
+                len(label) + len(value) + 4 for label, value in (*self.fields, *self.outcome_fields)
+            )
             + sum(len(step) + 4 for step in self.steps)
             + sum(len(record) + 4 for record in self.records)
         )
@@ -262,25 +288,32 @@ def _case_observation(result: CaseResult) -> tuple[str, str]:
     return "", ""
 
 
-def _build_case_report(case: Case, result: CaseResult, labels: _Labels) -> CaseReport:
+def _case_heading(result: CaseResult, labels: _Labels, platforms: str, title: str) -> ResultText:
     status_text = labels.sections[_STATUSES.index(result.status)]
     if result.simulated:
         status_text = f"{labels.simulated} · {status_text}"
-    targets = tuple(dict.fromkeys(_platform_label(p, t) for p, t in case.targets()))
-    heading = (
-        f"{result.case_id} · {status_text} · {' + '.join(targets)} · {_short(case.title, 180)}"
+    return ResultText(
+        f"{result.case_id} · {status_text}",
+        _OUTCOMES.get(result.status) if result.simulated is False else None,
+        f" · {platforms} · {title}",
     )
+
+
+def _build_case_report(case: Case, result: CaseResult, labels: _Labels) -> CaseReport:
+    targets = tuple(dict.fromkeys(_platform_label(p, t) for p, t in case.targets()))
+    heading = _case_heading(result, labels, " + ".join(targets), _short(case.title, 180))
     meta = f"{labels.criteria}: {', '.join(case.ac_refs)}" if case.ac_refs else ""
 
     fields: list[tuple[str, str]] = []
     if preconditions := _meaningful(case.preconditions):
         fields.append((labels.preconditions, _short(preconditions, 500)))
+    outcome_fields: list[tuple[str, str]] = []
     obs_expected, obs_actual = _case_observation(result)
     expected = obs_expected or _plain(case.expected)
     if expected:
-        fields.append((labels.expected, _short(expected, 600)))
+        outcome_fields.append((labels.expected, _short(expected, 600)))
     if obs_actual:
-        fields.append((labels.actual, _short(obs_actual, 600)))
+        outcome_fields.append((labels.actual, _short(obs_actual, 600)))
 
     multi_target = len(targets) > 1
     steps = tuple(
@@ -308,16 +341,14 @@ def _build_case_report(case: Case, result: CaseResult, labels: _Labels) -> CaseR
         meta=meta,
         fields=tuple(fields),
         steps=steps,
+        outcome_fields=tuple(outcome_fields),
         records=records,
     )
 
 
-def _compact_case_line(case: Case, result: CaseResult, labels: _Labels, limit: int) -> str:
-    status_text = labels.sections[_STATUSES.index(result.status)]
-    if result.simulated:
-        status_text = f"{labels.simulated} · {status_text}"
+def _compact_case_line(case: Case, result: CaseResult, labels: _Labels, limit: int) -> ResultText:
     platforms = " + ".join(_PLATFORMS[p] for p in case.platforms)
-    return f"{result.case_id} · {status_text} · {platforms} · {_short(case.title, limit)}"
+    return _case_heading(result, labels, platforms, _short(case.title, limit))
 
 
 def _manual_case(case: ManualCase, labels: _Labels) -> CaseReport:
@@ -332,7 +363,9 @@ def _manual_case(case: ManualCase, labels: _Labels) -> CaseReport:
             prefix = f"[{_platform_label(platform, target)}] "
         steps.append(f"{prefix}{_plain(step.action)} → {_plain(step.expected)}")
     return CaseReport(
-        heading=f"{case.case_id} · {labels.manual} · {_plain(case.title)}",
+        heading=ResultText(
+            f"{case.case_id} · {labels.manual}", Badge.MANUAL, f" · {_plain(case.title)}"
+        ),
         meta=" · ".join(
             (
                 ", ".join(case.ac_refs),
@@ -371,7 +404,7 @@ def _cases_and_sections(run: TestRun, labels: _Labels) -> tuple[list[CaseReport]
         for item in acceptance.manual_checks
         if isinstance(item, ManualCase)
     ]
-    overflow_lines: list[str] = []
+    overflow_lines: list[ResultText] = []
     compact_limit = min(120, 4000 // max(1, len(pairs)))
     # Reserve space so even an 80-case run lists every case ID within Jira's comment limit.
     budget = max(2000, _CASE_TEXT_BUDGET - len(pairs) * (compact_limit + 40))
@@ -389,17 +422,18 @@ def _cases_and_sections(run: TestRun, labels: _Labels) -> tuple[list[CaseReport]
     if overflow_lines:
         sections.append(Section(labels.more, tuple(overflow_lines)))
     if run.summary and run.summary.mock and any(outcome.simulated for _, outcome in pairs):
-        sections.append(Section(labels.simulated, (_plain(run.summary.mock),)))
+        sections.append(Section(labels.simulated, (ResultText(_plain(run.summary.mock)),)))
     gaps = [_short(gap, 220) for gap in dict.fromkeys(acceptance.gaps) if gap.strip()]
     if gaps:
         if len(gaps) > 5:
             gaps[5:] = [f"+{len(gaps) - 5} · {labels.more}"]
-        sections.append(Section(labels.gaps, tuple(gaps)))
+        sections.append(Section(labels.gaps, tuple(ResultText(gap) for gap in gaps)))
     legacy = [item for item in acceptance.manual_checks if isinstance(item, ManualCheck)]
     if legacy:
         size = min(300, 2300 // len(legacy))
         items = tuple(
-            _short(item.action, size) + " → " + _short(item.expected, size) for item in legacy
+            ResultText(_short(item.action, size) + " → " + _short(item.expected, size))
+            for item in legacy
         )
         sections.append(Section(labels.manual, items, labels.manual_note))
     return detailed, sections
@@ -440,30 +474,40 @@ class Report:
     title: str
     finding: str
     lines: list[tuple[str, str]]
-    counts: str
+    counts: tuple[ResultText, ...]
     cases: list[CaseReport]
     sections: list[Section]
     links: list[tuple[str, str]]
     marker: str
+    manual_label: str
     screenshot_ids: frozenset[str] = frozenset()
     steps_label: str = "Steps"
     backend_evidence_label: str = "Backend evidence"
 
     def markdown(self) -> str:
+        return self._markdown(receipt=False)
+
+    def _markdown(self, *, receipt: bool) -> str:
+        icons = not receipt
         parts = [f"## {self.title}"]
         if self.counts:
-            parts.append(self.counts)
+            parts.append(" · ".join(count.render(icons=icons) for count in self.counts))
         if self.finding:
             parts.append(self.finding)
         parts.extend(f"**{label}**  {text}" for label, text in self.lines)
         for case in self.cases:
-            parts.append(f"### {case.heading}")
+            parts.append(f"### {case.heading.render(icons=icons)}")
             if case.meta:
                 parts.append(case.meta)
             parts.extend(f"**{label}**  {value}" for label, value in case.fields)
+            outcomes = [f"**{label}**  {value}" for label, value in case.outcome_fields]
+            if receipt:
+                parts.extend(outcomes)
             if case.steps:
                 parts.append(f"**{self.steps_label}**")
                 parts.append("\n".join(f"{i}. {step}" for i, step in enumerate(case.steps, 1)))
+            if not receipt:
+                parts.extend(outcomes)
             if case.records:
                 parts.append(f"**{self.backend_evidence_label}**")
                 parts.append("\n".join(f"- {record}" for record in case.records))
@@ -471,14 +515,16 @@ class Report:
             parts.append(f"**{section.heading}**")
             if section.note:
                 parts.append(section.note)
-            parts.append("\n".join(f"- {item}" for item in section.items))
+            parts.append("\n".join(f"- {item.render(icons=icons)}" for item in section.items))
         parts.extend(f"[{caption}]({url})" for caption, url in self.links)
         parts.append(self.marker)
         return "\n\n".join(parts)
 
     @property
     def revision(self) -> str:
-        return "Auto Test revision " + sha256(self.markdown().encode()).hexdigest()[:20]
+        # Preserve the original field order and omit icons so retries still match older receipts.
+        digest = sha256(self._markdown(receipt=True).encode()).hexdigest()
+        return "Auto Test revision " + digest[:20]
 
 
 def questions_match(run: TestRun, body: str) -> bool:
@@ -540,15 +586,18 @@ def report(run: TestRun, marker: str) -> Report:
         unit = "項" if labels is _HANT else "项"
         return f"{name} {count} {unit}"
 
-    counts = [
-        count_label(count, name)
-        for status, name in zip(_STATUSES, labels.counts, strict=True)
-        if (count := sum(item.status == status and not item.simulated for item in results))
-    ]
+    counts: list[ResultText] = []
+    for status, name in zip(_STATUSES, labels.counts, strict=True):
+        group = [item for item in results if item.status == status and not item.simulated]
+        if group:
+            real = all(item.simulated is False for item in group)
+            badge = _OUTCOMES.get(status) if real else None
+            counts.append(ResultText(count_label(len(group), name), badge))
     if simulated := sum(item.simulated is True for item in results):
-        counts.append(count_label(simulated, "Mock"))
+        counts.append(ResultText(count_label(simulated, "Mock")))
     if run.report and run.report.manual_checks and run.jira.publication_version == 2:
-        counts.append(count_label(len(run.report.manual_checks), labels.manual_pending))
+        pending = count_label(len(run.report.manual_checks), labels.manual_pending)
+        counts.append(ResultText(pending, Badge.MANUAL))
         lines.append((labels.manual, labels.manual_reply))
     cases, sections = _cases_and_sections(run, labels)
     links: list[tuple[str, str]] = []
@@ -567,12 +616,13 @@ def report(run: TestRun, marker: str) -> Report:
         title=f"Auto Test · {_verdict(run, labels)}",
         finding=finding,
         lines=lines,
-        counts=" · ".join(counts),
+        counts=tuple(counts),
         cases=cases,
         sections=sections,
         links=links,
         screenshot_ids=frozenset(screenshot_ids),
         marker=marker,
+        manual_label=labels.manual,
         steps_label=labels.steps,
         backend_evidence_label=labels.backend_evidence,
     )
