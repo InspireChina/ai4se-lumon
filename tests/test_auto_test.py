@@ -3681,6 +3681,12 @@ def test_agent_prepares_selected_platform_and_submits_evidence(
         assert "### 测试流程图" not in prompt and "## 补充澄清重测" not in prompt
         assert "### 可用 Flows" not in prompt and "### 可用 Capabilities" not in prompt
         assert "后端与 API 验收" in prompt and "复用已配置平台" in prompt
+        assert "项目技术栈" in prompt and "自主选择或组合测试方式" in prompt
+        assert "优先复用" in prompt and "无需逐项执行" in prompt
+        assert "Jest Component Test" in prompt and "React Native Testing Library" in prompt
+        assert "单元测试" not in prompt and "unit test" not in prompt.lower()
+        assert "不能仅凭组件测试判定通过" in prompt
+        assert "同一业务 ID" in prompt and "轮询结果，不重复提交" in prompt
         assert "现场已可用工具" in prompt and "无需为换工具额外安装框架或重新编译" in prompt
         assert "Computer Use" in prompt
         reference = Path(targets[2]["fetch_url_file"])
