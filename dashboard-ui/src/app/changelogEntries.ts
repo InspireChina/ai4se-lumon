@@ -11,6 +11,9 @@ export const changelog: Series[] = [
   {
     version: "2.9", firstReleased: "2026-12-17",
     highlights: [
+      { en: "Record short videos for multi-step UI interactions and keep red-boxed screenshots for static checks in Auto Test",
+        "zh-CN": "Auto Test 对多步交互、动效和防重场景优先录制精简短片，静态文案与状态核对保留红框截图",
+        "zh-TW": "Auto Test 對多步互動、動效與防重情境優先錄製精簡短片，靜態文案與狀態核對保留紅框截圖" },
       { en: "Mark an Auto Test card as completed and move it to the configured Jira Done status",
         "zh-CN": "在 Auto Test 中手动完成卡片，并同步到 Jira 中配置的完成状态",
         "zh-TW": "在 Auto Test 中手動完成卡片，並同步至 Jira 中設定的完成狀態" },

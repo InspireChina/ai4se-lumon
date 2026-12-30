@@ -50,7 +50,10 @@ ${clarification_block}
 - **后端与 API 验收**：通过已启用 Capabilities 完成真实环境验证。需要鉴权调用 API 时，优先复用已配置平台（如 Admin Portal）登录后的测试环境会话；会话 Token / Cookie 仅留存内存使用，不得落盘或写入证据。共用排程优先小范围验证，跑完整任务前确认影响范围与还原方式。
 - **凭据与数据清理**：`*_b64` 字段为 Base64 编码，登录时自行解码使用。按需在授权测试环境准备与核对数据，记录本轮新建或修改的记录，无论通过、失败或中断都清理还原并复查核心数据。
 - **自主恢复与失败定位**：遇工具、设备、凭据或数据异常时在同一会话内定位恢复（先确认上次操作是否生效，不换用其他提交产物、不跨环境猜测地址）。切换平台或准备应用前用 `progress --case-id` 回报动作；无法恢复时只阻塞受影响用例，继续其余独立项。准备/安装受阻记 `blocked`，实际执行断言不符才记 `failed`。
-- **截图、录屏与自检**：Web 截完整页面（长页按序分屏保留完整可视区），iOS / Android 截设备整屏。在原图副本上用清晰细红色空心矩形框出本步实际结果（框线不遮挡文字与控件）；**保持画面原貌，不做模糊、马赛克、人工遮盖或默认裁切**。按用例与步骤独立取证，严禁复用或换框复用同一文件。挂载前对照原图确认清晰对准（录屏抽查关键帧）；启动页或阻塞现场仅用 `--purpose diagnostic`。
+- **截图、录屏与自检**：按场景选择最直观的证据，按用例独立取证（严禁跨用例复用或换框复用同一文件），只为能证明结果的步骤取证，无需为每个前置步骤都截图：
+  - **静态文案、表单状态与数值核对**：优先截图（Web 截完整页面，长页按序分屏保留完整可视区；iOS / Android 截设备整屏），在原图副本上用清晰细红色空心矩形框出本步实际结果（框线不遮挡文字与控件）；**保持画面原貌，不做模糊、马赛克、人工遮盖或默认裁切**。
+  - **连续交互、状态切换、页面跳转、动画、断网重试或防重点击**：优先为该用例单独录制精简短片（MP4 / WebM，仅包含本用例起讫并避开密码页），直接挂载到该平台的关键断言步骤（`--step`）；必要时可补 1 张关键结果红框图。
+  - **挂载前自检**：截图对照原图确认红框对准且清晰；录屏抽查开头、关键操作与结尾帧；启动页或阻塞现场仅用 `--purpose diagnostic`。
 
 ## 3. 回报与验收（Reporting）
 
@@ -62,11 +65,14 @@ ${clarification_block}
 - **进度**：`lumon auto-test progress --run-id ${run_id} --detail "简短进度" [--case-id TC-001]`
 - **挂载证据**：将媒体或后端证据 JSON 直接放入 `${inbox}`（简单英文文件名），每个文件执行一次：
   ```text
-  # UI 截图 / 录屏（PNG ≤ 16 MiB，MP4 / WebM ≤ 100 MiB）
+  # UI 静态截图（PNG ≤ 16 MiB）
   lumon auto-test attach --run-id ${run_id} --file screen.png --case-id TC-001 --ac AC1 --platform web --target "Admin Portal" --step 1 --attempt 1 --purpose acceptance --mode real
 
+  # UI 动态录屏（MP4 / WebM ≤ 100 MiB，覆盖多步交互时挂载到关键断言 --step）
+  lumon auto-test attach --run-id ${run_id} --file flow.mp4 --case-id TC-002 --ac AC2 --platform web --target "Admin Portal" --step 3 --attempt 1 --purpose acceptance --mode real
+
   # 后端结构化证据 JSON（≤ 1 MiB，先用 schema --backend-evidence 查字段）
-  lumon auto-test attach --run-id ${run_id} --file api-check.json --case-id TC-002 --ac AC2 --platform backend --target "order-service" --step 1 --attempt 1 --purpose acceptance --mode real
+  lumon auto-test attach --run-id ${run_id} --file api-check.json --case-id TC-003 --ac AC3 --platform backend --target "order-service" --step 1 --attempt 1 --purpose acceptance --mode real
   ```
   UI 的 `--target` 须与平台配置名一致；`--step` 从 1 开始；`--attempt` 为整次执行序号（重跑递增，最新一次须独立覆盖全部目标与 AC，旧次仅作诊断）。可重复 `--ac`。
 - **提交报告**：先运行 `lumon auto-test schema`（及 `--backend-evidence`）确认完整结构，再将最终 JSON 通过标准输入提交给 `lumon auto-test submit --run-id ${run_id}`；校验失败则修正重交，成功后停止回报。

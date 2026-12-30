@@ -3016,6 +3016,7 @@ def test_single_agent_cli_and_private_context(
         assert "转阻塞待人工核验" in prompt
         assert "Web 截完整页面" in prompt and "iOS / Android 截设备整屏" in prompt
         assert "细红色空心矩形" in prompt and "保持画面原貌" in prompt
+        assert "录制精简短片" in prompt and "--file flow.mp4" in prompt
         assert 'platform: "backend"' in prompt and "复用已配置平台" in prompt
         assert "lumon/capabilities/drafts.md" in prompt and "hidden-cap" not in prompt
         assert "Private comment" not in prompt and "Private full text" not in prompt
