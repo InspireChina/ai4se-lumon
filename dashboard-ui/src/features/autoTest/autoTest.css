@@ -173,15 +173,36 @@
 .auto-test-runs .auto-test-history thead th { border-top: 0; }
 .auto-test-history tbody tr { position: relative; }
 .auto-test-history tbody tr:last-child :is(th, td) { border-bottom: 0; }
-.auto-test-history tbody button::after { content: ""; position: absolute; inset: 0; }
+.auto-test-history tbody th button::after { content: ""; position: absolute; inset: 0; }
 .auto-test-history tbody button { scroll-margin-block: 100px; }
 .auto-test-history tbody tr:focus-within { background: #fcfbf8; }
 .auto-test-table-duration > span { display: flex; align-items: center; gap: 10px; justify-content: space-between; }
 .auto-test-table-duration { white-space: nowrap; font-variant-numeric: tabular-nums; }
-.auto-test-table-duration svg { color: #96978e; }
+.auto-test-table-duration > span > svg { color: #96978e; }
+.auto-test-row-actions {
+  display: inline-flex;
+  gap: 3px;
+  margin-inline-start: auto;
+}
+.auto-test-row-actions .icon-button {
+  position: relative;
+  z-index: 1;
+  border-color: transparent;
+}
+.auto-test-row-actions .icon-button:disabled { opacity: .4; cursor: not-allowed; }
+.auto-test-complete.icon-button:is(:hover, :focus-visible):not(:disabled) {
+  color: #207149;
+  border-color: transparent;
+  background: #ecf7ef;
+}
+.auto-test-delete.icon-button:is(:hover, :focus-visible):not(:disabled) {
+  color: #a43d36;
+  border-color: transparent;
+  background: #fff0ef;
+}
 @media (hover: hover) and (pointer: fine) {
   .auto-test-history tbody tr:hover { background: #faf9f6; }
-  .auto-test-history tbody tr:hover .auto-test-table-duration svg { color: var(--copper); }
+  .auto-test-history tbody tr:hover .auto-test-table-duration > span > svg { color: var(--copper); }
 }
 .auto-test-history tbody th { padding: 0; }
 .auto-test-history td { color: var(--muted); font-size: 13px; }

@@ -11,6 +11,12 @@ export const changelog: Series[] = [
   {
     version: "2.9", firstReleased: "2026-12-17",
     highlights: [
+      { en: "Mark an Auto Test card as completed and move it to the configured Jira Done status",
+        "zh-CN": "在 Auto Test 中手动完成卡片，并同步到 Jira 中配置的完成状态",
+        "zh-TW": "在 Auto Test 中手動完成卡片，並同步至 Jira 中設定的完成狀態" },
+      { en: "Permanently delete an issue’s local runs, logs and evidence from Auto Test history",
+        "zh-CN": "可在 Auto Test 中永久删除卡片的本地测试记录、日志和证据",
+        "zh-TW": "可在 Auto Test 中永久刪除卡片的本機測試記錄、日誌和證據" },
       { en: "Spot passed, failed and manual cases in Auto Test Jira comments with color-coded icons",
         "zh-CN": "Auto Test 的 Jira 评论用彩色图标标出通过、失败和待手工验收的用例",
         "zh-TW": "Auto Test 的 Jira 留言以彩色圖示標出通過、失敗和待手工驗收的用例" },

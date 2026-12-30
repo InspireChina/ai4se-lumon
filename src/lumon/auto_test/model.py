@@ -240,6 +240,7 @@ class JiraReceipt(Record):
     uncertain_writes: tuple[str, ...] = ()
     block_confirmed: bool = False
     done_confirmed: bool = False
+    manually_completed_at: datetime | None = None
     detail: str = ""
 
     @model_validator(mode="before")
@@ -343,6 +344,7 @@ class TestRun(Record):
         return bool(
             self.inquiry
             and not self.pilot
+            and not self.jira.done_confirmed
             and self.status in {"completed", "blocked"}
             and self.jira.block_confirmed
             and self.jira.qa_claim_status == "confirmed"

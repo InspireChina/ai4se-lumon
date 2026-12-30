@@ -468,6 +468,9 @@ it("opens the running issue and switches between its saved attempts", async () =
     expect(runningCard.querySelector(".auto-test-stages")?.textContent).toContain("Preparing context");
     expect(mount.querySelectorAll(".auto-test-history tbody tr")).toHaveLength(2);
     expect(mount.querySelector(".auto-test-history tbody td")?.textContent).toBe("Running");
+    expect(mount.querySelectorAll(".auto-test-delete:disabled")).toHaveLength(2);
+    expect(mount.querySelector(".auto-test-delete")?.getAttribute("title")).toBe(messages.en.actionBusy);
+    expect(mount.querySelectorAll(".auto-test-complete:disabled")).toHaveLength(2);
     expect(mount.querySelector('.auto-test-runs input:not([type="search"])')).toBeNull();
     expect(mount.querySelector(".auto-test-runs")?.textContent).not.toContain("Run pilot");
     expect(mount.querySelector(".auto-test-open")?.textContent).toContain("2 runs");
@@ -755,6 +758,125 @@ it("keeps the status filter and shows a shared blocker once without hiding other
     expect(filter().value).toBe("blocked");
     expect(search().value).toBe("qa-5");
     expect(document.activeElement).toBe(mount.querySelector(".auto-test-open"));
+  } finally {
+    await act(async () => root.unmount());
+    mount.remove();
+    localStorage.removeItem("lumon.locale");
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("confirms the Jira target and keeps failed cases visible after manual completion", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  localStorage.setItem("lumon.locale", "en");
+  const run: AutoTestRun = {
+    run_id: "latest", issue_key: "QA-1", issue_title: "Save draft", jira_site: "qa.atlassian.net",
+    started_at: "2026-01-01T00:00:00Z", finished_at: "2026-01-01T00:01:15Z", status: "completed",
+    phase: "finished", detail: "", attempt_count: 2, stopping: false, publishable: true,
+    counts: { failed: 1 }, manual_count: 1, artifacts: [], jira: { status: "published", detail: "", comment_id: "100" },
+  };
+  const pilot = { ...run, run_id: "pilot", pilot: true, issue_key: "QA-2" };
+  let latest = run;
+  vi.spyOn(dashboardApi, "autoTestSettings").mockResolvedValue({
+    enabled: false, schedule_expression: "", jira_site: run.jira_site, jira_project: "QA",
+    trigger_jql: "", qa_status: "QA", blocked_status: "Block", done_status: "Accepted",
+  });
+  vi.spyOn(dashboardApi, "autoTestHistory").mockImplementation(async () => ({
+    runs: [latest, pilot], active_run: null, attempts: [], poll: null, starting: false,
+  }));
+  const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValue(true);
+  const complete = vi.spyOn(dashboardApi, "completeAutoTestCard").mockRejectedValueOnce(new Error("No transition"))
+    .mockImplementation(async () => {
+      latest = { ...run, jira: { ...run.jira, done_confirmed: true, manually_completed_at: "2026-01-02T00:00:00Z" } };
+    });
+  const onError = vi.fn();
+  const mount = document.createElement("div");
+  const root = createRoot(mount);
+  try {
+    await act(async () => root.render(<I18nProvider><AutoTestPage workspaceId="ws" onSettings={vi.fn()} onError={onError} /></I18nProvider>));
+    expect(mount.querySelectorAll(".auto-test-complete")).toHaveLength(1);
+    const mark = mount.querySelector<HTMLButtonElement>('[aria-label="Mark QA-1 as completed"]')!;
+    await act(async () => mark.click());
+    expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/QA-1.*Accepted/));
+    expect(complete).not.toHaveBeenCalled();
+    await act(async () => mark.click());
+    expect(onError).toHaveBeenLastCalledWith(expect.any(String));
+    expect(mount.querySelector(".auto-test-history .status-pill")?.textContent).toBe(messages.en.attention);
+    await act(async () => mark.click());
+    expect(complete).toHaveBeenLastCalledWith("ws", "latest", "Accepted");
+    expect(mount.querySelector(".auto-test-complete")).toBeNull();
+    const filter = mount.querySelector<HTMLSelectElement>("#auto-test-filter")!;
+    await act(async () => {
+      filter.value = "completed";
+      filter.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(mount.querySelectorAll(".auto-test-open")).toHaveLength(1);
+    expect(mount.querySelector(".auto-test-history .status-pill")?.textContent).toBe(messages.en.manuallyCompleted);
+    expect(mount.querySelector(".auto-test-result-summary .is-failed")?.textContent).toBe("1 Failed");
+    expect(mount.querySelector(".auto-test-result-summary .is-manual")?.textContent).toBe("1 Manual tests");
+  } finally {
+    await act(async () => root.unmount());
+    localStorage.removeItem("lumon.locale");
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each([1, 2])("deletes only the confirmed issue from the list with %i local runs", async count => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  localStorage.setItem("lumon.locale", "en");
+  const run: AutoTestRun = {
+    run_id: "latest", issue_key: "QA-1", issue_title: "Save draft", jira_site: "qa.atlassian.net",
+    started_at: "2026-01-01T00:00:00Z", finished_at: "2026-01-01T00:01:15Z", status: "stopped",
+    phase: "finished", detail: "", attempt_count: count, stopping: true,
+    publishable: false, counts: {}, artifacts: [], jira: { status: "pending", detail: "", comment_id: null },
+  };
+  const other = { ...run, run_id: "other", jira_site: "other.example.org" };
+  const attempts = [run, { ...run, run_id: "older" }].slice(0, count);
+  let archived = false;
+  let changed = count > 1;
+  vi.spyOn(dashboardApi, "autoTestSettings").mockResolvedValue({
+    enabled: false, schedule_expression: "", jira_site: run.jira_site, jira_project: "QA",
+    trigger_jql: "", qa_status: "QA", blocked_status: "Block",
+  });
+  vi.spyOn(dashboardApi, "autoTestHistory").mockImplementation(async (_, issueRunId) => ({
+    runs: archived ? [other] : [run, other], active_run: null, poll: null, starting: false,
+    attempts: issueRunId === run.run_id ? (changed ? [...attempts, { ...run, run_id: "new" }] : attempts) : [],
+  }));
+  const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValue(true);
+  const reset = vi.spyOn(dashboardApi, "resetAutoTestCard");
+  const remove = vi.spyOn(dashboardApi, "deleteAutoTestCard").mockRejectedValueOnce(new Error("Busy"))
+    .mockImplementation(async () => { archived = true; });
+  const onError = vi.fn();
+  const mount = document.createElement("div");
+  document.body.append(mount);
+  const root = createRoot(mount);
+  const buttons = () => mount.querySelectorAll<HTMLButtonElement>(".auto-test-delete");
+  try {
+    await act(async () => root.render(<I18nProvider><AutoTestPage workspaceId="ws" onSettings={vi.fn()} onError={onError} /></I18nProvider>));
+    expect(buttons()[0].getAttribute("aria-label")).toBe("Delete test history for QA-1");
+    expect(buttons()[1].disabled).toBe(true);
+    expect(buttons()[1].title).toBe(messages.en.actionScope);
+    await act(async () => buttons()[0].click());
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining(`Permanently delete test history for QA-1? All local runs (${count})`));
+    expect(remove).not.toHaveBeenCalled();
+    if (changed) {
+      await act(async () => buttons()[0].click());
+      expect(onError).toHaveBeenLastCalledWith(messages.en.historyChanged);
+      expect(remove).not.toHaveBeenCalled();
+      changed = false;
+    }
+    await act(async () => buttons()[0].click());
+    expect(onError).toHaveBeenLastCalledWith(expect.any(String));
+    expect(buttons()).toHaveLength(2);
+    await act(async () => buttons()[0].click());
+    expect(reset).not.toHaveBeenCalled();
+    expect(remove).toHaveBeenLastCalledWith("ws", "latest", attempts.map(item => item.run_id));
+    expect(buttons()).toHaveLength(1);
+    expect(buttons()[0].disabled).toBe(true);
+    expect(mount.querySelector(".auto-test-reset-done")?.textContent).toContain("Removed QA-1");
+    expect(document.activeElement?.id).toBe("auto-test-runs-title");
   } finally {
     await act(async () => root.unmount());
     mount.remove();

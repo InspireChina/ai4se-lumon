@@ -94,7 +94,8 @@ export function AutoTestReport({ run, workspaceId, copy, date, now, outcomeSlot,
   return <div className="auto-test-report">
     {outcomeSlot ? createPortal(outcomes, outcomeSlot) : outcomes}
     <section className="auto-test-summary" aria-label={copy.summary}>
-      <RunConclusion run={run} copy={copy} cases={cases} focus={focus} gaps={gaps} onSelectCase={openCase} />
+      {!run.jira.manually_completed_at &&
+        <RunConclusion run={run} copy={copy} cases={cases} focus={focus} gaps={gaps} onSelectCase={openCase} />}
       <div className="auto-test-metrics">
         <h2><Workflow size={16} aria-hidden="true" />Workflow</h2>
         <span className="auto-test-total"><Clock3 size={15} aria-hidden="true" />{copy.totalTime}

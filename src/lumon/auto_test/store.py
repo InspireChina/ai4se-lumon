@@ -68,6 +68,16 @@ class RunStore:
                 runs.append(self.load(run_id))
         return tuple(sorted(runs, key=lambda run: run.started_at, reverse=True))
 
+    def is_latest(self, run: TestRun) -> bool:
+        for attempt in self.list():
+            if (
+                attempt.workspace_id == run.workspace_id
+                and attempt.jira_site.casefold() == run.jira_site.casefold()
+                and attempt.issue_key == run.issue_key
+            ):
+                return attempt.run_id == run.run_id
+        return False
+
     def artifact(self, run_id: UUID, filename: str) -> tuple[Artifact, Path]:
         run = self.load(run_id)
         if run.evidence_expired:
@@ -109,7 +119,17 @@ class RunStore:
         except (OSError, ValueError) as exc:
             raise PreflightError("Unable to read the Auto Test poll receipt.") from exc
 
-    def archive_issue(self, selected: TestRun, attempt_ids: tuple[UUID, ...]) -> None:
+    def delete_issue(self, selected: TestRun, attempt_ids: tuple[UUID, ...]) -> None:
+        # Stage the entire confirmed group before unlinking any files. Prior resets stay intact.
+        snapshot = self.archive_issue(selected, attempt_ids)
+        try:
+            shutil.rmtree(snapshot)
+        except OSError as exc:
+            raise PreflightError(
+                "Runs removed from history, but some local files could not be deleted."
+            ) from exc
+
+    def archive_issue(self, selected: TestRun, attempt_ids: tuple[UUID, ...]) -> Path:
         """Archive the confirmed card snapshot while holding the Auto Test worker lock."""
         attempts = [
             run
@@ -119,10 +139,10 @@ class RunStore:
             and run.issue_key == selected.issue_key
         ]
         if any(run.status == "running" for run in attempts):
-            raise PreflightError("Stop the running test before resetting this card.")
+            raise PreflightError("Stop the running test before changing this card.")
         ids = {run.run_id for run in attempts}
         if selected.run_id not in ids or len(attempt_ids) != len(ids) or set(attempt_ids) != ids:
-            raise PreflightError("The card's test history changed. Reload before resetting.")
+            raise PreflightError("The card's test history changed. Reload and try again.")
 
         paths = [self.directory(run.run_id) for run in attempts]
         poll = self.latest_poll()
@@ -144,6 +164,7 @@ class RunStore:
                 rollback.pop_all()
         except OSError as exc:
             raise PreflightError("Could not archive the local Auto Test history.") from exc
+        return archive
 
     def stop(self, run_id: UUID) -> None:
         if self.load(run_id).status != "running":

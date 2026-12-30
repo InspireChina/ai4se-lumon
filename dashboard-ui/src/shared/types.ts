@@ -93,6 +93,7 @@ export interface StageTiming<Stage extends string = string> {
 }
 
 export interface AutoTestRun {
+  pilot?: boolean;
   stage_timings?: StageTiming<"preflight" | "claiming" | "preparing" | "testing">[];
   run_id: string;
   issue_key: string;
@@ -130,6 +131,7 @@ export interface AutoTestRun {
   jira: {
     status: "pending" | "published" | "partial" | "failed"; detail: string; comment_id: string | null;
     publication_version?: 1 | 2; question_comment_id?: string | null;
+    done_confirmed?: boolean; manually_completed_at?: string | null;
   };
 }
 

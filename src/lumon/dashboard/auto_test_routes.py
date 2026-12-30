@@ -24,6 +24,7 @@ from lumon.auto_test.config import (
     AutoTestControls,
     AutoTestPlatformSettings,
     AutoTestSettings,
+    JiraStatusName,
     jira_status_matches,
 )
 from lumon.auto_test.diagnostics import TestRedactor, report_text
@@ -88,7 +89,11 @@ class AutoTestLaunch(Record):
     issue_key: str | None = Field(default=None, pattern=ISSUE_PATTERN)
 
 
-class AutoTestReset(Record):
+class AutoTestCompletion(Record):
+    done_status: JiraStatusName
+
+
+class AutoTestHistorySelection(Record):
     attempt_ids: tuple[UUID, ...] = Field(min_length=1)
 
 
@@ -110,6 +115,7 @@ class WorkflowResponse(WorkflowUpdate):
 
 class RunSummary(Record):
     run_id: UUID
+    pilot: bool
     issue_key: str
     issue_title: str
     jira_site: str
@@ -156,7 +162,6 @@ class RunCaseDetail(Record):
 
 class RunDetailResponse(RunSummary):
     model_name: str
-    pilot: bool
     revisions: tuple[Revision, ...]
     builds: dict[str, str]
     gaps: tuple[str, ...]
@@ -483,7 +488,6 @@ def add_auto_test_routes(
                 ),
             ).model_dump(),
             model_name=run.model_name,
-            pilot=run.pilot,
             revisions=run.revisions,
             builds=run.builds,
             gaps=tuple(map(report_text, report.gaps)) if report else (),
@@ -580,14 +584,33 @@ def add_auto_test_routes(
         service.store(workspace_id).stop(run_id)
         return {"accepted": True}
 
-    @router.post(path + "/runs/{run_id}/reset", status_code=204)
-    async def reset_card(
-        request: Request, workspace_id: UUID, run_id: UUID, payload: AutoTestReset
+    @router.post(path + "/runs/{run_id}/complete", status_code=204)
+    async def complete_card(
+        request: Request, workspace_id: UUID, run_id: UUID, payload: AutoTestCompletion
     ) -> Response:
         check_origin(request)
         if workspace_id in children:
-            raise PreflightError("Wait for the active Auto Test worker before resetting.")
-        service.reset_card(workspace_id, run_id, payload.attempt_ids)
+            raise PreflightError("Wait for the active Auto Test worker before completing.")
+        await service.complete_card(workspace_id, run_id, done_status=payload.done_status)
+        return Response(status_code=204)
+
+    @router.delete(path + "/runs/{run_id}", status_code=204)
+    @router.post(path + "/runs/{run_id}/reset", status_code=204)
+    async def reset_card(
+        request: Request, workspace_id: UUID, run_id: UUID, payload: AutoTestHistorySelection
+    ) -> Response:
+        check_origin(request)
+        if workspace_id in children:
+            raise PreflightError(
+                "Wait for the active Auto Test worker before changing test history."
+            )
+        await asyncio.to_thread(
+            service.reset_card,
+            workspace_id,
+            run_id,
+            payload.attempt_ids,
+            permanent=request.method == "DELETE",
+        )
         return Response(status_code=204)
 
     @router.post(path + "/runs/{run_id}/publish")
@@ -653,6 +676,7 @@ def _summary(
         counts[result.status] = counts.get(result.status, 0) + 1
     return RunSummary(
         run_id=run.run_id,
+        pilot=run.pilot,
         issue_key=run.issue_key,
         issue_title=run.issue_title,
         jira_site=run.jira_site,

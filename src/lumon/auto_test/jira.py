@@ -208,12 +208,19 @@ class TestJira:
             raise JiraError(f"The Jira issue is already {qa_status}.", rejected=True)
         await self._transition_to(key, current, qa_status, before_transition=before_transition)
 
-    async def finish_testing(self, key: str, *, qa_status: str, target: str) -> None:
+    async def finish_testing(
+        self, key: str, *, qa_status: str, target: str, blocked_status: str | None = None
+    ) -> None:
         current = await self.issue_status(key)
         if jira_status_matches(current, target):
             return
         if not jira_status_matches(current, qa_status):
-            raise JiraError(f"The Jira issue is no longer in {qa_status}.", rejected=True)
+            if blocked_status is None:
+                raise JiraError(f"The Jira issue is no longer in {qa_status}.", rejected=True)
+            if not jira_status_matches(current, blocked_status):
+                raise JiraError(
+                    f"The Jira issue must be in {qa_status} or {blocked_status}.", rejected=True
+                )
         await self._transition_to(key, current, target)
 
     async def _transition_to(
@@ -497,18 +504,8 @@ class JiraPublisher:
         )
 
     async def _finish(self, run: TestRun, *, qa_status: str, target: str) -> TestRun:
-        latest = next(
-            (
-                previous
-                for previous in self.store.list()
-                if previous.workspace_id == run.workspace_id
-                and previous.jira_site == run.jira_site
-                and previous.issue_key == run.issue_key
-            ),
-            None,
-        )
         # A retry of an old publication must not change the status of a newer run.
-        if latest is not None and latest.run_id == run.run_id:
+        if self.store.is_latest(run):
             await self.gateway.finish_testing(run.issue_key, qa_status=qa_status, target=target)
             if run.needs_block_transition:
                 return self._save(run, block_confirmed=True)

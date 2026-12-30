@@ -159,7 +159,7 @@ class AutoTestService:
                 previous[run.issue_key] = latest[run.issue_key]
             latest[run.issue_key] = run
         for key, run in latest.items():
-            if key.rsplit("-", 1)[0] != settings.jira_project:
+            if run.jira.done_confirmed or key.rsplit("-", 1)[0] != settings.jira_project:
                 continue
             try:
                 answered = await check_answers(
@@ -384,14 +384,63 @@ class AutoTestService:
                 done_status=settings.done_status,
             )
 
-    def reset_card(self, workspace_id: UUID, run_id: UUID, attempt_ids: tuple[UUID, ...]) -> None:
+    async def complete_card(self, workspace_id: UUID, run_id: UUID, *, done_status: str) -> None:
+        """Record the operator's decision separately from the automated verdict."""
         store = self.store(workspace_id)
         with test_worker_lock(self.registry.layout.root, workspace_id) as locked:
             if not locked:
-                raise PreflightError("Wait for the active Auto Test worker before resetting.")
+                raise PreflightError("Wait for the active Auto Test worker before completing.")
+            settings = self.effective_settings(workspace_id)
+            run = store.load(run_id)
+            _require_run_scope(run, workspace_id, settings)
+            if done_status != settings.done_status:
+                raise PreflightError(
+                    "The Jira completion status changed. Reload before completing."
+                )
+            if run.pilot or run.status == "running" or not store.is_latest(run):
+                raise PreflightError("Only the latest finished non-pilot run can be completed.")
+            if run.jira.done_confirmed:
+                return
+            await self.jira(run.jira_site).finish_testing(
+                run.issue_key,
+                qa_status=settings.qa_status,
+                blocked_status=settings.blocked_status,
+                target=settings.done_status,
+            )
+            receipt = run.jira.model_copy(
+                update={
+                    "done_confirmed": True,
+                    "block_confirmed": False,
+                    "manually_completed_at": datetime.now(UTC),
+                }
+            )
+            try:
+                store.save(run.model_copy(update={"jira": receipt}))
+            except (OSError, PreflightError) as exc:
+                raise PreflightError(
+                    "Jira confirmed completion. Retry to save the local record."
+                ) from exc
+
+    def reset_card(
+        self,
+        workspace_id: UUID,
+        run_id: UUID,
+        attempt_ids: tuple[UUID, ...],
+        *,
+        permanent: bool = False,
+    ) -> None:
+        store = self.store(workspace_id)
+        with test_worker_lock(self.registry.layout.root, workspace_id) as locked:
+            if not locked:
+                raise PreflightError(
+                    "Wait for the active Auto Test worker before changing test history."
+                )
             selected = store.load(run_id)
             _require_run_scope(selected, workspace_id, self.effective_settings(workspace_id))
-            store.archive_issue(selected, attempt_ids)
+            if permanent:
+                store.delete_issue(selected, attempt_ids)
+            else:
+                store.archive_issue(selected, attempt_ids)
 
     def history(self, workspace_id: UUID) -> tuple[TestRun, ...]:
         store = self.store(workspace_id)
@@ -508,7 +557,9 @@ async def _next_issue(
         # A card with an old question gets one new run once it qualifies again.
         latest = {run.issue_key: run for run in reversed(runs) if not run.pilot}
         claimed = frozenset(
-            key for key, run in latest.items() if not run.awaiting_legacy_clarification
+            key
+            for key, run in latest.items()
+            if run.jira.done_confirmed or not run.awaiting_legacy_clarification
         )
     key = await gateway.candidate(settings, claimed, issue_key)
     return await gateway.issue(key) if key is not None else None

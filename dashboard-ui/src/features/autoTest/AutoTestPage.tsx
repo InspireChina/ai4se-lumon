@@ -1,7 +1,7 @@
 import {
   ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronRight, Clock3,
   History, ListFilter, LoaderCircle, Play, RotateCw, Square, CircleAlert,
-  RotateCcw, Search,
+  CircleCheck, RotateCcw, Search, Trash2,
 } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ApiError, dashboardApi } from "../../app/api";
@@ -29,6 +29,7 @@ function issueRowId(run: AutoTestRun): string {
 }
 
 function runLabel(run: AutoTestRun): (typeof runStatuses)[number] {
+  if (run.jira.manually_completed_at) return "completed";
   if (run.pending_questions?.length) return "awaitingReply";
   const { failed, review, blocked, not_run } = run.counts;
   if (run.status === "completed" && (failed || review || blocked || not_run)) return "attention";
@@ -39,10 +40,11 @@ function runLabel(run: AutoTestRun): (typeof runStatuses)[number] {
 function RunStatus({ run, copy }: { run: AutoTestRun; copy: Copy }): React.JSX.Element {
   const label = runLabel(run);
   const style = ["blocked", "attention", "awaitingReply", "pendingManual"].includes(label) ? "warning"
-    : run.status === "completed" ? "ready" : run.status === "running" ? "running" : "neutral";
+    : label === "completed" ? "ready" : label === "running" ? "running" : "neutral";
+  const statusText = run.jira.manually_completed_at ? copy.manuallyCompleted : copy[label];
   return <span className={`status-pill status-${style}`}>
-    <span className={`auto-test-dot is-${style === "warning" ? "blocked" : run.status}`} aria-hidden="true" />
-    {run.status === "running" && run.stopping ? copy.stopping : copy[label]}
+    <span className={`auto-test-dot is-${label}`} aria-hidden="true" />
+    {label === "running" && run.stopping ? copy.stopping : statusText}
   </span>;
 }
 
@@ -53,8 +55,10 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
   const [selection, setSelection] = useState<{ issue: AutoTestRun; run: AutoTestRun }>();
   const returnTo = useRef<{ origin: string; row: string; scrollY: number } | undefined>(undefined);
   const [settings, setSettings] = useState<AutoTestSettings>();
-  const [pending, setPending] = useState(false);
-  const [resetKey, setResetKey] = useState("");
+  const [requestPending, setPending] = useState(false);
+  const [completing, setCompleting] = useState<string>();
+  const pending = requestPending || !!completing;
+  const [removed, setRemoved] = useState<{ key: string; action: "reset" | "delete" }>();
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
   const [now, setNow] = useState(Date.now);
@@ -72,6 +76,7 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
   }, [workspaceId, reportError]);
 
   useEffect(() => {
+    if (completing) return;
     let current = true;
     let refreshing = false;
     async function refresh(): Promise<void> {
@@ -89,7 +94,7 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
     void refresh();
     const timer = window.setInterval(() => void refresh(), 2500);
     return () => { current = false; window.clearInterval(timer); };
-  }, [workspaceId, issueRunId, reportError]);
+  }, [workspaceId, issueRunId, reportError, removed, completing]);
 
   async function perform(request: () => Promise<unknown>): Promise<boolean> {
     setPending(true);
@@ -150,6 +155,7 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
   }, [hasRunning]);
 
   function openIssue(run: AutoTestRun, origin = issueRowId(run)): void {
+    if (pending) return;
     returnTo.current = { origin, row: issueRowId(run), scrollY: window.scrollY };
     setSelection({ issue: run, run });
   }
@@ -158,19 +164,66 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
     void perform(() => dashboardApi.stopAutoTest(workspaceId, run.run_id));
   }
 
-  async function resetCard(run: AutoTestRun): Promise<void> {
-    if (pending || busy || !window.confirm(copy.confirmReset.replace("{key}", run.issue_key))) return;
-    const ids = attempts.length ? attempts.map(item => item.run_id) : [run.run_id];
+  function actionRestriction(run: AutoTestRun): string | undefined {
+    if (pending || busy || run.status === "running") return copy.actionBusy;
+    if (!settings) return copy.loading;
+    if (settings.jira_site !== run.jira_site || settings.jira_project !== run.issue_key.split("-")[0]) {
+      return copy.actionScope;
+    }
+  }
+
+  async function completeCard(run: AutoTestRun): Promise<void> {
+    const target = settings?.done_status;
+    if (!target || actionRestriction(run) || run.pilot || run.jira.done_confirmed) return;
+    const message = copy.confirmComplete.replace("{key}", run.issue_key).replace("{status}", target);
+    if (!window.confirm(message)) return;
+    setCompleting(run.run_id);
+    onError(null);
+    try {
+      await dashboardApi.completeAutoTestCard(workspaceId, run.run_id, target);
+    } catch (error: unknown) {
+      reportError(error);
+    } finally {
+      setCompleting(undefined);
+    }
+  }
+
+  async function removeCardHistory(run: AutoTestRun, action: "reset" | "delete"): Promise<void> {
+    const message = action === "delete" ? copy.confirmDelete.replace("{count}", String(run.attempt_count)) : copy.confirmReset;
+    if (actionRestriction(run) || !window.confirm(message.replace("{key}", run.issue_key))) return;
     setPending(true);
     onError(null);
     try {
-      await dashboardApi.resetAutoTestCard(workspaceId, run.run_id, ids);
-      returnTo.current = { origin: "auto-test-runs-title", row: "auto-test-filter", scrollY: 0 };
-      setStatusFilter("");
-      setQuery("");
-      setResetKey(run.issue_key);
-      setHistory(undefined);
-      setSelection(undefined);
+      let group = attempts.length ? attempts : [run];
+      if (action === "delete" && run.attempt_count > 1) {
+        const snapshot = await dashboardApi.autoTestHistory(workspaceId, run.run_id);
+        group = snapshot.attempts;
+        if (group.length !== run.attempt_count || group[0]?.run_id !== run.run_id) {
+          setHistory(snapshot);
+          onError(copy.historyChanged);
+          return;
+        }
+      }
+      const ids = group.map(item => item.run_id);
+      if (action === "delete") {
+        await dashboardApi.deleteAutoTestCard(workspaceId, run.run_id, ids);
+      } else {
+        await dashboardApi.resetAutoTestCard(workspaceId, run.run_id, ids);
+      }
+      setRemoved({ key: run.issue_key, action });
+      if (action === "reset" || runs.length === 1) {
+        setStatusFilter("");
+        setQuery("");
+      }
+      if (action === "reset") {
+        returnTo.current = { origin: "auto-test-runs-title", row: "auto-test-filter", scrollY: 0 };
+        setSelection(undefined);
+      } else {
+        document.getElementById("auto-test-runs-title")?.focus({ preventScroll: true });
+      }
+      setHistory(current => current && {
+        ...current, attempts: [], runs: current.runs.filter(item => issueRowId(item) !== issueRowId(run)),
+      });
     } catch (error: unknown) {
       reportError(error);
     } finally {
@@ -179,12 +232,12 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
   }
 
   if (selected) {
-    const canReset = settings?.jira_site === selected.jira_site && settings.jira_project === selected.issue_key.split("-")[0]
+    const canReset = !actionRestriction(selected)
       && (attempts.length > 0 || selection?.issue.attempt_count === 1);
     return <div className="auto-test">
       <IssueDetail run={selected} attempts={attempts} workspaceId={workspaceId} copy={copy} date={date} now={now}
         pending={pending} busy={busy} perform={perform} onSettings={onSettings} onBack={() => setSelection(undefined)} onStop={() => stop(selected)}
-        onReset={canReset ? () => void resetCard(selected) : undefined}
+        onReset={canReset ? () => void removeCardHistory(selected, "reset") : undefined}
         onSelect={(run) => setSelection((current) => current && { ...current, run })}
         onRetest={async () => {
           if (await perform(() => dashboardApi.startAutoTest(workspaceId, selected.run_id))) {
@@ -228,8 +281,9 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
           <CircleAlert size={17} aria-hidden="true" />
           <span>{setupHint || copy.checkFailed}</span>
         </div>}
-      {resetKey && !busy && !runs.some(run => run.issue_key === resetKey && run.jira_site === settings?.jira_site) &&
-        <p className="auto-test-reset-done" role="status"><Check size={15} aria-hidden="true" />{copy.resetDone.replace("{key}", resetKey)}</p>}
+      {removed && !busy && !runs.some(run => run.issue_key === removed.key && run.jira_site === settings?.jira_site) &&
+        <p className="auto-test-reset-done" role="status"><Check size={15} aria-hidden="true" />
+          {(removed.action === "delete" ? copy.deleteDone : copy.resetDone).replace("{key}", removed.key)}</p>}
       <RunProgress run={active ?? runs[0]} pending={pending} copy={copy} date={date} now={now}
         onOpen={(run) => openIssue(run, "auto-test-progress-open")} onStop={stop} />
       <section className="panel auto-test-runs" aria-labelledby="auto-test-runs-title">
@@ -256,7 +310,9 @@ export function AutoTestPage({ workspaceId, onSettings, onError }: Props): React
           </div>}
         </div>
         {visibleRuns.length ? (
-          <RunTable runs={visibleRuns} allRuns={runs} copy={copy} date={date} now={now} onOpen={openIssue} />
+          <RunTable runs={visibleRuns} allRuns={runs} copy={copy} date={date} now={now} onOpen={openIssue}
+            actionRestriction={actionRestriction} onDelete={run => void removeCardHistory(run, "delete")}
+            completing={completing} onComplete={run => void completeCard(run)} />
         ) : (
           <div className="auto-test-empty" role="status">
             <IconTile name="auto-test" className="auto-test-empty-icon" />
@@ -313,8 +369,10 @@ function RunResults({ run, copy }: { run: AutoTestRun; copy: Copy }): React.JSX.
   </ul> : <span>—</span>;
 }
 
-function RunTable({ runs, allRuns, copy, date, now, onOpen }: {
+function RunTable({ runs, allRuns, copy, date, now, onOpen, actionRestriction, onDelete, completing, onComplete }: {
   runs: AutoTestRun[]; allRuns: AutoTestRun[]; now: number; copy: Copy; date: Intl.DateTimeFormat; onOpen: (run: AutoTestRun) => void;
+  actionRestriction: (run: AutoTestRun) => string | undefined; onDelete: (run: AutoTestRun) => void;
+  completing?: string; onComplete: (run: AutoTestRun) => void;
 }): React.JSX.Element {
   return (
     <table className="auto-test-history" aria-label={copy.runs}>
@@ -330,6 +388,9 @@ function RunTable({ runs, allRuns, copy, date, now, onOpen }: {
       <tbody>
         {runs.map((run) => {
           const showSite = allRuns.some((other) => other !== run && other.issue_key === run.issue_key);
+          const deleteLabel = copy.deleteHistory.replace("{key}", run.issue_key);
+          const completeLabel = copy.completeCard.replace("{key}", run.issue_key);
+          const restriction = actionRestriction(run);
           return <tr key={issueRowId(run)}>
             <th scope="row">
               <button id={issueRowId(run)} type="button" className="auto-test-open" onClick={() => onOpen(run)}>
@@ -349,7 +410,20 @@ function RunTable({ runs, allRuns, copy, date, now, onOpen }: {
               <time dateTime={run.started_at}>{date.format(new Date(run.started_at))}</time>
             </td>
             <td className="auto-test-table-duration">
-              <span>{runDuration(run, now)}<ChevronRight size={16} aria-hidden="true" /></span>
+              <span>{runDuration(run, now)}
+                <span className="auto-test-row-actions">
+                  {!run.pilot && !run.jira.done_confirmed &&
+                    <button type="button" className="icon-button auto-test-complete" aria-label={completeLabel} title={restriction ?? completeLabel}
+                      disabled={!!restriction} onClick={() => onComplete(run)}>
+                      {completing === run.run_id ? <LoaderCircle size={16} className="spin" aria-hidden="true" /> : <CircleCheck size={16} aria-hidden="true" />}
+                    </button>}
+                  <button type="button" className="icon-button auto-test-delete" aria-label={deleteLabel} title={restriction ?? deleteLabel}
+                    disabled={!!restriction} onClick={() => onDelete(run)}>
+                    <Trash2 size={15} aria-hidden="true" />
+                  </button>
+                </span>
+                <ChevronRight size={16} aria-hidden="true" />
+              </span>
             </td>
           </tr>;
         })}
@@ -391,7 +465,7 @@ function IssueDetail({ run, attempts, workspaceId, copy, date, now, pending, bus
           <a className="auto-test-issue-link auto-test-issue-key" href={issue} target="_blank" rel="noreferrer">
             {run.issue_key}<ArrowUpRight size={13} aria-hidden="true" />
           </a>
-          {(run.status !== "completed" || !!run.pending_questions?.length || !Object.keys(run.counts).length) &&
+          {(run.jira.manually_completed_at || run.status !== "completed" || !!run.pending_questions?.length || !Object.keys(run.counts).length) &&
             <RunStatus run={run} copy={copy} />}
           {showHistory && <button type="button" id="auto-test-attempts-title" ref={historyButton}
             className="auto-test-disclosure" aria-expanded={historyOpen} aria-controls="auto-test-attempts"

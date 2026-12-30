@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import re
+import shutil
 import subprocess
 import tomllib
 from collections.abc import Mapping
@@ -97,6 +98,7 @@ class FakeJira(Jira):
         self.replies: list[dict[str, object]] = []
         self.status = "Ready for Test"
         self.qa_target = "IN QA"
+        self.done_target = "Done"
         self.blocked_target = "Block (migrated)"
         self.qa_requirements: list[str] = []
         self.block_requirements: list[str] = []
@@ -133,7 +135,7 @@ class FakeJira(Jira):
                 return {"data": [{"key": key, "status": {"name": self.status}}]}
             case ("transition", "--id", "QADEMO-7"):
                 transitions: list[dict[str, object]] = [
-                    {"id": "done", "toName": "Done", "requirements": []},
+                    {"id": "done", "toName": self.done_target, "requirements": []},
                     {
                         "id": "block",
                         "toName": self.blocked_target,
@@ -155,7 +157,7 @@ class FakeJira(Jira):
                 return {}
             case ("transition", "--id", "QADEMO-7", "--transition-id", "done"):
                 self.transitions.append("done")
-                self.status = "Done"
+                self.status = self.done_target
                 return {}
             case ("transition", "--id", "QADEMO-7", "--transition-id", "block"):
                 self.transitions.append("block")
@@ -1999,7 +2001,105 @@ def _blocked_attempt(workspace_id: UUID) -> RunReceipt:
     )
 
 
-def test_dashboard_reset_archives_only_confirmed_card_and_permits_fresh_pilot(
+def test_dashboard_completes_blocked_card_once_without_altering_results(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry, uid, *_ = workspace
+    jira = FakeJira()
+    jira.status = jira.blocked_target
+    jira.done_target = "Accepted"
+    service = _service(registry, uid, jira)
+    settings = service.settings_store.load(uid)
+    service.settings_store.save(
+        replace(
+            settings, auto_test=settings.auto_test.model_copy(update={"done_status": "Accepted"})
+        )
+    )
+    store = service.store(uid)
+    failed = CaseResult(case_id="TC-001", status="failed", simulated=False, detail="Mismatch")
+    run = _replied_attempt(uid, jira).model_copy(update={"results": (failed,)})
+    store.save(run)
+    monkeypatch.setattr(auto_test, "AutoTestService", Mock(return_value=service))
+    path = f"/api/workspaces/{uid}/auto-test/runs"
+    complete = f"{path}/{run.run_id}/complete"
+    payload = {"done_status": "Accepted"}
+    dashboard = DashboardService(registry=registry, state_root=registry.layout.root)
+    with TestClient(create_app(dashboard)) as client:
+        denied = client.post(complete, headers={"Origin": "https://example.net"}, json=payload)
+        assert denied.status_code == 403
+        assert client.post(complete, json={"done_status": "Done"}).status_code == 409
+        with worker_lock(registry.layout.root, uid) as locked:
+            assert locked and client.post(complete, json=payload).status_code == 409
+        assert not jira.transitions
+        assert client.post(complete, json=payload).status_code == 204
+        assert client.post(complete, json=payload).status_code == 204
+        summary = client.get(path, params={"group_by_issue": True}).json()["runs"][0]
+        assert summary["jira"]["manually_completed_at"] and summary["jira"]["done_confirmed"]
+        assert summary["counts"] == {"failed": 1} and summary["pending_questions"] == []
+    saved = store.load(run.run_id)
+    assert saved.model_copy(update={"jira": run.jira}) == run
+    assert not saved.waiting_for_reply and not saved.acceptance_passed
+    assert jira.status == "Accepted" and jira.transitions == ["done"]
+    assert not jira.comment_writes and not jira.uploads
+    jira.status = jira.blocked_target
+    assert asyncio.run(service.poll(uid)).status == "idle"
+    assert store.list() == (saved,)
+
+
+def test_completion_rejects_ineligible_runs_and_unrelated_jira_status(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+) -> None:
+    registry, uid, *_ = workspace
+    jira = FakeJira()
+    service = _service(registry, uid, jira)
+    store = service.store(uid)
+    stale = _blocked_attempt(uid)
+    store.save(stale)
+    run = _blocked_attempt(uid)
+    for invalid in (
+        run.model_copy(update={"pilot": True}),
+        run.model_copy(update={"status": "running"}),
+        run.model_copy(update={"workspace_id": uuid4()}),
+        run.model_copy(update={"jira_site": "other.atlassian.net"}),
+    ):
+        store.save(invalid)
+        with pytest.raises(PreflightError):
+            asyncio.run(service.complete_card(uid, run.run_id, done_status="Done"))
+    store.save(run)
+    with pytest.raises(PreflightError, match="latest"):
+        asyncio.run(service.complete_card(uid, stale.run_id, done_status="Done"))
+    with pytest.raises(JiraError, match="must be in"):
+        asyncio.run(service.complete_card(uid, run.run_id, done_status="Done"))
+    assert not jira.transitions and store.load(run.run_id) == run
+
+
+def test_manual_completion_reconciles_unconfirmed_transition_on_retry(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+) -> None:
+    class UnconfirmedDone(FakeJira):
+        async def _call(self, *arguments: str, timeout: float = 30) -> dict[str, object]:
+            response = await super()._call(*arguments, timeout=timeout)
+            if arguments == ("transition", "--id", _KEY, "--transition-id", "done"):
+                raise JiraError("Unconfirmed write")
+            return response
+
+    registry, uid, *_ = workspace
+    jira = UnconfirmedDone()
+    jira.status = jira.qa_target
+    service = _service(registry, uid, jira)
+    store = service.store(uid)
+    run = _blocked_attempt(uid)
+    store.save(run)
+    with pytest.raises(JiraError, match="Unconfirmed"):
+        asyncio.run(service.complete_card(uid, run.run_id, done_status="Done"))
+    assert store.load(run.run_id) == run
+    asyncio.run(service.complete_card(uid, run.run_id, done_status="Done"))
+    assert store.load(run.run_id).jira.manually_completed_at and jira.transitions == ["done"]
+
+
+@pytest.mark.parametrize("permanent", [False, True])
+def test_dashboard_removes_only_confirmed_card_and_permits_fresh_pilot(
+    permanent: bool,
     workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2019,33 +2119,67 @@ def test_dashboard_reset_archives_only_confirmed_card_and_permits_fresh_pilot(
     store.save_poll(PollResult(status="ran", run_id=latest.run_id))
     dashboard = DashboardService(registry=registry, state_root=registry.layout.root)
     path = f"/api/workspaces/{workspace_id}/auto-test/runs"
-    reset = f"{path}/{original.run_id}/reset"
+    archives = store.root.parent / "test-archive" / _KEY
+    previous = archives / "previous"
+    previous.mkdir(parents=True)
+    saved = previous / "log.txt"
+    saved.write_text("preserved")
+    (evidence / "external").symlink_to(saved)
+    method = "DELETE" if permanent else "POST"
+    url = f"{path}/{original.run_id}" + ("" if permanent else "/reset")
     body = {"attempt_ids": [str(original.run_id), str(latest.run_id)]}
     with TestClient(create_app(dashboard)) as client:
-        denied = client.post(reset, headers={"Origin": "https://example.net"}, json=body)
+        denied = client.request(method, url, headers={"Origin": "https://example.net"}, json=body)
         assert denied.status_code == 403
-        stale = client.post(reset, json={"attempt_ids": [str(original.run_id)]})
+        stale = client.request(method, url, json={"attempt_ids": [str(original.run_id)]})
         assert stale.status_code == 409
         with worker_lock(registry.layout.root, workspace_id) as locked:
             assert locked
-            assert client.post(reset, json=body).status_code == 409
+            assert client.request(method, url, json=body).status_code == 409
         assert len(store.list()) == 4
-        assert client.post(reset, json=body).status_code == 204
+        assert client.request(method, url, json=body).status_code == 204
         history = client.get(path, params={"group_by_issue": True}).json()
         assert {item["run_id"] for item in history["runs"]} == {
             str(other.run_id),
             str(foreign.run_id),
         }
         assert history["poll"] is None
-    (archive,) = (store.root.parent / "test-archive" / _KEY).iterdir()
-    assert (archive / str(original.run_id) / "evidence" / "screen.png").read_bytes() == b"fixture"
-    assert (archive / str(latest.run_id) / "run.json").is_file()
-    assert (archive / "poll.json").is_file()
+    assert saved.read_text() == "preserved"
+    snapshots = set(archives.iterdir()) - {previous}
+    if permanent:
+        assert not snapshots
+    else:
+        (archive,) = snapshots
+        assert (
+            archive / str(original.run_id) / "evidence" / "screen.png"
+        ).read_bytes() == b"fixture"
+        assert (archive / str(latest.run_id) / "run.json").is_file()
+        assert (archive / "poll.json").is_file()
     _fixture_agent(monkeypatch, _report())
     outcome = asyncio.run(service.poll(workspace_id, pilot_issue=_KEY))
     assert outcome.run_id and str(outcome.run_id) not in body["attempt_ids"]
     fresh = store.load(outcome.run_id)
     assert fresh.pilot and fresh.issue_key == _KEY and fresh.clarification_run_id is None
+
+
+def test_delete_reports_incomplete_cleanup(
+    workspace: tuple[WorkspaceRegistry, UUID, Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, uid, _, _, _ = workspace
+    jira = FakeJira()
+    service = _service(registry, uid, jira)
+    store = service.store(uid)
+    run = _blocked_attempt(uid)
+    store.save(run)
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "rmtree", Mock(side_effect=OSError("fixture failure")))
+        with pytest.raises(PreflightError, match="some local files could not be deleted"):
+            service.reset_card(uid, run.run_id, (run.run_id,), permanent=True)
+    assert not store.list()
+    (snapshot,) = (store.root.parent / "test-archive" / _KEY).iterdir()
+    assert (snapshot / str(run.run_id) / "run.json").is_file()
+    assert not jira.queries and not jira.transitions and not jira.comment_writes
 
 
 def test_reset_rejects_active_or_out_of_scope_card_and_preserves_unrelated_poll(
