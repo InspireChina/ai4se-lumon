@@ -164,6 +164,42 @@ removes the registry entry and its user-level profile while keeping the
 Workspace files; add `--delete` to permanently delete the Workspace directory
 and its cloned Repositories, and use `--yes` to skip the confirmation prompt.
 
+## Export a local project
+
+Use a registered Workspace ID or the path of an initialized Workspace. Choose
+a separate directory for the team Git repository. Preview the changes first.
+
+```sh
+lumon workspace export ./workspace --output ./team --dry-run --json
+lumon workspace export ./workspace --output ./team --archive ./team.tar.gz
+```
+
+Use either destination or both. The [Dashboard](docs/dashboard.md#export-a-local-project)
+can also preview, write or download the project. Lumon does not run Git commands
+or start an agent during export.
+
+Enabled Flows and Capabilities become `.agents/skills/<id>/SKILL.md`. Add
+`export = false` to a document's TOML frontmatter to keep it on the server.
+The default is `true`. Repeat `--include <id>` to select a subset or
+`--exclude <id>` to omit individual Skills. Exclusions take precedence.
+An explicit selection cannot enable a disabled or private document. Resolve
+duplicate IDs across the two catalogs before exporting both.
+
+The project includes local rules, repository names, branches and MCP identifiers,
+a short README and shared tools from `bin/` and `scripts/`. It omits checkouts,
+runtime data, user profiles, key files, caches and links. Each selected text
+file must be UTF-8. A suspected credential, webhook URL, private key or personal
+home path stops the export before any file is written. Fix the reported file
+or exclude the affected Skill. Review the diff for project-specific secrets
+and instructions that still require server access.
+
+Keep `.workspace-export.json` in Git. It records relative file names and content
+hashes so a later export can update files and remove obsolete ones. Lumon stops
+on a conflicting team file or local edit. Keep team additions in separate files.
+The archive contains only the checked export. Team members can clone or pull the
+repository and open its root in their coding agent without a Lumon server. They
+must provide their own credentials and any tools the Skills require.
+
 ## Dashboard
 
 Start the local Dashboard with:

@@ -170,11 +170,6 @@ export interface AutoTestPreflight {
   qa_variables: Record<string, boolean>;
 }
 
-export interface AutoTestWorkbookSheet {
-  name: string;
-  rows: string[][];
-}
-
 export interface AutoTestHistory {
   runs: AutoTestRun[];
   attempts: AutoTestRun[];

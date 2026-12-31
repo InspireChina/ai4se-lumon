@@ -309,6 +309,9 @@ def _parse_flow(content: str, path: Path | None) -> FlowDefinition:
     enabled = payload.get("enabled", True)
     if not isinstance(enabled, bool):
         raise FlowValidationError("Flow enabled must be boolean.")
+    export = payload.get("export", True)
+    if not isinstance(export, bool):
+        raise FlowValidationError("Flow export must be boolean.")
     if not body:
         raise FlowValidationError("Flow detail must not be empty.")
     if path is None:
@@ -317,6 +320,7 @@ def _parse_flow(content: str, path: Path | None) -> FlowDefinition:
         flow_id=flow_id,
         name=name,
         enabled=enabled,
+        export=export,
         brief=brief,
         path=path,
         content=content,

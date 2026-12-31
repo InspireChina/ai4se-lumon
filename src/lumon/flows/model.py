@@ -26,6 +26,7 @@ class FlowDefinition:
     path: Path
     content: str
     body: str
+    export: bool = True
 
     @property
     def flow_brief(self) -> FlowBrief:

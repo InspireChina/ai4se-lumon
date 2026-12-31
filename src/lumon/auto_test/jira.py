@@ -6,12 +6,11 @@ import asyncio
 import json
 import os
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import cast
 
 from PIL import Image
@@ -19,7 +18,6 @@ from PIL import Image
 from lumon.auto_test.config import AutoTestSettings, jira_status_matches
 from lumon.auto_test.diagnostics import Redact, TestRedactor, redact_diagnostic
 from lumon.auto_test.jira_media import PreviewError, embed
-from lumon.auto_test.jira_reference import MAX_REFERENCE_BYTES, REFERENCE_SUFFIXES, read_reference
 from lumon.auto_test.jira_report import (
     case_previews,
     previews,
@@ -64,9 +62,6 @@ class JiraError(PreflightError):
 class JiraIssue:
     key: str
     title: str
-    evidence: str
-    references: tuple[str, ...] = ()
-    unread_attachments: tuple[str, ...] = ()
     answers: tuple[JiraAnswer, ...] = ()
     clarifications: tuple[JiraInquiry, ...] = ()
 
@@ -110,71 +105,14 @@ class TestJira:
         answers: tuple[JiraAnswer, ...] = (),
         clarifications: tuple[JiraInquiry, ...] = (),
     ) -> JiraIssue:
-        item = await self._get(key, "--full")
+        item = await self._get(key, "--fields", "summary")
         title = sanitize_output(_text(item.get("summary")))[:500]
-        description = _text(item.get("description"))
-        # On retest, only the verified question thread may supply replies.
-        comments = (
-            _text(row.get("body")).strip()
-            for row in await self.comments(key)
-            if not (answers or clarifications) or row.get("parentId") is None
-        )
-        bodies = [body for body in comments if not _generated_comment(body)]
-        evidence = assemble_evidence(title, description, bodies)
-        files = item.get("attachment", item.get("attachments", []))
-        references, unread = await self._read_references(_records(files) if files else [])
         return JiraIssue(
             key,
             title or key,
-            evidence,
-            references=references,
-            unread_attachments=unread,
             answers=answers,
             clarifications=clarifications,
         )
-
-    async def _read_references(
-        self, attachments: list[dict[str, object]]
-    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-        found: list[str] = []
-        unread: list[str] = []
-        attempts = 0
-        for attachment in attachments[:40]:
-            name = sanitize_output(str(attachment.get("filename", "Attachment")))[:200]
-            suffix = Path(name).suffix.lower()
-            identifier, size = str(attachment.get("id", "")), attachment.get("size")
-            if (
-                suffix not in REFERENCE_SUFFIXES
-                or not identifier.isdecimal()
-                or not isinstance(size, int)
-                or not 0 < size <= MAX_REFERENCE_BYTES
-                or attempts >= 4
-            ):
-                unread.append(name)
-                continue
-            attempts += 1
-            try:
-                with TemporaryDirectory(prefix="lumon-jira-reference-") as directory:
-                    path = Path(directory) / f"reference{suffix}"
-                    await self._call(
-                        "attachment",
-                        "download",
-                        "--attachment-id",
-                        identifier,
-                        "--output-path",
-                        str(path),
-                    )
-                    if path.stat().st_size != size:
-                        raise PreflightError("Jira reference size did not match its metadata.")
-                    contents = await asyncio.to_thread(read_reference, path)
-            except (PreflightError, OSError, ValueError):
-                unread.append(name)
-                continue
-            if contents.strip():
-                found.append(f"{name}\n{sanitize_output(contents)}")
-            else:
-                unread.append(name)
-        return tuple(found), tuple(unread)
 
     async def _get(self, key: str, *options: str) -> dict[str, object]:
         data = await self._call("get", key, *options)
@@ -979,46 +917,3 @@ async def question_replies(gateway: TestJira, run: TestRun) -> tuple[ThreadReply
         parents = {identifier}
     replies = [reply for c in comments if (reply := _human_reply(c, parents, since))]
     return tuple(sorted(replies, key=lambda r: (r.created, r.identifier))[-10:])
-
-
-_EVIDENCE_LIMIT = 32_000
-_EVIDENCE_HEADER_LIMIT = 18_000
-_OMITTED_COMMENTS_MARKER = "\n\n[... earlier comments omitted ...]\n\n"
-
-
-def assemble_evidence(
-    title: str,
-    description: str,
-    comments: Sequence[str],
-    *,
-    limit: int = _EVIDENCE_LIMIT,
-    header_limit: int = _EVIDENCE_HEADER_LIMIT,
-) -> str:
-    """Keep title/description and newest comments within the prompt evidence budget."""
-    full = sanitize_output("\n\n".join((title, description, *comments)))
-    if len(full) <= limit:
-        return full
-    header = sanitize_output("\n\n".join((title, description)))[: min(header_limit, limit)]
-    if not comments:
-        return header[:limit]
-    budget = limit - len(header) - len(_OMITTED_COMMENTS_MARKER)
-    if budget <= 0:
-        return header[:limit]
-    kept: list[str] = []
-    used = 0
-    for raw in reversed(comments):
-        cleaned = sanitize_output(raw)
-        if not cleaned:
-            continue
-        sep = 2 if kept else 0
-        if used + sep + len(cleaned) <= budget:
-            kept.append(cleaned)
-            used += sep + len(cleaned)
-            continue
-        if not kept:
-            kept.append(cleaned[-budget:])
-        break
-    if not kept:
-        return header[:limit]
-    kept.reverse()
-    return f"{header}{_OMITTED_COMMENTS_MARKER}" + "\n\n".join(kept)

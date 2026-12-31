@@ -85,6 +85,9 @@ from lumon.dashboard.schemas import (
     SkillUpdateRequest,
     WebhookTestResponse,
     WorkflowScheduleResponse,
+    WorkspaceExportPreview,
+    WorkspaceExportRequest,
+    WorkspaceExportSelection,
     WorkspaceFolderSelectionResponse,
     WorkspaceOverviewResponse,
     WorkspaceResponse,
@@ -118,6 +121,7 @@ from lumon.tools.github_repositories import repository_branches as source_reposi
 from lumon.tools.jira_delivery import JqlPreview
 from lumon.usage import UsagePage, usage_page
 from lumon.visual.environment import EnvironmentSnapshot
+from lumon.workspace.export_files import ExportReport, WorkspaceExport
 from lumon.workspace.settings import validate_jira_settings
 
 # Route functions are consumed by FastAPI's runtime decorators.
@@ -288,6 +292,41 @@ def create_app(service: DashboardService | None = None) -> FastAPI:
     @router.get("/workspaces", response_model=list[WorkspaceResponse])
     def list_workspaces(request: Request) -> list[WorkspaceResponse]:
         return [_workspace_response(item) for item in _service(request).list_workspaces()]
+
+    def export_snapshot(
+        request: Request, workspace_id: UUID, selection: WorkspaceExportSelection
+    ) -> WorkspaceExport:
+        _require_local_origin(request)
+        return _service(request).workspace_export(
+            workspace_id, include=selection.include, exclude=selection.exclude
+        )
+
+    @router.post("/workspaces/{workspace_id}/export/preview")
+    def preview_workspace_export(
+        request: Request, workspace_id: UUID, payload: WorkspaceExportPreview
+    ) -> ExportReport:
+        output = Path(payload.output) if payload.output else None
+        return export_snapshot(request, workspace_id, payload).publish(output=output, dry_run=True)
+
+    @router.post("/workspaces/{workspace_id}/export")
+    def export_workspace(
+        request: Request, workspace_id: UUID, payload: WorkspaceExportRequest
+    ) -> ExportReport:
+        return export_snapshot(request, workspace_id, payload).publish(output=Path(payload.output))
+
+    @router.post("/workspaces/{workspace_id}/export/archive")
+    def download_workspace_export(
+        request: Request, workspace_id: UUID, payload: WorkspaceExportSelection
+    ) -> Response:
+        snapshot = export_snapshot(request, workspace_id, payload)
+        return Response(
+            content=snapshot.archive_bytes(),
+            media_type="application/gzip",
+            headers={
+                "Content-Disposition": 'attachment; filename="workspace.tar.gz"',
+                "Cache-Control": "no-store",
+            },
+        )
 
     @router.get("/workspaces/{workspace_id}/mcp", response_model=McpInventoryResponse)
     async def mcp_inventory(

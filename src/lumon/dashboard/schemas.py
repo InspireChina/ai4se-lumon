@@ -225,6 +225,19 @@ class RegisterWorkspaceRequest(StrictModel):
     path: str = Field(min_length=1)
 
 
+class WorkspaceExportSelection(StrictModel):
+    include: tuple[str, ...] = ()
+    exclude: tuple[str, ...] = ()
+
+
+class WorkspaceExportPreview(WorkspaceExportSelection):
+    output: str | None = Field(default=None, min_length=1)
+
+
+class WorkspaceExportRequest(WorkspaceExportSelection):
+    output: str = Field(min_length=1)
+
+
 class WorkspaceFolderSelectionResponse(StrictModel):
     """Result of opening the local native Workspace folder selector."""
 

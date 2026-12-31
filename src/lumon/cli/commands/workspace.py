@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, NoReturn, cast
@@ -26,6 +26,7 @@ from lumon.errors import (
 from lumon.flows.scheduler import LaunchdFlowScheduler
 from lumon.scan.scheduler import LaunchdScanScheduler
 from lumon.workspace.config import load_workspace_config
+from lumon.workspace.export import build_workspace_export
 from lumon.workspace.layout import WorkspaceLayout
 from lumon.workspace.manifest import load_manifest
 from lumon.workspace.registry import WorkspaceRegistration, WorkspaceRegistry
@@ -42,6 +43,62 @@ workspace_app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
 )
+
+
+@workspace_app.command("export")
+def export_workspace(
+    target: Annotated[str, typer.Argument(help="Workspace UUID or path.")],
+    output: Annotated[Path | None, typer.Option("--output", help="Team directory.")] = None,
+    archive: Annotated[Path | None, typer.Option("--archive", help="Write a .tar.gz file.")] = None,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Check without writing.")] = False,
+    include: Annotated[
+        list[str] | None,
+        typer.Option("--include", help="Only export these eligible IDs. Repeatable."),
+    ] = None,
+    exclude: Annotated[
+        list[str] | None, typer.Option("--exclude", help="Skip these IDs. Repeatable.")
+    ] = None,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Build a portable project with local Skills, instructions and shared tools."""
+
+    try:
+        root, workspace_id = _export_source(target)
+        snapshot = build_workspace_export(
+            root,
+            workspace_id=workspace_id,
+            include=tuple(include or ()),
+            exclude=tuple(exclude or ()),
+        )
+        report = snapshot.publish(output=output, archive=archive, dry_run=dry_run)
+    except LumonError as exc:
+        _fail(exc, json_output)
+    if json_output:
+        typer.echo(json.dumps({"ok": True, **asdict(report)}, ensure_ascii=False, indent=2))
+        return
+    typer.echo("Safety checks passed.")
+    for action, paths in (
+        ("Create", report.create),
+        ("Update", report.update),
+        ("Remove", report.remove),
+        ("Unchanged", report.unchanged),
+    ):
+        for path in paths:
+            typer.echo(f"{action}: {path}")
+    if archive:
+        typer.echo(f"Archive: {archive.name}")
+    typer.echo("Dry run. No files changed." if dry_run else "Workspace exported.")
+
+
+def _export_source(target: str) -> tuple[Path, UUID | None]:
+    if not target.strip():
+        raise InvalidInputError("Workspace target must be a UUID or path.")
+    try:
+        workspace_id = UUID(target)
+    except ValueError:
+        return Path(target), None
+    registration = _resolve_target(WorkspaceRegistry().list(), target)
+    return registration.path, workspace_id
 
 
 @workspace_app.command("prepare-repository")

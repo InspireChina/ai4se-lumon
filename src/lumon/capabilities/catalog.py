@@ -310,6 +310,9 @@ def _parse_capability(
     enabled = payload.get("enabled", True)
     if not isinstance(enabled, bool):
         raise CapabilityValidationError("Capability enabled must be boolean.")
+    export = payload.get("export", True)
+    if not isinstance(export, bool):
+        raise CapabilityValidationError("Capability export must be boolean.")
     if not body:
         raise CapabilityValidationError("Capability detail must not be empty.")
     if path is None:
@@ -318,6 +321,7 @@ def _parse_capability(
         capability_id=capability_id,
         name=name,
         enabled=enabled,
+        export=export,
         brief=brief,
         path=path,
         content=content,

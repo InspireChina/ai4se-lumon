@@ -5,7 +5,6 @@ import re
 from base64 import b64encode
 from collections import defaultdict
 from collections.abc import Mapping
-from dataclasses import asdict
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -169,25 +168,34 @@ def _targets(
             "repository": profile.repository,
             "environment": clean(env.name),
             "kind": env.kind,
-            "description": clean(env.description),
-            "app_url": clean(env.app_url),
-            "startup_command": clean(env.startup_command),
-            "build_command": clean(env.build_command),
-            "app_path": clean(env.app_path),
-            "bundle_id": clean(env.bundle_id),
-            "accounts": _accounts(env, variables, clean),
-            "setup": [
-                {
-                    "action": step.action,
-                    "selector": clean(step.selector),
-                    "field": step.environment_variable,
-                    "value_b64": _encode(variables.get(step.environment_variable))
-                    if not env.accounts
-                    else None,
-                }
-                for step in setup
-            ],
         }
+        optional_text = (
+            ("description", clean(env.description)),
+            ("app_url", clean(env.app_url)),
+            ("startup_command", clean(env.startup_command)),
+            ("build_command", clean(env.build_command)),
+            ("app_path", clean(env.app_path)),
+            ("bundle_id", clean(env.bundle_id)),
+        )
+        for field_name, value in optional_text:
+            if value:
+                target[field_name] = value
+        accounts = _accounts(env, variables, clean)
+        if accounts:
+            target["accounts"] = accounts
+        setup_steps = [
+            {
+                "action": step.action,
+                "selector": clean(step.selector),
+                "field": step.environment_variable,
+                "value_b64": _encode(variables.get(step.environment_variable))
+                if not env.accounts
+                else None,
+            }
+            for step in setup
+        ]
+        if setup_steps:
+            target["setup"] = setup_steps
         if legacy:
             target["build"] = [[clean(arg) for arg in command] for command in legacy.build]
             target["settings"] = {
@@ -219,41 +227,48 @@ def test_prompt(
         if item.flow_id not in _EXCLUDED_AUTO_TEST_FLOWS
     )
     diagram = read_workflow(workspace)
-    workflow_block = (
-        f"### 测试流程图\n\n```plantuml\n{redact(validate_workflow(diagram.source))}\n```"
-        if diagram.saved
-        else ""
+    workflow = (
+        f"```plantuml\n{redact(validate_workflow(diagram.source))}\n```" if diagram.saved else ""
     )
-    flows_block = f"### 可用 Flows\n\n{render_available_flows(flows, redact)}" if flows else ""
-    capabilities_block = (
-        f"### 可用 Capabilities\n\n{render_available_capabilities(capabilities, redact)}"
-        if capabilities
-        else ""
-    )
-    clarification_block = (
-        render_automation_prompt("auto_test_clarification.md").strip()
-        if issue.clarifications
+    flows_text = render_available_flows(flows, redact) if flows else ""
+    capabilities_text = render_available_capabilities(capabilities, redact) if capabilities else ""
+    clarification_payload: dict[str, object] = {}
+    if issue.answers:
+        clarification_payload["answers"] = [a.model_dump() for a in issue.answers]
+    if issue.clarifications:
+        clarification_payload["clarifications"] = [
+            thread.model_dump(include={"questions", "replies"}) for thread in issue.clarifications
+        ]
+    clarifications_text = (
+        render_automation_prompt(
+            "auto_test_clarification.md",
+            clarifications=redact(_json(clarification_payload)),
+        ).strip()
+        if clarification_payload
         else ""
     )
     repositories = render_registered_repositories(sources.registered(), redact)
-    jira = {
-        **asdict(issue),
-        "answers": [a.model_dump() for a in issue.answers],
-        "clarifications": [
-            thread.model_dump(include={"questions", "replies"}) for thread in issue.clarifications
-        ],
-    }
     rendered = render_automation_prompt(
         "auto_test.md",
         run_id=str(run.run_id),
         inbox=str(inbox),
-        jira=redact(_json(jira)),
-        workflow_block=workflow_block,
-        flows_block=flows_block,
-        capabilities_block=capabilities_block,
+        issue_key=redact(issue.key),
+        jira_site=redact(settings.jira_site),
+        issue_title=redact(issue.title),
+        workflow=workflow,
+        flows=flows_text,
+        capabilities=capabilities_text,
         repositories=repositories,
         platforms=_json(_targets(settings, variables, redact, fetch_url_files)),
-        clarification_block=clarification_block,
+        clarifications=clarifications_text,
         questions="不可提问" if run.pilot else "最多 3 个问题",
     )
+    for content, heading in (
+        (workflow, "### 测试流程图"),
+        (flows_text, "### 可用 Flows"),
+        (capabilities_text, "### 可用 Capabilities"),
+        (clarifications_text, "## 补充澄清重测"),
+    ):
+        if not content:
+            rendered = re.sub(rf"(?m)^{re.escape(heading)}\n+(?=#|\Z)", "", rendered)
     return re.sub(r"\n{3,}", "\n\n", rendered)

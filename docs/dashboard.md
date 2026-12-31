@@ -95,6 +95,27 @@ unregisters the Workspace and removes its user-level profile. It keeps the
 Workspace directory unless `--delete` is supplied, and it asks for confirmation
 before changing the registry or default selection.
 
+## Export a local project
+
+Select **Overview → Export workspace**. Leave the folder empty to download
+`workspace.tar.gz`, or enter a folder on the Dashboard host. To omit Skills,
+enter their IDs separated by commas. Select **Preview** after editing the
+fields. Review the file list, especially removals, then select **Export to
+folder** or **Download .tar.gz**. Each action checks the sources again.
+
+The local API accepts JSON in POST requests under
+`/api/workspaces/{workspace_id}/export`. All three routes accept optional
+`include` and `exclude` arrays of Skill IDs.
+
+| Route suffix | Request | Result |
+| --- | --- | --- |
+| `/preview` | Optional `output` directory | Safety check and lists of new, updated, removed and unchanged files |
+| No suffix | Required `output` directory | Apply changes and return the file lists |
+| `/archive` | Selection only | Download a gzip-compressed tar archive |
+
+See [Export a local project](../README.md#export-a-local-project) for the
+selection rules, security checks and Git workflow.
+
 ## Global Agent settings
 
 **Settings → Agent** applies across all Workspaces. It controls the Agent,

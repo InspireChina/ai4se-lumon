@@ -1,6 +1,6 @@
 import {
-  ChevronDown, ChevronRight, CircleAlert, CircleCheck, ClipboardList, Download, Eye,
-  Clock3, FileJson, FileSpreadsheet, Image, LoaderCircle, Maximize2, Video, Workflow, X,
+  ChevronDown, ChevronRight, CircleAlert, CircleCheck, ClipboardList, Eye,
+  Clock3, FileJson, Image, LoaderCircle, Maximize2, Video, Workflow, X,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -86,8 +86,6 @@ export function AutoTestReport({ run, workspaceId, copy, date, now, outcomeSlot,
     run={run} detail={detail} workspaceId={workspaceId} item={item} copy={copy} error={detailError} />;
   const media = (item: AutoTestCaseDetail) => caseMedia(item, copy, fileBase, setPreview);
 
-  const workbook = run.artifacts.find(file => file.kind === "workbook");
-  const workbookUrl = workbook && fileBase + encodeURIComponent(workbook.filename);
   const attention = priorities.map(status => cases.find(item => item.status === status)).find(Boolean);
   const focus = run.status === "running" ? cases.find(item => item.case_id === run.current_case_id) : attention;
   const gaps = !!detail?.gaps.length || detail?.criteria.some(ac => ac.gap);
@@ -107,15 +105,6 @@ export function AutoTestReport({ run, workspaceId, copy, date, now, outcomeSlot,
             {Array.from(targets).join(", ")}</span>}
         </div>
         {diagnostics()}
-        {workbookUrl && <div className="auto-test-media">
-          <button type="button" className="auto-test-file-action" title={copy.workbook} aria-label={copy.workbook}
-            aria-haspopup="dialog" onClick={() => setPreview({ kind: "workbook", url: workbookUrl, label: copy.workbook })}>
-            <FileSpreadsheet size={17} aria-hidden="true" />
-          </button>
-          <a className="button button-secondary" href={workbookUrl} download>
-            <Download size={15} aria-hidden="true" />{copy.downloadExcel}
-          </a>
-        </div>}
       </div>
       <RunStages run={run} copy={copy} now={now} />
     </section>

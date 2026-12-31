@@ -219,6 +219,9 @@ class ScanFinding:
     code_snippet: str
     suggestion: str
     root_cause: str = ""
+    actual_behavior: str = ""
+    acceptance_criteria: tuple[str, ...] = ()
+    key_locations: tuple[str, ...] = ()
     validation: str = "Skipped: lightweight review-only mode"
     issue_id: str = "untracked"
     issue_status: IssueStatus = "open"
@@ -253,6 +256,11 @@ class ScanFinding:
             code_snippet=_text(values.get("code_snippet"), limit=12_000),
             suggestion=_text(values.get("suggestion"), limit=8_000),
             root_cause=_text(values.get("root_cause"), limit=8_000),
+            actual_behavior=_text(values.get("actual_behavior"), limit=4_000),
+            acceptance_criteria=_string_tuple(
+                values.get("acceptance_criteria"), limit=8, item_limit=600
+            ),
+            key_locations=_string_tuple(values.get("key_locations"), limit=8, item_limit=400),
             validation=_text(
                 values.get("validation"),
                 default="Skipped: lightweight review-only mode",
@@ -264,10 +272,10 @@ class ScanFinding:
             jira_draft=_jira_draft(values.get("jira_draft")),
         )
 
-    def as_payload(self) -> dict[str, str | None]:
-        """Return the safe JSON shape consumed by the report renderer."""
+    def as_payload(self) -> dict[str, object]:
+        """Return the safe JSON shape consumed by persistence and report rendering."""
 
-        return {
+        payload: dict[str, object] = {
             "title": self.title,
             "severity": self.severity,
             "repository": self.repository,
@@ -283,6 +291,13 @@ class ScanFinding:
             "issue_status": self.issue_status,
             "pr_url": self.pr_url,
         }
+        if self.actual_behavior:
+            payload["actual_behavior"] = self.actual_behavior
+        if self.acceptance_criteria:
+            payload["acceptance_criteria"] = list(self.acceptance_criteria)
+        if self.key_locations:
+            payload["key_locations"] = list(self.key_locations)
+        return payload
 
 
 def _jira_draft(value: object) -> JiraBugDraft | None:
@@ -506,6 +521,21 @@ def _text(value: object, default: str = "", limit: int = 4_000) -> str:
     if value is None:
         return default
     return sanitize_output(str(value).strip())[:limit]
+
+
+def _string_tuple(value: object, *, limit: int, item_limit: int) -> tuple[str, ...]:
+    if not isinstance(value, (list, tuple)):
+        return ()
+    items: list[str] = []
+    for raw in cast(list[object] | tuple[object, ...], value):
+        if raw is None:
+            continue
+        cleaned = _text(raw, limit=item_limit)
+        if cleaned:
+            items.append(cleaned)
+        if len(items) >= limit:
+            break
+    return tuple(items)
 
 
 def _optional_text(value: object) -> str | None:

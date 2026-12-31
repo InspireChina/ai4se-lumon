@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from lumon.scan.model import ScanRun
+from lumon.scan.model import ScanFinding, ScanRun
 from lumon.tools.browsers import find_chrome_binary
 
 _SECRET_PATTERNS = (
@@ -62,8 +62,7 @@ def write_report(run: ScanRun, output_directory: Path) -> ReportResult:
 def _render_html(run: ScanRun) -> str:
     counts = _severity_counts(run)
     findings_html = "\n".join(
-        _render_finding(finding.as_payload(), index)
-        for index, finding in enumerate(run.findings, start=1)
+        _render_finding(finding, index) for index, finding in enumerate(run.findings, start=1)
     )
     if not findings_html:
         findings_html = (
@@ -136,26 +135,30 @@ def _render_html(run: ScanRun) -> str:
 """
 
 
-def _render_finding(finding: dict[str, str | None], index: int) -> str:
-    pr = finding.get("pr_url")
+def _render_finding(finding: ScanFinding, index: int) -> str:
+    pr = finding.pr_url
     pr_html = f'<div><b>PR:</b> <a href="{_h(pr)}">{_h(pr)}</a></div>' if pr else ""
-    optional = _field("Root cause", finding.get("root_cause")) + _field(
-        "Validation", finding.get("validation")
+    optional = (
+        _field("Actual behavior", finding.actual_behavior)
+        + _list_field("Acceptance criteria", finding.acceptance_criteria)
+        + _field("Root cause", finding.root_cause)
+        + _list_field("Key locations", finding.key_locations)
+        + _field("Validation", finding.validation)
     )
     return f"""
     <section class="finding">
       <div class="finding-head">
         <div>
-          <h3>{index}. [{_h(finding.get("severity"))}] {_h(finding.get("title"))}</h3>
-          <div class="muted">{_h(finding.get("repository"))} · {_h(finding.get("issue_id"))} · {_h(finding.get("issue_status"))}</div>
+          <h3>{index}. [{_h(finding.severity)}] {_h(finding.title)}</h3>
+          <div class="muted">{_h(finding.repository)} · {_h(finding.issue_id)} · {_h(finding.issue_status)}</div>
         </div>
       </div>
       <dl>
-        <dt>Impact</dt><dd>{_h(finding.get("impact"))}</dd>
-        <dt>Trigger</dt><dd>{_h(finding.get("trigger"))}</dd>
-        <dt>File</dt><dd><code>{_h(finding.get("file"))}:{_h(finding.get("line_range"))}</code></dd>
-        <dt>Code</dt><dd><pre>{_h(finding.get("code_snippet"))}</pre></dd>
-        <dt>Suggestion</dt><dd>{_h(finding.get("suggestion"))}</dd>
+        <dt>Impact</dt><dd>{_h(finding.impact)}</dd>
+        <dt>Trigger</dt><dd>{_h(finding.trigger)}</dd>
+        <dt>File</dt><dd><code>{_h(finding.file)}:{_h(finding.line_range)}</code></dd>
+        <dt>Code</dt><dd><pre>{_h(finding.code_snippet)}</pre></dd>
+        <dt>Suggestion</dt><dd>{_h(finding.suggestion)}</dd>
         {optional}
       </dl>
       {pr_html}
@@ -165,6 +168,13 @@ def _render_finding(finding: dict[str, str | None], index: int) -> str:
 
 def _field(label: str, value: str | None) -> str:
     return f"<dt>{_h(label)}</dt><dd>{_h(value)}</dd>" if value else ""
+
+
+def _list_field(label: str, items: tuple[str, ...]) -> str:
+    if not items:
+        return ""
+    body = "<br />".join(_h(item) for item in items)
+    return f"<dt>{_h(label)}</dt><dd>{body}</dd>"
 
 
 def _h(value: object) -> str:

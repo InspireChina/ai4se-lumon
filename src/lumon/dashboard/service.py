@@ -81,6 +81,8 @@ from lumon.tools.storage import transaction
 from lumon.tools.twg_jira import JiraConnectionResult, verify_jira_connection
 from lumon.visual import environment
 from lumon.workspace.config import WorkspaceConfig, load_workspace_config
+from lumon.workspace.export import build_workspace_export
+from lumon.workspace.export_files import WorkspaceExport
 from lumon.workspace.initializer import WorkspaceInitializer
 from lumon.workspace.layout import WorkspaceLayout
 from lumon.workspace.manifest import load_manifest
@@ -419,6 +421,14 @@ class DashboardService:
         """Return registered Workspaces without scanning unregistered directories."""
 
         return tuple(self._health(item) for item in self.registry.list())
+
+    def workspace_export(
+        self, workspace_id: UUID, *, include: tuple[str, ...], exclude: tuple[str, ...]
+    ) -> WorkspaceExport:
+        registration = self._require(workspace_id)
+        return build_workspace_export(
+            registration.path, workspace_id=workspace_id, include=include, exclude=exclude
+        )
 
     def select_workspace_folder(self) -> Path | None:
         """Open the local folder selector for the Dashboard onboarding flow."""

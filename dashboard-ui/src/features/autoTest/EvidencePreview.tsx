@@ -1,8 +1,7 @@
 import { ChevronLeft, ChevronRight, Download, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { dashboardApi } from "../../app/api";
 import { useI18n } from "../../shared/i18n";
-import type { AutoTestRun, AutoTestWorkbookSheet } from "../../shared/types";
+import type { AutoTestRun } from "../../shared/types";
 
 export type EvidenceFile = {
   kind: AutoTestRun["artifacts"][number]["kind"];
@@ -18,11 +17,8 @@ export function EvidencePreview({ file, copy, onClose }: {
 }): React.JSX.Element {
   const { t } = useI18n();
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const [sheets, setSheets] = useState<AutoTestWorkbookSheet[]>();
-  const [sheetIndex, setSheetIndex] = useState(0);
   const [recordText, setRecordText] = useState<string>();
   const [failed, setFailed] = useState(false);
-  const sheet = sheets?.[sheetIndex];
   const images = file.images ?? [file];
   const [index, setIndex] = useState(() => Math.max(0, images.findIndex(image => image.url === file.url)));
   const touch = useRef<number | undefined>(undefined);
@@ -44,17 +40,6 @@ export function EvidencePreview({ file, copy, onClose }: {
       if (opener?.isConnected) opener.focus();
     };
   }, []);
-
-  useEffect(() => {
-    if (file.kind !== "workbook") return;
-    const controller = new AbortController();
-    void dashboardApi.autoTestWorkbookPreview(file.url, controller.signal).then((next) => {
-      if (!controller.signal.aborted) setSheets(next);
-    }).catch(() => {
-      if (!controller.signal.aborted) setFailed(true);
-    });
-    return () => controller.abort();
-  }, [file.kind, file.url]);
 
   useEffect(() => {
     if (file.kind !== "record") return;
@@ -121,25 +106,8 @@ export function EvidencePreview({ file, copy, onClose }: {
       : file.kind === "video" ? (
         <video className="auto-test-preview-media" src={src} aria-label={file.label} controls playsInline
           preload="metadata" onError={() => setFailed(true)} />
-      ) : file.kind === "record" ? (
-        recordText !== undefined
-          ? <pre className="auto-test-record-json" tabIndex={0}>{recordText}</pre>
-          : <p className="auto-test-preview-message" role="status">{copy.previewLoading}</p>
-      ) : sheet ? (
-        <>
-          <div className="auto-test-sheet-switch">
-            {sheets?.map(({ name }, index) => <button key={name} type="button" aria-pressed={index === sheetIndex}
-              onClick={() => setSheetIndex(index)}>{name}</button>)}
-          </div>
-          <div key={sheet.name} className="auto-test-sheet-scroll" role="region" aria-label={sheet.name} tabIndex={0}>
-            <table aria-label={sheet.name}>
-              <thead><tr>{sheet.rows[0]?.map((cell, index) => <th key={index} scope="col">{cell}</th>)}</tr></thead>
-              <tbody>{sheet.rows.slice(1).map((row, index) => (
-                <tr key={index}>{row.map((cell, column) => <td key={column}>{cell}</td>)}</tr>
-              ))}</tbody>
-            </table>
-          </div>
-        </>
+      ) : recordText !== undefined ? (
+        <pre className="auto-test-record-json" tabIndex={0}>{recordText}</pre>
       ) : <p className="auto-test-preview-message" role="status">{copy.previewLoading}</p>}
   </dialog>;
 }

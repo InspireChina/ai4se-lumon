@@ -1,0 +1,52 @@
+.workspace-export.workspace-map-dialog {
+  width: min(550px, calc(100% - 32px));
+}
+.workspace-export form {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: minmax(0, 1fr);
+  font-size: 13px;
+}
+.workspace-export label {
+  display: block;
+  margin-bottom: 6px;
+  font-weight: 600;
+}
+.workspace-export-folder,
+.workspace-export footer,
+.workspace-export-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.workspace-export input {
+  width: 100%;
+  min-width: 0;
+  height: 38px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  color: var(--ink);
+}
+.workspace-export-status { color: var(--success); }
+.workspace-export-status:empty { display: none; }
+.workspace-export-files {
+  max-height: min(30vh, 280px);
+  overflow: auto;
+  list-style: none;
+  padding: 6px 12px;
+  margin: -5px 0 0;
+  border-radius: 9px;
+  background: var(--surface);
+}
+.workspace-export-files li {
+  display: grid;
+  grid-template-columns: 78px minmax(0, 1fr);
+  align-items: baseline;
+  padding: 6px 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.workspace-export-files code { color: var(--ink); overflow-wrap: anywhere; }
+.workspace-export-error, .workspace-export-files .remove { color: #ac3027; overflow-wrap: anywhere; }
+.workspace-export footer { flex-wrap: wrap; justify-content: flex-end; }

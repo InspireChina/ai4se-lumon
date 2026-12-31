@@ -5,6 +5,7 @@ import { DashboardIcon, IconTile } from "../../shared/DashboardIcon";
 import { useI18n } from "../../shared/i18n";
 import type { AgentSettings, AutoTestSettings, View, WorkspaceSettings, WorkspaceOverview as WorkspaceOverviewData } from "../../shared/types";
 import { UsagePanel } from "../usage/UsagePanel";
+import { WorkspaceExportButton } from "./WorkspaceExport";
 import { WorkspaceMap } from "./WorkspaceMap";
 import { VisualEnvironmentPanel } from "./VisualEnvironmentPanel";
 
@@ -53,6 +54,7 @@ export function WorkspaceOverview({
           </p>
         </div>
         <div className="panel-actions">
+          <WorkspaceExportButton key={overview.workspace_id} workspaceId={overview.workspace_id} />
           <button className="button button-secondary" type="button" onClick={onRefresh} disabled={refreshing}>
             <RefreshCw size={16} className={refreshing ? "spin" : ""} />{t("overview.refresh")}
           </button>

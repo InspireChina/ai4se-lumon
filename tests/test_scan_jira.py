@@ -29,12 +29,18 @@ def _run() -> ScanRun:
         severity="Medium",
         repository="app",
         impact="The counter resets during a valid update.",
-        trigger="Edit a saved record.",
+        trigger="1. Open a saved record.\n2. Edit and save the record.",
         file="src/counter.py",
         line_range="10-12",
         code_snippet="value = 0",
         suggestion="Use the saved count.",
-        root_cause="The edit path reinitializes the count.",
+        root_cause="- **Reinitialization**: The edit path resets the counter to zero.",
+        actual_behavior="The saved counter resets to 0 instead of keeping its prior value.",
+        acceptance_criteria=(
+            "AC1: Editing an existing record preserves its saved counter.",
+            "AC2: New records still initialize the counter to 0.",
+        ),
+        key_locations=("app: src/counter.py (10-12)",),
         issue_id="SCAN-APP-COUNTER",
         jira_draft=JiraBugDraft(
             title="[Lumon] 編輯記錄時計數歸零",
@@ -166,6 +172,15 @@ class _Twg:
             fields = _fields()
             if self.outcome == "labels-required":
                 fields["fields"].append({"key": "labels", "required": True, "schema": {}})
+            if self.outcome == "custom-priorities":
+                fields["fields"].append(
+                    {
+                        "key": "priority",
+                        "required": False,
+                        "schema": {},
+                        "allowedValues": [{"name": "P1"}, {"name": "P2"}],
+                    }
+                )
             return _reply({"fields": []} if self.outcome == "no-field" else fields)
         if args[0] == "query":
             assert "project = TEST AND issuetype = Bug" in args[2]
@@ -199,16 +214,27 @@ class _Twg:
         assert self.records[-1].status == "unknown"
         assert args[1:5] == ("--space", "TEST", "--type", "Bug")
         assert "--labels" not in args
+        if self.outcome == "custom-priorities":
+            assert "--priority" not in args
+        else:
+            assert args[args.index("--priority") + 1] == "Medium"
         assert json.loads(args[args.index("--fields-json") + 1]) == {_SPRINT_FIELD: 20}
         assert args[args.index("--description-format") + 1] == "markdown"
         self.description_path = Path(args[args.index("--description-file") + 1])
         description = self.description_path.read_text(encoding="utf-8")
         assert stat.S_IMODE(self.description_path.stat().st_mode) == 0o600
         assert "reviewed123" in description
-        assert description.count("## ") == 3
-        assert "## Problem & Impact" in description and "**Trigger Steps**" in description
-        assert "## Root Cause & Fix" in description and "## Evidence & Verification" in description
-        assert "編輯" not in description and "Edit a saved record." in description
+        assert "## Problem & Impact" in description
+        assert "## Steps to Reproduce" in description
+        assert "**Actual Behavior:** The saved counter resets to 0" in description
+        assert "## Expected Behavior & Acceptance Criteria" in description
+        assert "- **AC1:** Editing an existing record preserves its saved counter." in description
+        assert "## Root Cause" in description
+        assert "**Key Locations:**" in description
+        assert "```python\nvalue = 0\n```" in description
+        assert "## Suggested Fix" in description
+        assert "## Scan Metadata" in description
+        assert "編輯" not in description and "Edit and save the record." in description
         assert "Finding ID" in description and "scan-run" in description
         if self.outcome == "no-response":
             return 1, b""
@@ -259,8 +285,74 @@ def test_auto_scan_creates_bug_in_the_discovered_sprint_and_verifies_readback(
     assert result.status == "created"
     assert result.jira_url == "https://example.atlassian.net/browse/TEST-10"
     assert result.sprint_id == 20
-    assert twg.created["summary"] == "[Lumon] Counter resets"
+    assert twg.created["summary"] == "[Lumon] [app] Counter resets"
     assert twg.description_path and not twg.description_path.exists()
+
+
+def test_auto_scan_skips_unmatched_priority_when_jira_lists_custom_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    twg = _Twg(outcome="custom-priorities")
+    result = twg.publish(monkeypatch, board_id=300)
+    assert result.status == "created"
+    assert twg.created["summary"] == "[Lumon] [app] Counter resets"
+
+
+def test_auto_scan_renders_legacy_finding_without_structured_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    twg = _Twg()
+    monkeypatch.setattr("lumon.scan.jira.run_twg_jira", twg.request)
+    legacy = ScanFinding(
+        title="[app] Legacy bug",
+        severity="High",
+        repository="app",
+        impact="Legacy impact.",
+        trigger="Run the job.",
+        file="src/job.java",
+        line_range="10-20",
+        code_snippet="return null;",
+        suggestion="Return an error.",
+        root_cause="Null masks failure.",
+        issue_id="SCAN-APP-COUNTER",
+    )
+    run = replace(ScanRun.start("scan-run", 7), findings=(legacy,))
+    captured: list[str] = []
+
+    async def capture_request(
+        binary: str,
+        namespace: str,
+        *args: str,
+        site: str,
+        environment: Mapping[str, str] | None = None,
+    ) -> tuple[int, bytes]:
+        if args and args[0] == "create":
+            assert args[args.index("--priority") + 1] == "High"
+            assert args[args.index("--summary") + 1] == "[Lumon] [app] Legacy bug"
+            description = Path(args[args.index("--description-file") + 1]).read_text("utf-8")
+            captured.append(description)
+            twg.created = {
+                "key": "TEST-10",
+                "project": {"key": "TEST"},
+                "issuetype": {"name": "Bug"},
+                "summary": args[args.index("--summary") + 1],
+                "description": {"type": "doc", "content": [{"type": "text", "text": description}]},
+                _SPRINT_FIELD: [{"id": 20, "state": "active"}],
+            }
+            return _reply({"success": True, "issue": {"key": "TEST-10"}})
+        return await twg.request(binary, namespace, *args, site=site, environment=environment)
+
+    monkeypatch.setattr("lumon.scan.jira.run_twg_jira", capture_request)
+    asyncio.run(
+        ScanJiraPublisher(_JIRA, 300).publish(
+            run, {}, record=twg.records.append, check_stop=lambda: None
+        )
+    )
+    assert twg.records[-1].status == "created"
+    assert captured
+    assert "## Expected Behavior & Acceptance Criteria" not in captured[0]
+    assert "- `app`: `src/job.java` (`10-20`)" in captured[0]
+    assert "```java\nreturn null;\n```" in captured[0]
 
 
 def test_auto_scan_reuses_a_bug_created_without_labels(monkeypatch: pytest.MonkeyPatch) -> None:

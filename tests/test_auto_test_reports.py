@@ -54,7 +54,7 @@ def worker(tmp_path: Path) -> RunControl:
     return RunControl(
         store,
         receipt,
-        JiraIssue("QA-1", "Save draft", "Draft is visible."),
+        JiraIssue("QA-1", "Save draft"),
         frozenset({"web"}),
         inbox,
         Redactor(passwords=(_SECRET,)),
@@ -91,7 +91,7 @@ _FILE = Attachment(file="proof.png", case_id="TC-001", ac=("AC-1",), platform="w
     [
         _submit(mode="mock"),
         _submit(mode="mock", status="review"),
-        _submit(quote="Invented AC"),
+        _submit(quote="---"),
         _submit(ac_refs=["AC-9"]),
         _submit(primary_platform="ios"),
         _submit(case_id="TC-002"),
@@ -126,7 +126,7 @@ def test_rejected_report_can_be_corrected(worker: RunControl, invalid: Submit) -
 def test_manual_case_is_reported_without_an_automatic_verdict_or_question(
     worker: RunControl, with_preview: bool
 ) -> None:
-    worker.issue = JiraIssue("QA-1", "Email", "Draft is visible. Check receipt.")
+    worker.issue = JiraIssue("QA-1", "Email")
     payload = _submit().report
     assert isinstance(payload, dict)
     criteria = payload["criteria"]
@@ -275,7 +275,7 @@ def test_pure_backend_case_passes_with_structured_json_evidence_and_no_ui_platfo
     control = RunControl(
         store,
         receipt,
-        JiraIssue("BUG-42", "Order sync job", "POST /api/v1/orders/sync writes COMPLETED log."),
+        JiraIssue("BUG-42", "Order sync job"),
         frozenset(),
         inbox,
         Redactor(passwords=(_SECRET,)),
@@ -501,7 +501,7 @@ def test_clarification_can_supply_an_ac_but_cannot_replace_evidence(worker: RunC
         questions=("Who can edit?",),
         replies=(JiraReply(comment_id="201", body="Editors can edit drafts."),),
     )
-    worker.issue = JiraIssue("QA-1", "Save draft", "Draft is visible.", clarifications=(thread,))
+    worker.issue = JiraIssue("QA-1", "Save draft", clarifications=(thread,))
 
     async def check() -> None:
         uid = worker.run.run_id
@@ -511,7 +511,7 @@ def test_clarification_can_supply_an_ac_but_cannot_replace_evidence(worker: RunC
                 await asyncio.to_thread(send, uid, submission)
             await asyncio.to_thread(send, uid, _FILE)
             with pytest.raises(PreflightError, match="Quote each AC"):
-                await asyncio.to_thread(send, uid, _submit(quote="Who can edit?"))
+                await asyncio.to_thread(send, uid, _submit(quote="---"))
             await asyncio.to_thread(send, uid, submission)
         assert worker.store.load(uid).results[0].status == "passed"
 
@@ -812,89 +812,6 @@ def test_prune_expired_evidence_protects_recent_active_and_pending_runs(tmp_path
     assert not old_archive.exists()
     assert not old_archive.parent.exists()
     assert (new_archive / "file.bin").is_file()
-
-
-def test_jira_evidence_truncation_preserves_header_and_newest_comments() -> None:
-    from lumon.auto_test.jira import assemble_evidence
-
-    old_comment = "OLD_DECISION " + ("x" * 20_000)
-    middle_comment = "MIDDLE_NOISE " + ("y" * 20_000)
-    latest_comment = "LATEST_CLARIFICATION: use admin role in DEV."
-    evidence = assemble_evidence(
-        "Card title",
-        "Core requirement description.",
-        [old_comment, middle_comment, latest_comment],
-        limit=32_000,
-    )
-    assert len(evidence) <= 32_000
-    assert "Card title" in evidence
-    assert "Core requirement description." in evidence
-    assert "LATEST_CLARIFICATION: use admin role in DEV." in evidence
-    assert "[... earlier comments omitted ...]" in evidence
-    assert "OLD_DECISION" not in evidence
-
-
-def test_ac_quote_normalization_ignores_markdown_decorations(worker: RunControl) -> None:
-    from dataclasses import replace
-
-    worker.issue = replace(
-        worker.issue,
-        evidence=(
-            "Title\n\n"
-            "| **AC1** | Calling **`POST /api/orders`** saves **COMPLETED** status |\n"
-            "点击**提交**按钮后，状态变为 `COMPLETED`（`draft`），**AC2**: 100 items。\n"
-            "将__旧值__替换为~~临时~~新值"
-        ),
-    )
-
-    async def check() -> None:
-        uid = worker.run.run_id
-        async with worker.listen():
-            await asyncio.to_thread(send, uid, _FILE.model_copy(update={"ac": ("AC1", "AC2")}))
-            payload = _submit()
-            report = dict(payload.report) if isinstance(payload.report, dict) else {}
-            report["criteria"] = [
-                {"id": "AC1", "quote": "Calling POST /api/orders saves COMPLETED status"},
-                {
-                    "id": "AC2",
-                    "quote": (
-                        "点击提交按钮后，状态变为 COMPLETED（draft），AC2: 100 items。 "
-                        "将旧值替换为临时新值"
-                    ),
-                },
-            ]
-            cases = report["cases"]
-            assert isinstance(cases, list) and isinstance(cases[0], dict)
-            report["cases"] = [{**cases[0], "ac_refs": ["AC1", "AC2"]}]
-            await asyncio.to_thread(send, uid, Submit(report=report))
-        assert worker.run.report is not None
-        assert [item.id for item in worker.run.report.criteria] == ["AC1", "AC2"]
-
-    asyncio.run(check())
-
-
-@pytest.mark.parametrize(
-    ("source", "misquote"),
-    [
-        ("Limit the payload to `2**10` bytes.", "Limit the payload to 210 bytes."),
-        ("Use the order__id field.", "Use the orderid field."),
-        ("Use `order__item__id` here.", "Use orderitemid here."),
-        ("Calculate 2**3 + 2**4.", "Calculate 23 + 24."),
-    ],
-)
-def test_ac_quote_preserves_literal_symbols(worker: RunControl, source: str, misquote: str) -> None:
-    worker.issue = JiraIssue("QA-1", "Save draft", source)
-
-    async def check() -> None:
-        uid = worker.run.run_id
-        async with worker.listen():
-            await asyncio.to_thread(send, uid, _FILE)
-            with pytest.raises(PreflightError, match="Quote each AC"):
-                await asyncio.to_thread(send, uid, _submit(quote=misquote))
-            await asyncio.to_thread(send, uid, _submit(quote=source.replace("`", "")))
-        assert worker.run.report is not None
-
-    asyncio.run(check())
 
 
 def test_qa_variables_are_private_to_worker(

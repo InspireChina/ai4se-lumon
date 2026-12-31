@@ -28,7 +28,24 @@ _SPRINT_FIELD = "com.pyxis.greenhopper.jira:gh-sprint"
 _BUG_FIELDS = "summary,project,issuetype,description"
 _ISSUE_KEY = r"^[A-Z][A-Z0-9_]{1,63}-[1-9][0-9]*$"
 _UNKNOWN = "Jira Bug creation could not be confirmed. Check Jira before retrying."
-_HEADINGS = ("Problem & Impact", "Root Cause & Fix", "Evidence & Verification")
+_HEADINGS = ("Problem & Impact", "Steps to Reproduce", "Root Cause", "Scan Metadata")
+_STANDARD_PRIORITIES = frozenset({"High", "Medium", "Low"})
+_CODE_FENCE_LANGUAGES = {
+    ".java": "java",
+    ".js": "js",
+    ".jsx": "jsx",
+    ".kt": "kotlin",
+    ".m": "objc",
+    ".php": "php",
+    ".py": "python",
+    ".sh": "bash",
+    ".sql": "sql",
+    ".swift": "swift",
+    ".ts": "ts",
+    ".tsx": "tsx",
+    ".yaml": "yaml",
+    ".yml": "yaml",
+}
 
 
 class _Board(BaseModel):
@@ -57,6 +74,7 @@ class _CreateField(BaseModel):
     required: bool = False
     hasDefaultValue: bool | None = None
     operations: list[str] = Field(default_factory=list[str])
+    allowedValues: list[dict[str, object]] | None = None
 
 
 class _CreateFields(BaseModel):
@@ -112,6 +130,7 @@ class _Reply(BaseModel):
 class _Destination:
     sprint_id: int
     sprint_field: str
+    priorities: frozenset[str] | None = None
 
 
 class ScanJiraPublisher:
@@ -193,7 +212,10 @@ class ScanJiraPublisher:
         ]
         if len(sprint_fields) != 1:
             raise PreflightError("Jira does not offer a Sprint field when creating a Bug.")
+        priorities = _discover_priorities(fields)
         supplied = {"summary", "description", "project", "issuetype", sprint_fields[0]}
+        if priorities is None or priorities:
+            supplied.add("priority")
         if any(
             field.required and not field.hasDefaultValue and field.key not in supplied
             for field in fields
@@ -201,7 +223,7 @@ class ScanJiraPublisher:
             raise PreflightError(
                 "Jira requires an additional field to create Bugs in this project."
             )
-        return _Destination(next(iter(active)), sprint_fields[0])
+        return _Destination(next(iter(active)), sprint_fields[0], priorities)
 
     async def _pages[T](self, adapter: TypeAdapter[_AgilePage[T]], *args: str) -> list[T]:
         items: list[T] = []
@@ -329,7 +351,7 @@ class ScanJiraPublisher:
                 path.chmod(0o600)
             except OSError as exc:
                 raise PreflightError("Lumon could not prepare the Jira Bug description.") from exc
-            reply = await self._call(
+            args = [
                 "workitem",
                 "create",
                 "--space",
@@ -342,9 +364,14 @@ class ScanJiraPublisher:
                 str(path),
                 "--description-format",
                 "markdown",
-                "--fields-json",
-                json.dumps({destination.sprint_field: destination.sprint_id}),
+            ]
+            priority = _priority_for(finding.severity, destination.priorities)
+            if priority is not None:
+                args.extend(["--priority", priority])
+            args.extend(
+                ["--fields-json", json.dumps({destination.sprint_field: destination.sprint_id})]
             )
+            reply = await self._call(*args)
         key = _validated(TypeAdapter(_CreatedIssue), reply.data).issue.key
         self._check_project(key)
         return key
@@ -370,7 +397,9 @@ class ScanJiraPublisher:
             bug.summary != _summary(finding)
             or not _has_marker(text, "Finding ID", finding.issue_id)
             or not _has_marker(text, "Run ID", run.run_id)
-            or not 0 <= headings[0] < headings[1] < headings[2]
+            or not all(position >= 0 for position in headings)
+            or headings != sorted(headings)
+            or len(set(headings)) != len(headings)
             or not _has_repository(text, finding.repository)
         ):
             raise PreflightError("The created Jira Bug did not match the expected finding details.")
@@ -462,37 +491,117 @@ def _has_marker(text: str, name: str, value: str) -> bool:
     return re.search(pattern, text) is not None
 
 
+def _discover_priorities(fields: list[_CreateField]) -> frozenset[str] | None:
+    for field in fields:
+        if field.key != "priority":
+            continue
+        if not field.allowedValues:
+            return None
+        names: set[str] = set()
+        for option in field.allowedValues:
+            name = option.get("name") or option.get("value")
+            if isinstance(name, str) and name.strip():
+                names.add(name.strip())
+        return frozenset(names)
+    return None
+
+
+def _priority_for(severity: str, allowed: frozenset[str] | None) -> str | None:
+    if severity not in _STANDARD_PRIORITIES:
+        return None
+    if allowed is None:
+        return severity
+    for name in sorted(allowed):
+        if name.lower() == severity.lower():
+            return name
+    return None
+
+
 def _summary(finding: ScanFinding) -> str:
     clean = " ".join(finding.title.replace("\x00", "").split())
     clean = re.sub(r"^(?:\[Lumon\]\s*)+", "", clean, flags=re.I)
+    repository = " ".join(finding.repository.replace("\x00", "").split())
+    if repository and repository.lower() != "unknown":
+        clean = re.sub(rf"^(?:\[{re.escape(repository)}\]\s*)+", "", clean, flags=re.I)
+        return f"[Lumon] [{repository}] {clean or 'Auto Scan finding'}"[:255]
     return f"[Lumon] {clean or 'Auto Scan finding'}"[:255]
+
+
+def _format_criterion(item: str) -> str:
+    cleaned = item.strip()
+    if cleaned.startswith("- "):
+        cleaned = cleaned[2:].strip()
+    match = re.match(r"^(?:\*\*)?(AC-?\d+)(?:\*\*)?\s*[:：-]\s*(.+)$", cleaned, flags=re.I)
+    if match:
+        return f"- **{match.group(1).upper()}:** {match.group(2).strip()}"
+    return f"- {cleaned}"
+
+
+def _format_location(entry: str) -> str:
+    cleaned = entry.strip()
+    if cleaned.startswith("- "):
+        cleaned = cleaned[2:].strip()
+    if ":" in cleaned and not cleaned.startswith("`"):
+        repo, rest = cleaned.split(":", 1)
+        if repo.strip() and rest.strip():
+            return f"- `{repo.strip()}`: {rest.strip()}"
+    return f"- {cleaned}"
+
+
+def _code_fence_language(file_path: str) -> str:
+    return _CODE_FENCE_LANGUAGES.get(Path(file_path).suffix.lower(), "")
 
 
 def _description(run: ScanRun, finding: ScanFinding, snapshot: PreparedWorktree | None) -> str:
     unknown = "Not established by the scan"
     started = run.started_at.astimezone(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
-    evidence = (
-        f"{finding.repository} / `{finding.file}`:{finding.line_range}"
-        if finding.file
-        else finding.repository
+    steps_body = finding.trigger or unknown
+    if finding.actual_behavior:
+        steps_body = f"{steps_body}\n\n**Actual Behavior:** {finding.actual_behavior}"
+
+    locations = list(finding.key_locations)
+    if not locations and finding.file:
+        line_part = f" (`{finding.line_range}`)" if finding.line_range else ""
+        locations = [f"`{finding.repository}`: `{finding.file}`{line_part}"]
+    locations_block = (
+        "**Key Locations:**\n" + "\n".join(_format_location(item) for item in locations)
+        if locations
+        else ""
     )
-    revision = f"`{snapshot.revision}` on branch `{snapshot.branch}`" if snapshot else unknown
+
     snippet = finding.code_snippet.replace("\x00", "").strip()
     ticks = "`" * max(3, 1 + max((len(match) for match in re.findall(r"`+", snippet)), default=0))
+    language = _code_fence_language(finding.file)
+    snippet_block = f"{ticks}{language}\n{snippet}\n{ticks}" if snippet else ""
+
+    repository_line = (
+        f"`{finding.repository}` (`{snapshot.branch}` @ `{snapshot.revision}`)"
+        if snapshot
+        else f"`{finding.repository}`"
+    )
+    criteria_block = (
+        "## Expected Behavior & Acceptance Criteria\n\n"
+        + "\n".join(_format_criterion(item) for item in finding.acceptance_criteria)
+        if finding.acceptance_criteria
+        else ""
+    )
+    fix_block = f"## Suggested Fix\n\n{finding.suggestion}" if finding.suggestion else ""
+
     fragments = [
         f"## {_HEADINGS[0]}\n\n{finding.impact or unknown}",
-        f"**Trigger Steps**\n\n{finding.trigger or unknown}",
-        f"## {_HEADINGS[1]}\n\n{finding.root_cause or unknown}",
-        f"{ticks}\n{snippet}\n{ticks}" if snippet else "",
-        f"**Suggested Fix:** {finding.suggestion or unknown}",
-        f"## {_HEADINGS[2]}\n\n- **Location:** {evidence}\n- **Reviewed Commit:** {revision}\n"
-        "- **Verification:** Static review only. No tests or runtime reproduction. "
-        "Production impact has not been verified.",
-        "---",
-        f"**Scan:** {started}, lookback of {run.lookback_days} days",
-        f"**Severity:** {finding.severity}",
-        f"**Finding ID:** `{finding.issue_id}`",
-        f"**Run ID:** `{run.run_id}`",
+        f"## {_HEADINGS[1]}\n\n{steps_body}",
+        criteria_block,
+        f"## {_HEADINGS[2]}\n\n{finding.root_cause or unknown}",
+        locations_block,
+        snippet_block,
+        fix_block,
+        f"## {_HEADINGS[3]}\n\n"
+        f"- **Repository:** {repository_line}\n"
+        f"- **Severity:** {finding.severity}\n"
+        "- **Verification:** Static review only (no runtime reproduction or tests executed)\n"
+        f"- **Scan:** {started} (lookback {run.lookback_days} days)\n"
+        f"- **Finding ID:** `{finding.issue_id}`\n"
+        f"- **Run ID:** `{run.run_id}`",
     ]
     return sanitize_output("\n\n".join(fragment for fragment in fragments if fragment)).replace(
         "\x00", ""

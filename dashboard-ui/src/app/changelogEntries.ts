@@ -11,6 +11,15 @@ export const changelog: Series[] = [
   {
     version: "2.9", firstReleased: "2026-12-17",
     highlights: [
+      { en: "Raise Auto Scan’s bug quality bar by filtering out narrow-window speculative races, structuring Jira Bugs with numbered repro steps, acceptance criteria and key locations, and syncing severity to Jira priority",
+        "zh-CN": "提升 Auto Scan 缺陷筛选与 Jira Bug 卡片质量，过滤毫秒级臆测竞态，结构化呈现编号重现步骤、验收标准与核心代码位置，并同步严重级别到 Jira Priority",
+        "zh-TW": "提升 Auto Scan 缺陷篩選與 Jira Bug 卡片品質，過濾毫秒級臆測競態，結構化呈現編號重現步驟、驗收標準與核心程式位置，並同步嚴重級別至 Jira Priority" },
+      { en: "Export project rules, Skills and shared tools to a local folder or download them as a .tar.gz archive",
+        "zh-CN": "将工作区的项目规则、Skills 和共享工具导出到本地文件夹，或下载为 .tar.gz 压缩包",
+        "zh-TW": "將工作區的專案規則、Skills 和共用工具匯出至本機資料夾，或下載為 .tar.gz 壓縮檔" },
+      { en: "Let the Auto Test Agent read Jira issue details, comments and attachments on demand via TWG CLI, and remove the legacy Excel preview",
+        "zh-CN": "Auto Test 改为由 Agent 通过只读 TWG CLI 按需读取 Jira 卡片详情、评论与必要附件，并移除旧版 Excel 预览",
+        "zh-TW": "Auto Test 改為由 Agent 透過唯讀 TWG CLI 按需讀取 Jira 卡片詳情、評論與必要附件，並移除舊版 Excel 預覽" },
       { en: "Record short videos for multi-step UI interactions and keep red-boxed screenshots for static checks in Auto Test",
         "zh-CN": "Auto Test 对多步交互、动效和防重场景优先录制精简短片，静态文案与状态核对保留红框截图",
         "zh-TW": "Auto Test 對多步互動、動效與防重情境優先錄製精簡短片，靜態文案與狀態核對保留紅框截圖" },

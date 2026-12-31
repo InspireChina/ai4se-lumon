@@ -223,9 +223,6 @@ class AutoTestService:
         issue = replace(
             issue,
             title=redact(issue.title),
-            evidence=redact(issue.evidence),
-            references=tuple(map(redact, issue.references)),
-            unread_attachments=tuple(map(redact, issue.unread_attachments)),
             answers=tuple(
                 answer.model_copy(
                     update={"question": redact(answer.question), "quote": redact(answer.quote)}

@@ -23,6 +23,11 @@ def test_scan_requires_evidence_for_non_ignored_history_and_matches_ignored_cand
     assert "绝不隐式标为 `resolved`" in prompt
     assert "Agent 判定哪些候选为真正的新 Bug" in prompt
     assert "不另报新 Bug" in prompt
+    assert "宁缺勿滥" in prompt
+    assert "TOCTOU" in prompt
+    assert "actual_behavior" in prompt
+    assert "acceptance_criteria" in prompt
+    assert "key_locations" in prompt
 
 
 def test_delivery_document_preserves_literal_platform_text_and_lifecycle() -> None:

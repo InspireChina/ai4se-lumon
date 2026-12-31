@@ -53,7 +53,6 @@ from lumon.auto_test.platforms import platform_profiles
 from lumon.auto_test.scheduler import AutoTestScheduler
 from lumon.auto_test.service import AutoTestService
 from lumon.auto_test.sources import Sources
-from lumon.auto_test.workbook import WorkbookSheet, read_workbook_preview
 from lumon.auto_test.workflow import (
     MAX_SOURCE_LENGTH,
     WorkflowDiagram,
@@ -643,16 +642,6 @@ def add_auto_test_routes(
             else "attachment",
             headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
         )
-
-    @router.get(evidence + "/preview")
-    def preview(
-        workspace_id: UUID, run_id: UUID, filename: str, response: Response
-    ) -> tuple[WorkbookSheet, ...]:
-        file, location = service.store(workspace_id).artifact(run_id, filename)
-        if file.kind != "workbook":
-            raise PreflightError("The evidence file is not an Auto Test workbook.")
-        response.headers["Cache-Control"] = "no-store"
-        return read_workbook_preview(location)
 
 
 def _issue_history(

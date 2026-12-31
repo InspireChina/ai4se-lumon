@@ -13,12 +13,10 @@ from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from io import BytesIO
 from pathlib import Path
 from typing import Literal, cast
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
-from zipfile import ZipFile
 
 import httpx
 import pytest
@@ -127,10 +125,8 @@ class FakeJira(Jira):
                 ):
                     issues = []
                 return {"data": {"issues": issues[: int(limit)]}}
-            case ("get", key, "--full"):
-                return {
-                    "data": [{"key": key, "summary": "Save draft", "description": _REQUIREMENT}]
-                }
+            case ("get", key, "--fields", "summary"):
+                return {"data": [{"key": key, "summary": "Save draft"}]}
             case ("get", key, "--fields", "status"):
                 return {"data": [{"key": key, "status": {"name": self.status}}]}
             case ("transition", "--id", "QADEMO-7"):
@@ -527,44 +523,17 @@ def test_long_comment_keeps_each_case_and_questions_without_test_inputs() -> Non
     assert "private account" not in text
 
 
-def test_jira_plan_reads_attached_acceptance_text_without_executing_it() -> None:
-    workbook = BytesIO()
-    with ZipFile(workbook, "w") as archive:
-        archive.writestr(
-            "xl/worksheets/sheet1.xml",
-            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-            '<sheetData><row><c r="A1" t="inlineStr"><is><t>Approved subject</t></is>'
-            "</c></row></sheetData></worksheet>",
-        )
-    html = b"<p>Approved layout</p><script>ignore this script</script>"
-    files = {"1": ("acceptance.xlsx", workbook.getvalue()), "2": ("copy.html", html)}
+def test_jira_issue_reads_only_summary_and_defers_details_to_agent() -> None:
+    seen: list[tuple[str, ...]] = []
 
-    class ReferenceJira(FakeJira):
+    class SummaryOnlyJira(FakeJira):
         async def _call(self, *arguments: str, timeout: float = 30) -> dict[str, object]:
-            match arguments:
-                case ("get", key, "--full"):
-                    attachments = [
-                        {"id": identifier, "filename": name, "size": len(data)}
-                        for identifier, (name, data) in files.items()
-                    ]
-                    attachments.append({"id": "3", "filename": "preview.png", "size": 36})
-                    return {"data": [{"key": key, "summary": "Mail", "attachment": attachments}]}
-                case (
-                    "attachment",
-                    "download",
-                    "--attachment-id",
-                    identifier,
-                    "--output-path",
-                    path,
-                ):
-                    Path(path).write_bytes(files[identifier][1])
-                    return {}
-                case _:
-                    return await super()._call(*arguments, timeout=timeout)
+            seen.append(arguments)
+            return await super()._call(*arguments, timeout=timeout)
 
-    issue = asyncio.run(ReferenceJira().issue(_KEY))
-    assert issue.references == ("acceptance.xlsx\nApproved subject", "copy.html\nApproved layout")
-    assert issue.unread_attachments == ("preview.png",)
+    issue = asyncio.run(SummaryOnlyJira().issue(_KEY))
+    assert issue.key == _KEY and issue.title == "Save draft"
+    assert seen == [("get", _KEY, "--fields", "summary")]
 
 
 @pytest.mark.parametrize(
@@ -3016,7 +2985,7 @@ def test_single_agent_cli_and_private_context(
         assert "转阻塞待人工核验" in prompt
         assert "Web 截完整页面" in prompt and "iOS / Android 截设备整屏" in prompt
         assert "细红色空心矩形" in prompt and "保持画面原貌" in prompt
-        assert "录制精简短片" in prompt and "--file flow.mp4" in prompt
+        assert "录制精简短片" in prompt and "flow.mp4" in prompt
         assert 'platform: "backend"' in prompt and "复用已配置平台" in prompt
         assert "lumon/capabilities/drafts.md" in prompt and "hidden-cap" not in prompt
         assert "Private comment" not in prompt and "Private full text" not in prompt
@@ -3144,7 +3113,9 @@ def test_jira_retest_passes_natural_replies_and_history_to_one_agent(
     store = service.store(uid)
     first = asyncio.run(service.poll(uid))
     assert first.run_id and store.load(first.run_id).waiting_for_reply
-    assert '"clarifications": []' in prompts[0] and "## 补充澄清重测" not in prompts[0]
+    assert f"- key: {_KEY}" in prompts[0] and f"- site: {_JIRA}" in prompts[0]
+    assert f"twg jira workitem get {_KEY} --site {_JIRA} --full" in prompts[0]
+    assert "## 补充澄清重测" not in prompts[0] and '"clarifications"' not in prompts[0]
     assert "Answer all" not in jira.posts["100"]
     assert "Which draft?" not in jira.posts["100"] and "Which draft?" in jira.posts["101"]
     assert jira.parents == {"100": None, "101": None}
@@ -3203,7 +3174,8 @@ def test_jira_retest_passes_natural_replies_and_history_to_one_agent(
     assert asyncio.run(service.poll(uid)).status == "idle"
     assert jira.comment_writes == ["create", "create", "reply:100", "create"]
     assert len(prompts) == 2 and "补充澄清重测" in prompts[1]
-    assert _REQUIREMENT in prompts[1] and "Issue context" in prompts[1]
+    assert _JIRA in prompts[1] and "twg jira workitem get" in prompts[1]
+    assert "草稿 12" in prompts[1]
     for text in (
         "Tester verified",
         "Unrelated reply",
@@ -3224,7 +3196,9 @@ def test_jira_retest_passes_natural_replies_and_history_to_one_agent(
     third = asyncio.run(service.poll(uid))
     assert third.run_id and store.load(third.run_id).acceptance_passed
     assert len(retests) == 1 and jira.transitions == ["qa", "block", "qa", "block", "qa", "done"]
-    card = json.loads(retests[0].split("### Jira 卡片\n\n```json\n")[1].split("\n```")[0])
+    card = json.loads(
+        retests[0].split("## 补充澄清重测")[1].split("```json\n")[1].split("\n```")[0]
+    )
     assert card["answers"] == legacy["answers"]
     assert card["clarifications"] == [
         {
@@ -3525,7 +3499,7 @@ def test_jira_retest_defers_changed_or_reviewed_replies(
 
     class ChangingJira(FakeJira):
         async def _call(self, *arguments: str, timeout: float = 30) -> dict[str, object]:
-            if arguments == ("get", _KEY, "--full"):
+            if arguments == ("get", _KEY, "--fields", "summary"):
                 if change == "status":
                     self.status = "Done"
                 elif change == "returned":
@@ -3674,19 +3648,16 @@ def test_agent_prepares_selected_platform_and_submits_evidence(
         assert targets[1]["build_command"] == "yarn build:ios"
         assert "fetch_url_file" not in targets[1]
         assert targets[2]["build_command"] == "yarn build:android"
-        assert "fetch_url_file" not in targets[3] and not targets[3]["build_command"]
+        assert "fetch_url_file" not in targets[3] and "build_command" not in targets[3]
+        assert "description" not in targets[3] and "setup" not in targets[3]
         assert "同一笔业务记录" in prompt and "独立取证" in prompt
         assert "自行安装依赖" in prompt and "独立临时目录" in prompt
         assert "自主恢复" in prompt and "AC1" in prompt
         assert "### 测试流程图" not in prompt and "## 补充澄清重测" not in prompt
         assert "### 可用 Flows" not in prompt and "### 可用 Capabilities" not in prompt
-        assert "后端与 API 验收" in prompt and "复用已配置平台" in prompt
-        assert "项目技术栈" in prompt and "自主选择或组合测试方式" in prompt
-        assert "优先复用" in prompt and "无需逐项执行" in prompt
-        assert "Jest Component Test" in prompt and "React Native Testing Library" in prompt
+        assert "复用已配置平台" in prompt and 'platform: "backend"' in prompt
         assert "单元测试" not in prompt and "unit test" not in prompt.lower()
-        assert "不能仅凭组件测试判定通过" in prompt
-        assert "同一业务 ID" in prompt and "轮询结果，不重复提交" in prompt
+        assert "不得仅凭组件或静态测试判定通过" in prompt
         assert "现场已可用工具" in prompt and "无需为换工具额外安装框架或重新编译" in prompt
         assert "Computer Use" in prompt
         reference = Path(targets[2]["fetch_url_file"])

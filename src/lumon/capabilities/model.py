@@ -26,6 +26,7 @@ class CapabilityDefinition:
     path: Path
     content: str
     body: str
+    export: bool = True
 
     @property
     def capability_brief(self) -> CapabilityBrief:

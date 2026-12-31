@@ -9,7 +9,6 @@ import type {
   AutoTestPreflight,
   AutoTestRunDetail,
   AutoTestSettings,
-  AutoTestWorkbookSheet,
   AutoTestWorkflow,
   BootstrapState,
   CapabilityDocument,
@@ -135,9 +134,6 @@ export const dashboardApi = {
     return request(`/api/workspaces/${workspaceId}/auto-test/workflow`, {
       method: "PUT", body: JSON.stringify({ source, revision }),
     });
-  },
-  autoTestWorkbookPreview(fileUrl: string, signal: AbortSignal): Promise<AutoTestWorkbookSheet[]> {
-    return request(`${fileUrl}/preview`, { cache: "no-store", signal });
   },
   startAutoTest(workspaceId: string, retest?: string, issueKey?: string): Promise<{ accepted: boolean }> {
     return request(`/api/workspaces/${workspaceId}/auto-test/runs`, {

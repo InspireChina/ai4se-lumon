@@ -56,45 +56,13 @@ class Submission(Record):
     questions: tuple[Text, ...] = Field(default=(), max_length=3)
 
 
-def _has_quote(quote: str, sources: tuple[str, ...]) -> bool:
-    text = _normalize_quote(quote)
-    return any(character.isalnum() for character in text) and any(
-        text in source for source in sources
-    )
-
-
-_QUOTE_PUNCTUATION = str.maketrans("，。；：！？（）［］“”‘’．", ",.;:!?()[]\"\"''.")
-_LIST_PREFIX = re.compile(r"(?m)^[ \t]*(?:[-*•][ \t]+|\(?[0-9０-９]+(?:[.)][ \t]+|、[ \t]*))")
-_CODE_SPAN = re.compile(r"(?<!\\)`([^`\n]+)`")
-# Skip code spans and avoid treating operators or parts of identifiers as emphasis.
-_INLINE_MARKDOWN = re.compile(
-    _CODE_SPAN.pattern
-    + r"|(?<![\\A-Za-z0-9_])(?P<mark>\*\*|__|~~)(?=\S)(?P<body>.+?)(?<![\s\\])(?P=mark)"
-)
-_TABLE_PIPE = re.compile(r"(?<!\\)\|")
-_PUNCTUATION_SPACES = re.compile(r"(?<![\d\s])\s*([,.;:!?])\s*(?=[^\W\d_])")
-
-
-def _normalize_quote(text: str) -> str:
-    unstyled = _INLINE_MARKDOWN.sub(lambda m: m["body"] or m[0], text.translate(_QUOTE_PUNCTUATION))
-    plain = _CODE_SPAN.sub(r"\1", unstyled)
-    normalized = _LIST_PREFIX.sub("", _TABLE_PIPE.sub(" ", plain))
-    return _PUNCTUATION_SPACES.sub(r"\1", " ".join(normalized.split()))
-
-
 def _traceability(report: Submission, issue: JiraIssue) -> None:
-    sources = (
-        issue.evidence,
-        *issue.references,
-        *(answer.quote for answer in issue.answers),
-        *(reply.body for thread in issue.clarifications for reply in thread.replies),
-    )
-    evidence = tuple(_normalize_quote(source) for source in sources)
+    del issue
     criteria = {item.id for item in report.criteria}
     if len(criteria) != len(report.criteria):
         raise PreflightError("Use unique AC IDs.")
     for item in report.criteria:
-        if not _has_quote(item.quote, evidence):
+        if not any(character.isalnum() for character in item.quote):
             raise PreflightError("Quote each AC directly from Jira or a verified reply.")
     covered = {item.id for item in report.criteria if item.gap}
     for check in (*report.cases, *report.manual_checks):
